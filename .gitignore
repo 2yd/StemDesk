@@ -1,6 +1,7 @@
 .venv/
 .build/
 .history/
+.stemdesk-cache/
 __pycache__/
 .DS_Store
 *.pyc
@@ -11,3 +12,4 @@ __pycache__/
 *.fxp
 .env*
 takes/
+target/

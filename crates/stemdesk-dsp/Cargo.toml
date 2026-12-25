@@ -1,0 +1,22 @@
+[package]
+name = "stemdesk-dsp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+stemdesk-schema.workspace = true
+symphonia.workspace = true
+hound.workspace = true
+rubato.workspace = true
+audioadapter.workspace = true
+audioadapter-buffers.workspace = true
+realfft.workspace = true
+rustfft.workspace = true
+midly.workspace = true
+rand.workspace = true
+rand_chacha.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

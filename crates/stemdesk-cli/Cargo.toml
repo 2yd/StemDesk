@@ -1,0 +1,27 @@
+[package]
+name = "stemdesk-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "desk"
+path = "src/main.rs"
+
+[dependencies]
+stemdesk-schema.workspace = true
+stemdesk-dsp.workspace = true
+stemdesk-analyze.workspace = true
+stemdesk-clap.workspace = true
+stemdesk-engine.workspace = true
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+schemars.workspace = true
+json-patch.workspace = true
+similar.workspace = true
+chrono.workspace = true
+anyhow.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
