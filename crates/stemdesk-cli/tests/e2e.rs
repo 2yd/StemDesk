@@ -1,0 +1,377 @@
+use std::f64::consts::TAU;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use serde_json::Value;
+use stemdesk_dsp::io::write_wav_f32;
+use stemdesk_schema::StereoBuffer;
+
+fn desk_bin() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_desk"))
+}
+
+fn run_desk(args: &[&str]) -> Value {
+    let out = Command::new(desk_bin())
+        .args(args)
+        .output()
+        .expect("failed to spawn desk");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "desk {:?} failed (code {:?})\nstdout: {}\nstderr: {}",
+        args,
+        out.status.code(),
+        stdout,
+        stderr
+    );
+    let parsed: Value = serde_json::from_str(&stdout).unwrap_or_else(|e| {
+        panic!("invalid JSON from desk {:?}: {e}\nraw: {stdout}", args);
+    });
+    assert_eq!(
+        parsed["ok"],
+        Value::Bool(true),
+        "expected ok=true: {parsed}"
+    );
+    parsed["result"].clone()
+}
+
+fn write_synth_wav(path: &Path, freq: f64, dur_secs: f64, amp: f64, decay: f64) {
+    let sr = 48_000u32;
+    let n = (sr as f64 * dur_secs).round() as usize;
+    let mut left = Vec::with_capacity(n);
+    let mut right = Vec::with_capacity(n);
+    for i in 0..n {
+        let t = i as f64 / sr as f64;
+        let env = (-t * decay).exp();
+        let s = amp * env * (TAU * freq * t).sin();
+        left.push(s);
+        right.push(s);
+    }
+    let buf = StereoBuffer::from_vecs(left, right, sr);
+    write_wav_f32(path, &buf).unwrap();
+}
+
+#[test]
+fn test_e2e_format1_tone_render_analyze_freeze_ab_and_ref_diff() {
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap();
+    let tone_src = repo_root.join("examples/tone.json");
+    assert!(tone_src.is_file(), "missing examples/tone.json");
+
+    let tmp = tempfile::tempdir().unwrap();
+    let tone = tmp.path().join("tone.json");
+    fs::copy(&tone_src, &tone).unwrap();
+
+    // check + show
+    let check = run_desk(&["check", tone.to_str().unwrap()]);
+    assert_eq!(check["format"], 1);
+    assert_eq!(check["frames"], 120_000);
+
+    // render #1
+    let out1 = tmp.path().join("take1");
+    let r1 = run_desk(&[
+        "render",
+        tone.to_str().unwrap(),
+        "-o",
+        out1.to_str().unwrap(),
+    ]);
+    assert_eq!(r1["sample_rate"], 48_000);
+    assert_eq!(r1["loop"], Value::Bool(false));
+    assert!(out1.join("mix.wav").is_file());
+    assert!(out1.join("report.json").is_file());
+    assert!(out1.join("settings.json").is_file());
+    assert!(out1.join("tracks/Tone.wav").is_file());
+    assert!(out1.join("buses/Room.wav").is_file());
+    assert!(r1["mix"]["true_peak_dbtp"].as_f64().unwrap() <= -0.99);
+
+    // analyze standalone mix.wav
+    let mix1 = out1.join("mix.wav");
+    let anal = run_desk(&["analyze", mix1.to_str().unwrap(), "--bpm", "120"]);
+    assert_eq!(anal["frames"], 120_000);
+    assert!(anal["bands"]["mid"]["rms_dbfs"].as_f64().unwrap() > -80.0);
+
+    // save -> set -> diff by tag -> render #2 -> ab -> ref-diff -> restore by tag
+    let saved = run_desk(&["save", tone.to_str().unwrap(), "dry"]);
+    assert!(saved["revision"].as_str().unwrap().ends_with("-dry"));
+
+    run_desk(&["set", tone.to_str().unwrap(), "tracks.Tone.gain", "-4"]);
+    let diff = run_desk(&["diff", tone.to_str().unwrap(), "dry"]);
+    assert!(!diff["changes"].as_array().unwrap().is_empty());
+
+    let out2 = tmp.path().join("take2");
+    run_desk(&[
+        "render",
+        tone.to_str().unwrap(),
+        "-o",
+        out2.to_str().unwrap(),
+    ]);
+    let mix2 = out2.join("mix.wav");
+
+    let ab_wav = tmp.path().join("ab.wav");
+    let ab = run_desk(&[
+        "ab",
+        mix1.to_str().unwrap(),
+        mix2.to_str().unwrap(),
+        "-o",
+        ab_wav.to_str().unwrap(),
+    ]);
+    assert!(ab_wav.is_file());
+    let la = ab["a_lufs"].as_f64().unwrap();
+    let lb = ab["b_lufs"].as_f64().unwrap();
+    assert!((la - lb).abs() < 0.2, "A/B loudness mismatch: {la} vs {lb}");
+
+    let rd = run_desk(&["ref-diff", mix1.to_str().unwrap(), mix2.to_str().unwrap()]);
+    assert!(rd["bands"].as_array().unwrap().len() == 7);
+
+    // restore by short tag "dry"
+    run_desk(&["restore", tone.to_str().unwrap(), "dry"]);
+    let hist = run_desk(&["history", tone.to_str().unwrap()]);
+    assert!(hist["snapshots"].as_array().unwrap().len() >= 3);
+
+    // freeze + deterministic byte-identical repeated renders
+    let frozen_dir = tmp.path().join("frozen");
+    let fr = run_desk(&[
+        "freeze",
+        tone.to_str().unwrap(),
+        "-o",
+        frozen_dir.to_str().unwrap(),
+    ]);
+    let frozen_proj = fr["project"].as_str().unwrap();
+    let fa = tmp.path().join("fa");
+    let fb = tmp.path().join("fb");
+    run_desk(&[
+        "render",
+        frozen_proj,
+        "-o",
+        fa.to_str().unwrap(),
+        "--no-cache",
+    ]);
+    run_desk(&[
+        "render",
+        frozen_proj,
+        "-o",
+        fb.to_str().unwrap(),
+        "--no-cache",
+    ]);
+    assert_eq!(
+        fs::read(fa.join("mix.wav")).unwrap(),
+        fs::read(fb.join("mix.wav")).unwrap()
+    );
+}
+
+#[test]
+fn test_e2e_v2_sampler_modular_range_preroll_cache_and_init() {
+    let tmp = tempfile::tempdir().unwrap();
+    let kick_wav = tmp.path().join("kick.wav");
+    let snare_wav = tmp.path().join("snare.wav");
+    let hat_wav = tmp.path().join("hat.wav");
+    write_synth_wav(&kick_wav, 65.0, 0.25, 0.85, 16.0);
+    write_synth_wav(&snare_wav, 220.0, 0.20, 0.65, 22.0);
+    write_synth_wav(&hat_wav, 5500.0, 0.12, 0.35, 35.0);
+
+    // Test `desk init` with POSIX relative paths
+    let init_proj = tmp.path().join("init.json");
+    let init_res = run_desk(&[
+        "init",
+        init_proj.to_str().unwrap(),
+        kick_wav.to_str().unwrap(),
+        snare_wav.to_str().unwrap(),
+        "--bpm",
+        "128",
+        "--bars",
+        "2",
+    ]);
+    assert_eq!(init_res["format"], 2);
+    assert_eq!(init_res["tracks"].as_array().unwrap().len(), 2);
+
+    // Full v2 project with Sampler + Choke + Modular + AudioClip + Nested Bus + Limiter
+    let proj = tmp.path().join("v2.json");
+    fs::write(
+        &proj,
+        r#"{
+          "format": 2,
+          "bpm": 140,
+          "sections": [
+            { "name": "a", "bars": 2 },
+            { "name": "b", "bars": 2 }
+          ],
+          "patterns": {
+            "kit": {
+              "length_beats": 4,
+              "steps": {
+                "step_beats": 0.25,
+                "lanes": {
+                  "kick":  "X... | .... | X... | ....",
+                  "snare": ".... | X... | .... | X...",
+                  "hat":   "x.o. | x.o. | x.o. | x.o."
+                }
+              }
+            },
+            "bass": {
+              "length_beats": 4,
+              "notes": [
+                { "beat": 0.0, "dur": 2.0, "key": "F1", "vel": 0.9 },
+                { "beat": 2.0, "dur": 2.0, "key": "G1", "vel": 0.85 }
+              ]
+            }
+          },
+          "tracks": {
+            "Drums": {
+              "sampler": {
+                "zones": [
+                  { "name": "kick",  "file": "kick.wav",  "key": 36, "mode": "one_shot" },
+                  { "name": "snare", "file": "snare.wav", "key": 38, "mode": "one_shot" },
+                  { "name": "hat",   "file": "hat.wav",   "key": 42, "mode": "one_shot", "choke_group": "hats" }
+                ]
+              },
+              "clips": [{ "pattern": "kit", "start_beat": 0, "repeat": 4 }],
+              "output": "DrumBus"
+            },
+            "Bass": {
+              "modular": {
+                "polyphony": "mono",
+                "glide_ms": 20,
+                "nodes": {
+                  "p":   { "type": "pitch" },
+                  "env": { "type": "adsr", "attack_ms": 4, "decay_ms": 100, "sustain": 0.8, "release_ms": 60 },
+                  "fm":  { "type": "fm_osc", "freq": "p", "index": 1.1, "ratio": 2.0 },
+                  "out": { "type": "math", "op": "mul", "a": "fm", "b": "env" }
+                },
+                "output": "out"
+              },
+              "clips": [{ "pattern": "bass", "start_beat": 0, "repeat": 4 }],
+              "fx": [
+                { "id": "sub_mono", "type": "image", "hz": 140, "low": 0.0, "high": 1.1 },
+                { "id": "sc_duck",  "type": "duck", "sidechain": { "source": "DrumBus", "tap": "post_fader" }, "threshold": -24, "ratio": 6, "depth": 8 }
+              ]
+            },
+            "Accent": {
+              "clips": [{ "file": "snare.wav", "start_beat": 4.0, "gain_db": -6.0, "pitch_semitones": 3.0 }],
+              "sends": { "Room": { "gain": -10, "tap": "pre_fader" } }
+            }
+          },
+          "buses": {
+            "DrumBus": { "fx": [{ "id": "glue", "type": "compress", "threshold": -14, "ratio": 3 }] },
+            "Room":    { "fx": [{ "id": "fdn",  "type": "room", "mode": "fdn", "seconds": 0.9, "wet": 1.0 }] }
+          },
+          "master": {
+            "fx": [{ "id": "master_lim", "type": "limit", "ceiling_dbtp": -1.0, "lookahead_ms": 5.0 }]
+          }
+        }"#,
+    )
+    .unwrap();
+
+    // Render 1 (cold cache)
+    let out1 = tmp.path().join("r1");
+    let r1 = run_desk(&[
+        "render",
+        proj.to_str().unwrap(),
+        "-o",
+        out1.to_str().unwrap(),
+    ]);
+    assert!(r1["pdc"]["total_samples"].as_u64().unwrap() >= 752);
+    assert!(r1["fx_telemetry"]["master"][0]["fx_id"] == "master_lim");
+    assert!(r1["mix"]["sub_mono_safe"].as_bool().unwrap());
+    assert!(r1["mix"]["peak_location"]["bar_beat"].is_string());
+
+    // Render 2 with --mix-only (must hit BLAKE3 cache AND still compute peak attribution!)
+    let out2 = tmp.path().join("r2");
+    let r2 = run_desk(&[
+        "render",
+        proj.to_str().unwrap(),
+        "-o",
+        out2.to_str().unwrap(),
+        "--mix-only",
+    ]);
+    assert!(r2["cache"]["node_hits"].as_u64().unwrap() >= 1);
+    assert!(!out2.join("tracks").exists());
+    assert!(
+        !r2["mix"]["peak_location"]["top_contributors"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+
+    // Render 3: --section b (= bars 3..5) with automatic pre-roll
+    let out3 = tmp.path().join("r3_sec_b");
+    let r3 = run_desk(&[
+        "render",
+        proj.to_str().unwrap(),
+        "-o",
+        out3.to_str().unwrap(),
+        "--section",
+        "b",
+    ]);
+    assert_eq!(r3["render_range"]["start_bar"], 3);
+    assert_eq!(r3["render_range"]["end_bar"], 5);
+    assert!(r3["render_range"]["preroll_frames"].as_u64().unwrap() > 0);
+    assert_eq!(r3["mix"]["per_bar"][0]["bar"], 3);
+    assert_eq!(r3["mix"]["per_bar"][1]["bar"], 4);
+
+    // Named FX edit via `desk set` + RFC 6902 `desk patch`
+    run_desk(&[
+        "set",
+        proj.to_str().unwrap(),
+        "tracks.Bass.fx.sub_mono.high",
+        "1.25",
+    ]);
+    run_desk(&[
+        "patch",
+        proj.to_str().unwrap(),
+        "--ops",
+        r#"[{"op":"replace","path":"/master/fx/0/release_ms","value":100.0}]"#,
+    ]);
+
+    // Modifying kick.wav in-place must invalidate cache cleanly
+    write_synth_wav(&kick_wav, 55.0, 0.25, 0.90, 14.0);
+    let out4 = tmp.path().join("r4_invalidated");
+    let r4 = run_desk(&[
+        "render",
+        proj.to_str().unwrap(),
+        "-o",
+        out4.to_str().unwrap(),
+    ]);
+    assert!(r4["cache"]["source_misses"].as_u64().unwrap() >= 1);
+    assert_ne!(
+        fs::read(out1.join("mix.wav")).unwrap(),
+        fs::read(out4.join("mix.wav")).unwrap()
+    );
+}
+
+#[test]
+fn test_e2e_v2_showcase_with_real_surge_xt_and_fx() {
+    if !Path::new("/usr/lib/clap/Surge XT.clap").exists()
+        || !Path::new("/usr/lib/clap/Surge XT Effects.clap").exists()
+    {
+        return;
+    }
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap();
+    let showcase = repo_root.join("examples/showcase-v2.json");
+    assert!(showcase.is_file(), "missing examples/showcase-v2.json");
+
+    let tmp = tempfile::tempdir().unwrap();
+    let out = tmp.path().join("showcase");
+    let rep = run_desk(&[
+        "render",
+        showcase.to_str().unwrap(),
+        "-o",
+        out.to_str().unwrap(),
+        "--section",
+        "drop",
+    ]);
+    assert!(out.join("mix.wav").is_file());
+    assert_eq!(rep["render_range"]["start_bar"], 3);
+    assert_eq!(rep["render_range"]["end_bar"], 7);
+    assert!(rep["mix"]["true_peak_dbtp"].as_f64().unwrap() <= -0.99);
+    assert!(rep["mix"]["lufs_i"].as_f64().unwrap() > -30.0);
+    assert!(rep["pdc"]["total_samples"].as_u64().unwrap() >= 752);
+}

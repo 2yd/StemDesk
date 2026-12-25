@@ -1,0 +1,265 @@
+{
+  "format": 2,
+  "sample_rate": 48000,
+  "bpm": 174,
+  "time_sig": [4, 4],
+  "tail": 1.0,
+  "sections": [
+    { "name": "intro", "bars": 2, "comment": "Atmospheric build with Surge XT lead & stack pad" },
+    { "name": "drop",  "bars": 4, "comment": "Full DnB drop with modular neuro bass, punch synth, nested room bus & lookahead limiter" }
+  ],
+  "patterns": {
+    "kick_grid": {
+      "length_beats": 4,
+      "steps": {
+        "step_beats": 0.25,
+        "lanes": {
+          "F1": "X... | .... | ..X. | ...."
+        }
+      }
+    },
+    "reese_line": {
+      "length_beats": 8,
+      "notes": [
+        { "beat": 0.0, "dur": 3.5, "key": "F1",  "vel": 0.95 },
+        { "beat": 4.0, "dur": 1.8, "key": "G#1", "vel": 0.90 },
+        { "beat": 6.0, "dur": 1.8, "key": "G1",  "vel": 0.88 }
+      ]
+    },
+    "pad_chords": {
+      "length_beats": 8,
+      "notes": [
+        { "beat": 0.0, "dur": 7.5, "key": "F3",  "vel": 0.65 },
+        { "beat": 0.0, "dur": 7.5, "key": "G#3", "vel": 0.62 },
+        { "beat": 0.0, "dur": 7.5, "key": "C4",  "vel": 0.60 }
+      ]
+    },
+    "lead_hook": {
+      "length_beats": 8,
+      "notes": [
+        { "beat": 0.0, "dur": 1.5, "key": "C5",  "vel": 0.82 },
+        { "beat": 2.0, "dur": 1.5, "key": "G#4", "vel": 0.78 },
+        { "beat": 4.0, "dur": 1.5, "key": "G4",  "vel": 0.80 },
+        { "beat": 6.0, "dur": 1.5, "key": "F4",  "vel": 0.76 }
+      ]
+    }
+  },
+  "tracks": {
+    "KickPunch": {
+      "modular": {
+        "polyphony": "mono",
+        "glide_ms": 0,
+        "nodes": {
+          "penv": {
+            "type": "env_curve",
+            "mode": "note_time",
+            "points": [
+              { "beat": 0.0,   "value": 24.0, "curve": "exp" },
+              { "beat": 0.04,  "value": 0.0,  "curve": "linear" }
+            ]
+          },
+          "p":    { "type": "pitch", "mod_in": "penv", "mod_semitones": 1.0 },
+          "body": { "type": "osc", "wave": "sine", "freq": "p" },
+          "aenv": { "type": "adsr", "attack_ms": 1.0, "decay_ms": 110.0, "sustain": 0.0, "release_ms": 40.0 },
+          "amp":  { "type": "math", "op": "mul", "a": "body", "b": "aenv" },
+          "out":  { "type": "saturate", "input": "amp", "drive_db": 4.0, "trim_db": -2.0, "mode": "soft_clip", "oversample": 2 }
+        },
+        "output": "out"
+      },
+      "clips": [
+        { "pattern": "kick_grid", "start_beat": 8.0, "repeat": 4 }
+      ],
+      "gain": -1.5,
+      "output": "DrumBus"
+    },
+    "NeuroBass": {
+      "modular": {
+        "polyphony": "mono",
+        "glide_ms": 25.0,
+        "nodes": {
+          "pitch": { "type": "pitch" },
+          "env":   { "type": "adsr", "attack_ms": 6.0, "decay_ms": 160.0, "sustain": 0.85, "release_ms": 90.0 },
+          "fm": {
+            "type": "fm_osc",
+            "freq": "pitch",
+            "index": {
+              "lfo": {
+                "shape": "sine",
+                "rate": { "beats": 2.0 },
+                "center": 1.15,
+                "depth": 0.65
+              }
+            },
+            "ratio": 2.0,
+            "warp": 0.3,
+            "oversample": 2
+          },
+          "comb": {
+            "type": "comb",
+            "input": "fm",
+            "delay_ms": {
+              "points": [
+                { "beat": 8.0,  "value": 1.2, "curve": "exp" },
+                { "beat": 24.0, "value": 3.4 }
+              ]
+            },
+            "depth": 0.72
+          },
+          "formant": {
+            "type": "formant_sweep",
+            "input": "comb",
+            "mode": "svf",
+            "bands": [
+              {
+                "hz": {
+                  "points": [
+                    { "beat": 8.0,  "value": 650.0,  "curve": "s_curve" },
+                    { "beat": 16.0, "value": 1600.0, "curve": "s_curve" },
+                    { "beat": 24.0, "value": 800.0 }
+                  ]
+                },
+                "width_oct": 0.6,
+                "db": 5.0
+              }
+            ]
+          },
+          "drive": {
+            "type": "split_drive",
+            "input": "formant",
+            "low_hz": 160.0,
+            "high_hz": 2400.0,
+            "drive": [1.1, 2.6, 1.7],
+            "oversample": 2
+          },
+          "out": { "type": "math", "op": "mul", "a": "drive", "b": "env" }
+        },
+        "output": "out"
+      },
+      "clips": [
+        { "pattern": "reese_line", "start_beat": 8.0, "repeat": 2 }
+      ],
+      "gain": -5.0,
+      "fx": [
+        { "id": "sub_mono", "type": "image", "hz": 150.0, "low": 0.0, "high": 1.15 },
+        {
+          "id": "sc_duck",
+          "type": "duck",
+          "sidechain": { "source": "DrumBus", "tap": "post_fader" },
+          "threshold": -24.0,
+          "ratio": 6.0,
+          "depth": 8.0,
+          "attack": 2.0,
+          "release": 85.0
+        }
+      ]
+    },
+    "Pad": {
+      "stack": {
+        "voices": [[0, 0.10, 0.0], [-9, 0.06, -0.75], [9, 0.06, 0.75]],
+        "harmonics": [1.0, 0.5, 0.3, 0.18, 0.1],
+        "seed": 7,
+        "attack": 80.0,
+        "decay": 220.0,
+        "sustain": 0.75,
+        "release": 180.0,
+        "spread": {
+          "points": [
+            { "beat": 0.0,  "value": 0.6, "curve": "s_curve" },
+            { "beat": 8.0,  "value": 1.4 },
+            { "beat": 24.0, "value": 1.0 }
+          ]
+        }
+      },
+      "clips": [
+        { "pattern": "pad_chords", "start_beat": 0.0, "repeat": 3 }
+      ],
+      "gain": -9.0,
+      "fx": [
+        { "id": "pad_hp", "type": "hp", "hz": 180.0 },
+        {
+          "id": "pad_sweep",
+          "type": "sweep",
+          "hz": {
+            "points": [
+              { "beat": 0.0,  "value": 700.0,  "curve": "exp" },
+              { "beat": 8.0,  "value": 4200.0, "curve": "s_curve" },
+              { "beat": 24.0, "value": 1800.0 }
+            ]
+          },
+          "q": 1.1
+        }
+      ],
+      "output": "MusicBus",
+      "sends": {
+        "Room": { "gain": -11.0, "tap": "post_fader" }
+      }
+    },
+    "SurgeLead": {
+      "clap": {
+        "plugin": "org.surge-synth-team.surge-xt",
+        "preset": {
+          "surge_fxp": "/usr/share/surge-xt/patches_3rdparty/Kyurumi/Leads/Road To Ascend.fxp"
+        },
+        "macros": {
+          "Reverb": 0.10,
+          "Color": 0.45
+        },
+        "params": {
+          "A Filter 1 Cutoff": {
+            "points": [
+              { "beat": 0.0,  "value": 0.28, "curve": "s_curve" },
+              { "beat": 8.0,  "value": 0.72 },
+              { "beat": 24.0, "value": 0.55 }
+            ]
+          }
+        }
+      },
+      "clips": [
+        {
+          "pattern": "lead_hook",
+          "start_beat": 0.0,
+          "repeat": 3,
+          "humanize": { "timing_ms": 4.0, "velocity": 0.06, "seed": 11 }
+        }
+      ],
+      "gain": -8.0,
+      "fx": [
+        { "id": "lead_hp", "type": "hp", "hz": 220.0 },
+        {
+          "id": "surge_fx",
+          "type": "clap",
+          "plugin": "org.surge-synth-team.surge-xt-fx",
+          "params": { "FX Type": 0.25 },
+          "wet": 0.30
+        }
+      ],
+      "output": "MusicBus",
+      "sends": {
+        "Room": { "gain": -13.0, "tap": "pre_fader" }
+      }
+    }
+  },
+  "buses": {
+    "DrumBus": {
+      "fx": [
+        { "id": "drum_glue", "type": "compress", "threshold": -14.0, "ratio": 3.0, "attack": 12.0, "release": 85.0, "sc_hp_hz": 80.0 }
+      ]
+    },
+    "Room": {
+      "output": "MusicBus",
+      "fx": [
+        { "id": "room_fdn", "type": "room", "mode": "fdn", "seconds": 1.4, "hp_hz": 240.0, "lp_hz": 8000.0, "wet": 1.0 }
+      ]
+    },
+    "MusicBus": {
+      "fx": [
+        { "id": "music_carve", "type": "bell", "hz": 320.0, "q": 1.2, "db": -2.0 }
+      ]
+    }
+  },
+  "master": {
+    "fx": [
+      { "id": "master_lim", "type": "limit", "ceiling_dbtp": -1.0, "lookahead_ms": 5.0, "release_ms": 80.0 }
+    ]
+  }
+}

@@ -88,13 +88,14 @@ enum Command {
     Set {
         file: PathBuf,
         key: String,
+        #[arg(allow_hyphen_values = true)]
         value: String,
     },
 
     /// Atomic RFC 6902 JSON Patch / RFC 7396 Merge Patch (or inspect a Surge .fxp preset)
     Patch {
         file: PathBuf,
-        #[arg(long)]
+        #[arg(long, allow_hyphen_values = true)]
         ops: Option<String>,
         #[arg(long = "file")]
         patch_file: Option<PathBuf>,
