@@ -316,6 +316,7 @@ impl JsonSchema for ProjectDocument {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ProjectV1 {
+    #[schemars(range(min = 1, max = 1))]
     pub format: u8,
     pub bpm: f64,
     pub bars: u32,
@@ -530,6 +531,7 @@ fn default_delay_fb_f64() -> f64 {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ProjectV2 {
+    #[schemars(range(min = 2, max = 2))]
     pub format: u8,
     #[serde(default = "default_sr")]
     pub sample_rate: u32,

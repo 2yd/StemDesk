@@ -1,0 +1,3 @@
+/desk text eol=lf
+/setup text eol=lf
+*.rs text eol=lf

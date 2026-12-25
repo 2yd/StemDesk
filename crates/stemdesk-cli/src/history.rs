@@ -50,7 +50,24 @@ pub fn commit_project(project_path: &Path, doc: &ProjectDocument) -> Result<()> 
     let base_dir = project_path.parent().unwrap_or_else(|| Path::new("."));
     compile_project(doc, base_dir, Some(&DefaultAssetValidator))?;
 
-    let payload = pretty_json(doc)?;
+    replace_project(project_path, &pretty_json(doc)?)
+}
+
+/// Lock a stable sibling file, since the project inode changes on atomic replacement.
+pub fn lock_project(project_path: &Path) -> Result<fs::File> {
+    let dir = history_dir(project_path)?;
+    fs::create_dir_all(&dir)?;
+    let lock = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(dir.join("edit.lock"))?;
+    lock.lock()?;
+    Ok(lock)
+}
+
+pub fn replace_project(project_path: &Path, payload: &str) -> Result<()> {
     if let Some(parent) = project_path.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -69,12 +86,11 @@ pub fn commit_project(project_path: &Path, doc: &ProjectDocument) -> Result<()> 
 }
 
 /// Creates an immutable UTC-timestamped snapshot `<YYYYMMDDTHHMMSS.ffffffZ>-<tag>.json`.
-pub fn save_snapshot(project_path: &Path, doc: &ProjectDocument, tag: &str) -> Result<String> {
+pub fn save_snapshot(project_path: &Path, payload: &str, tag: &str) -> Result<String> {
     validate_tag(tag)?;
     let dir = history_dir(project_path)?;
     fs::create_dir_all(&dir)?;
 
-    let payload = pretty_json(doc)?;
     // Ensure unique timestamp even under rapid consecutive calls within the same microsecond
     let mut attempts = 0u32;
     loop {
@@ -137,7 +153,7 @@ fn split_revision_stem(stem: &str) -> (String, String) {
 /// 1. Exact full revision ID (`<timestamp>-<tag>`)
 /// 2. Exact `<tag>` -> latest snapshot with that tag (fixes v0.2 Bug #1!)
 /// 3. Unambiguous revision ID prefix
-pub fn load_revision(project_path: &Path, query: &str) -> Result<(String, ProjectDocument)> {
+pub fn load_revision(project_path: &Path, query: &str) -> Result<(String, String)> {
     if query.is_empty() || query.contains('/') || query.contains('\\') || query.contains("..") {
         bail!("Bad revision id or tag: {query:?}");
     }
@@ -173,20 +189,20 @@ pub fn load_revision(project_path: &Path, query: &str) -> Result<(String, Projec
     }
 }
 
-fn read_snapshot_doc(path: &Path) -> Result<ProjectDocument> {
+fn read_snapshot_doc(path: &Path) -> Result<String> {
     let text = fs::read_to_string(path)
         .with_context(|| format!("Failed to read snapshot {}", path.display()))?;
-    Ok(stemdesk_schema::parse_project(&text)?)
+    Ok(text)
 }
 
 pub fn unified_diff_docs(
-    old_doc: &ProjectDocument,
+    old_doc: &str,
     old_label: &str,
-    new_doc: &ProjectDocument,
+    new_doc: &str,
     new_label: &str,
 ) -> Result<Vec<String>> {
-    let old_text = pretty_json(old_doc)?;
-    let new_text = pretty_json(new_doc)?;
+    let old_text = pretty_json(&serde_json::from_str::<serde_json::Value>(old_doc)?)?;
+    let new_text = pretty_json(&serde_json::from_str::<serde_json::Value>(new_doc)?)?;
     let diff = TextDiff::from_lines(&old_text, &new_text);
     let rendered = diff
         .unified_diff()

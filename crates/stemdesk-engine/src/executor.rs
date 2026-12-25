@@ -500,7 +500,7 @@ pub fn execute_dag(
                 if !out.telemetry.is_empty() {
                     fx_telemetry.insert(node.display_name().to_owned(), out.telemetry.clone());
                 }
-                if dag.audible_nodes.contains(&node) {
+                if !opts.preview && dag.audible_nodes.contains(&node) {
                     match &node {
                         NodeId::Track(id) => {
                             if let Some(pf) = &out.post_fader {

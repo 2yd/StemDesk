@@ -202,6 +202,9 @@ pub struct RenderRangeReport {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct RenderReport {
+    /// A preview contains master analysis and FX telemetry but no stem analysis.
+    #[serde(default)]
+    pub preview: bool,
     pub path: String,
     pub report: String,
     pub bpm: f64,
@@ -227,6 +230,8 @@ pub struct RenderOptions {
     pub solo: Option<Vec<String>>,
     pub loop_render: bool,
     pub export_stems: bool,
+    /// Skip stem retention, stem export, peak attribution and per-bar/masking analysis.
+    pub preview: bool,
     pub bar_range: Option<BarRange>,
     pub preroll_bars: Option<u32>,
     pub use_cache: bool,
@@ -245,6 +250,7 @@ impl RenderOptions {
             solo: None,
             loop_render: false,
             export_stems: true,
+            preview: false,
             bar_range: None,
             preroll_bars: None,
             use_cache: true,

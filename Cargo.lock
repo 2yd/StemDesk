@@ -984,6 +984,7 @@ name = "stemdesk-cli"
 version = "0.3.0"
 dependencies = [
  "anyhow",
+ "blake3",
  "chrono",
  "clap",
  "json-patch",

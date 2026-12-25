@@ -395,9 +395,12 @@ pub fn interpolate_segment(
 
 pub fn validate_finite_range(v: f64, lo: f64, hi: f64, name: &str) -> Result<(), SchemaError> {
     if !v.is_finite() || v < lo || v > hi {
-        return Err(SchemaError::validation(format!(
-            "{name}: expected {lo}..={hi}, got {v}"
-        )));
+        return Err(SchemaError::OutOfRange {
+            field: name.to_owned(),
+            min: lo,
+            max: hi,
+            actual: v,
+        });
     }
     Ok(())
 }

@@ -76,6 +76,7 @@ fn test_e2e_format1_tone_render_analyze_freeze_ab_and_ref_diff() {
     let out1 = tmp.path().join("take1");
     let r1 = run_desk(&[
         "render",
+        "--full",
         tone.to_str().unwrap(),
         "-o",
         out1.to_str().unwrap(),
@@ -91,7 +92,7 @@ fn test_e2e_format1_tone_render_analyze_freeze_ab_and_ref_diff() {
 
     // analyze standalone mix.wav
     let mix1 = out1.join("mix.wav");
-    let anal = run_desk(&["analyze", mix1.to_str().unwrap(), "--bpm", "120"]);
+    let anal = run_desk(&["analyze", "--full", mix1.to_str().unwrap(), "--bpm", "120"]);
     assert_eq!(anal["frames"], 120_000);
     assert!(anal["bands"]["mid"]["rms_dbfs"].as_f64().unwrap() > -80.0);
 
@@ -106,6 +107,7 @@ fn test_e2e_format1_tone_render_analyze_freeze_ab_and_ref_diff() {
     let out2 = tmp.path().join("take2");
     run_desk(&[
         "render",
+        "--full",
         tone.to_str().unwrap(),
         "-o",
         out2.to_str().unwrap(),
@@ -146,6 +148,7 @@ fn test_e2e_format1_tone_render_analyze_freeze_ab_and_ref_diff() {
     let fb = tmp.path().join("fb");
     run_desk(&[
         "render",
+        "--full",
         frozen_proj,
         "-o",
         fa.to_str().unwrap(),
@@ -153,6 +156,7 @@ fn test_e2e_format1_tone_render_analyze_freeze_ab_and_ref_diff() {
     ]);
     run_desk(&[
         "render",
+        "--full",
         frozen_proj,
         "-o",
         fb.to_str().unwrap(),
@@ -270,6 +274,7 @@ fn test_e2e_v2_sampler_modular_range_preroll_cache_and_init() {
     let out1 = tmp.path().join("r1");
     let r1 = run_desk(&[
         "render",
+        "--full",
         proj.to_str().unwrap(),
         "-o",
         out1.to_str().unwrap(),
@@ -283,6 +288,7 @@ fn test_e2e_v2_sampler_modular_range_preroll_cache_and_init() {
     let out2 = tmp.path().join("r2");
     let r2 = run_desk(&[
         "render",
+        "--full",
         proj.to_str().unwrap(),
         "-o",
         out2.to_str().unwrap(),
@@ -301,6 +307,7 @@ fn test_e2e_v2_sampler_modular_range_preroll_cache_and_init() {
     let out3 = tmp.path().join("r3_sec_b");
     let r3 = run_desk(&[
         "render",
+        "--full",
         proj.to_str().unwrap(),
         "-o",
         out3.to_str().unwrap(),
@@ -324,14 +331,25 @@ fn test_e2e_v2_sampler_modular_range_preroll_cache_and_init() {
         "patch",
         proj.to_str().unwrap(),
         "--ops",
-        r#"[{"op":"replace","path":"/master/fx/0/release_ms","value":100.0}]"#,
+        // Omitted defaults stay omitted after a set. RFC 6902 requires add here.
+        r#"[{"op":"add","path":"/master/fx/0/release_ms","value":100.0}]"#,
     ]);
+
+    assert_eq!(
+        run_desk(&[
+            "get",
+            proj.to_str().unwrap(),
+            "master.fx.master_lim.release_ms"
+        ])["values"]["master.fx.master_lim.release_ms"],
+        100.0
+    );
 
     // Modifying kick.wav in-place must invalidate cache cleanly
     write_synth_wav(&kick_wav, 55.0, 0.25, 0.90, 14.0);
     let out4 = tmp.path().join("r4_invalidated");
     let r4 = run_desk(&[
         "render",
+        "--full",
         proj.to_str().unwrap(),
         "-o",
         out4.to_str().unwrap(),
@@ -362,6 +380,7 @@ fn test_e2e_v2_showcase_with_real_surge_xt_and_fx() {
     let out = tmp.path().join("showcase");
     let rep = run_desk(&[
         "render",
+        "--full",
         showcase.to_str().unwrap(),
         "-o",
         out.to_str().unwrap(),

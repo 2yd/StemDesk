@@ -237,7 +237,7 @@ pub fn render_project(
         }
     }
 
-    if opts.export_stems {
+    if opts.export_stems && !opts.preview {
         let tracks_dir = stage.path().join("tracks");
         let buses_dir = stage.path().join("buses");
         fs::create_dir(&tracks_dir)?;
@@ -260,8 +260,8 @@ pub fn render_project(
         &mix_readback,
         Some(&ir.tempo_map),
         Some(exec.window.bar_range),
-        Some(&stem_refs),
-        true,
+        (!opts.preview).then_some(stem_refs.as_slice()),
+        !opts.preview,
     )?;
 
     let mut warnings: Vec<String> = Vec::new();
@@ -295,8 +295,11 @@ pub fn render_project(
         bus_reports.insert(id.clone(), analysis);
     }
 
-    let masking_clashes =
-        stemdesk_analyze::detect_masking(&stem_refs, &ir.tempo_map, exec.window.bar_range);
+    let masking_clashes = if opts.preview {
+        Vec::new()
+    } else {
+        stemdesk_analyze::detect_masking(&stem_refs, &ir.tempo_map, exec.window.bar_range)
+    };
     drop(track_stems);
     drop(bus_stems);
 
@@ -309,6 +312,7 @@ pub fn render_project(
     let final_mix_path = opts.output_dir.join("mix.wav");
     let final_report_path = opts.output_dir.join("report.json");
     let report = RenderReport {
+        preview: opts.preview,
         path: final_mix_path.to_string_lossy().into_owned(),
         report: final_report_path.to_string_lossy().into_owned(),
         bpm: ir.tempo_map.initial_bpm(),

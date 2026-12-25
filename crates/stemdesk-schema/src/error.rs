@@ -11,6 +11,14 @@ pub enum SchemaError {
     #[error("Validation error: {0}")]
     Validation(String),
 
+    #[error("{field}: expected {min}..={max}, got {actual}")]
+    OutOfRange {
+        field: String,
+        min: f64,
+        max: f64,
+        actual: f64,
+    },
+
     #[error("Missing asset: {path}")]
     MissingAsset { path: String },
 

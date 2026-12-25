@@ -1,58 +1,92 @@
 # StemDesk
 
-可由终端或 agent 操作的离线音频工作站。工程是可比较的 JSON。支持多轨混音、包络自动化、内置振荡器、MIDI、分组与发送、响度匹配 A/B 和版本回退。
+面向 AI Agent 的离线 CLI DAW。工程使用声明式 JSON，Rust 引擎负责校验、编译、增量渲染与分析。默认每次只向 stdout 返回一行 JSON，完整的渲染数据保存在输出目录中。
 
 ## 快速开始
 
-使用 Python 3.11 和 uv，在仓库根目录运行。音频和内置合成器可独立工作。可选的 Surge XT 桥接需要 macOS、CLAP 版 Surge XT 和 clang++。
+在 Linux、macOS 或 WSL2 中安装 Rust 和 Cargo，然后在仓库根目录执行以下命令。测试环境使用 Rust 1.101.0。内置音源的示例无需安装插件。
 
 ```sh
 ./setup
 ./desk check examples/tone.json
-./desk render examples/tone.json -o takes/one
-./desk analyze takes/one/mix.wav
-.venv/bin/python -B -m unittest discover -s tests
+./desk render examples/tone.json --preview -o takes/first
+./desk report takes/first --track master
 ```
 
-每次渲染使用新目录。可设置 STEMDESK_PYTHON 指向已装依赖的 Python 解释器。可选插件集成测试接受环境变量 STEMDESK_TEST_FXP 指向本地可信音色文件。
+`./setup` 运行 Release 构建，`./desk` 通过 Cargo 运行 Rust CLI。频繁调用时建议直接使用编译出的二进制，默认在 `target/release/desk`。Windows 可直接用 `cargo build --locked --release -p stemdesk-cli` 和 `target\release\desk.exe`。每次渲染指定一个新目录。旧 Python 原型不参与构建。
 
-## 改动和回退
+## Agent 工作流
+
+先用 `check` 获取全局结构，再用 `get` 查询所需参数。使用 `edit` 一次提交多项修改，验证后再决定是否恢复。以下示例操作临时副本。
 
 ```sh
-./desk save examples/tone.json dry
-./desk set examples/tone.json tracks.Tone.gain -3
-./desk diff examples/tone.json dry
-./desk render examples/tone.json --solo Tone -o takes/two
-./desk ab takes/one/mix.wav takes/two/mix.wav -o takes/ab.wav
-./desk restore examples/tone.json dry
+cp examples/tone.json session.json
+./desk save session.json dry
+./desk get session.json bpm tracks.Tone.sends.Room
+./desk edit session.json --ops '{"tracks.Tone.gain":-3,"tracks.Tone.sends.Room":-12}'
+./desk render session.json --preview --focus Room -o takes/test
+./desk diff session.json dry
+./desk restore session.json dry
 ```
 
-用 `./desk init session.json kick.wav bass.wav --bpm 174 --bars 16` 从本地分轨建工程。用 `./desk freeze session.json -o frozen` 冻结合成器与音频源。
+对于 format 2 工程，建议为效果器显式指定稳定的 `id`。下面的示例需要 Surge XT、Surge XT Effects 和 [工程中引用的本地预设](examples/showcase-v2.json)。只加载可信的插件和预设。即使缺少这些文件，也可以执行 `show` 和 `get`。
 
-## Bass 合成扩展
+```sh
+cp examples/showcase-v2.json song.json
+./desk check song.json
+./desk get song.json tracks.NeuroBass.gain tracks.NeuroBass.fx.sc_duck
+./desk render song.json --section drop --mix-only --focus NeuroBass -o takes/before
+./desk set song.json tracks.NeuroBass.fx.sc_duck.depth 6
+./desk render song.json --section drop --mix-only --focus NeuroBass -o takes/after
+./desk report takes/after --track NeuroBass --fx sc_duck
+```
 
-`src/neuro.py` 是可从 Python 工程脚本调用的 DSP 模块。用 `fm` 生成相位调制波形，`sweep` 处理移动共振峰，`comb` 创建梳状滤波，`split_drive` 做三频段过采样失真。采样率为 48000 Hz，立体声数组维度为帧数 × 2。调用示例见 `tests/test_desk.py` 的 `test_neuro`。这些函数在制作音频轨时调用，JSON 混音工程仍使用下面列出的内置效果。
+### 读取与编辑
 
-## 工程格式
-
-- 顶层 `format` 为 1，`bpm` 固定，`bars` 是 4/4 小节数，`tail` 为秒。`tracks`、`buses` 是按 ID 命名的对象，`master` 是总输出。ID 用英文字母、数字、下划线和连字符，以字母或数字开头。
-- 音频轨使用 `file` 和可选的 `start` 起始拍。路径相对于工程文件。支持单声道和双声道 WAV、FLAC 等 libsndfile 可读格式，导入时重采样到 48 kHz。改变 BPM 不会拉伸音频。
-- 乐器轨使用 `patch` 指向 Surge XT 的 .fxp，再指定 `midi` 和可选的 `midi_track`，或直接写 `"notes": [[0,1,60,0.8]]`，四个数依次为起始拍、时长拍、MIDI 键号、力度。导入按工程 BPM 播放音符，不读 CC、弯音和速度变化。
-- 信号依次经过轨道 `fx`、`gain`、`pan`，再到 `output` 指定的分组或主输出。`sends` 为推子后并联发送，值为 dB。总线只汇入主输出，暂不支持嵌套。Solo 和静音不移除作为侧链触发器的原始轨。
-- 各级均可用 `fx` 数组，按顺序串联。未指定 wet 时，room 和 delay 默认 0.18，其余为 1。
-
-| type | 参数 |
+| 命令 | 行为 |
 |---|---|
-| hp、lp、bell | hz，bell 另有 db 与 q |
-| gain、width | db 或 amount，宽度 1 为原宽度 |
-| compress、duck | threshold、depth 单位 dB，ratio、attack、release，时间为毫秒。duck 还需 key 指向触发轨 ID |
-| saturate | drive 和 trim，单位 dB |
-| delay | beats、feedback、pingpong |
-| room | seconds，固定种子的合成房间脉冲响应 |
+| `check FILE` | 校验工程、素材和路由，返回轨道、总线、段落和时长 |
+| `get FILE PATH...` | 返回 `result.values` 和工程内容版本 `result.rev`。只读取文件中实际存在的值 |
+| `show FILE [--track ID 或 --bus ID]` | 读取原始工程字段。加 `--ir` 查看已校验、展开的编译结果 |
+| `schema --type duck` | 获取一种 FX 的 Schema 和依赖定义。也可指定 `TrackSpec` 等类型。用 `schema -o project.schema.json` 导出完整 Schema |
+| `set FILE PATH VALUE` | 改一项。值为 JSON，字符串要保留 JSON 双引号。允许新增末级字段 |
+| `edit FILE --ops JSON` | 用路径到值的 JSON 对象批量赋值。所有目标都以修改前的版本解析，重叠路径会被拒绝 |
+| `patch FILE --ops JSON` | RFC 6902 JSON Patch，使用 JSON Pointer 和数组下标。缺省字段用 add。加 `--merge` 使用 RFC 7396 |
+| `save / history / diff / restore` | 保存原始文件快照、列出历史、查看结构变化或恢复原始文本。可用标签或快照 ID |
 
-## 0.2 合成与自动化
-- 乐器 stack 可以替代 patch，搭配 midi 和 midi_track 或 notes。voices 的每一行依次为音分、线性增益、声像（−1 到 +1）。harmonics 从基频起列出正弦分量的相对振幅。合成时按最高瞬时频率截掉过高的泛音。seed 固定起始相位随机序列，spread 控制音分间距倍率并接受拍点自动化。attack、decay、release 和 glide 使用毫秒，sustain 使用线性比例，bend、drift 使用音分。滑音只用于相邻、间隙小于 35 毫秒的音符，适合单音旋律。
-- 效果 sweep 是两级串联低通，hz 与 q 支持固定值和拍点曲线。第一级 Q 为 0.87，第二级 Q 可调。控制步长 1 毫秒，自动化为线性插值。建议平滑变化。
-- 效果 image 只处理左右声道之差。hz 设置分频点，low 和 high 调节两段宽度。两者默认均为 1。采用离线双向滤波，折叠单声道时两侧的变化相消。
+- `edit` 和 `patch` 还接受 `--file edits.json` 或 `--file -` 从 stdin 读取。处理复杂字符串时优先使用文件输入。
+- 点路径支持数组下标和命名 FX。省略 ID 的 format 2 效果器可用编译器生成的名字，如 `hp_0`。第一次按这个名字修改参数会将 ID 写入文件。此前重新排序可能改变生成的名字。键名包含点时用 JSON Patch。
+- `set`、`edit`、`patch` 和 `restore` 支持 `--if-rev REV`。用上次 `get` 的 `result.rev` 防止基于过期状态写入。多个 desk 写进程共享工程锁。外部编辑器不参与此锁。
+- 修改后进行整体验证，失败不覆盖工程。成功改变文件时，`result.backup` 是写入前的快照 ID，`result.rev` 是新内容的版本。只修改已有标量时保留其他字段原文。移除字段或改变数组长度可能重排相应容器。
 
-渲染采用 48 kHz 立体声浮点处理。分轨和总线以 32 位浮点存储，总混以 24 位 PCM 保存。真峰值通过 4 倍重采样估计，响度为带门限的 K 加权测量。引擎在内存中处理短工程，外部乐器仅支持 Surge XT CLAP。只加载可信预设。
+### 渲染与诊断
+
+| 选项 | 用途 |
+|---|---|
+| 默认 | 输出 mix.wav、分轨、总线、report.json 和 settings.json。stdout 返回路径、总响度、真峰值、低频单声道安全标记、保护增益、警告和缓存统计 |
+| `--preview` | 快速比较。保留相同的混音处理和 FX 遥测，跳过分轨导出、分轨及总线分析、掩蔽分析、逐小节统计和峰值归因。报告标记 `preview: true` |
+| `--mix-only` | 不导出分轨 WAV，保留完整分析 |
+| `--focus ID` | 在摘要中附加指定轨道、总线或 master 的 FX 遥测 |
+| `--section NAME` 或 `--bars START..END` | 局部渲染，按小节编号从 1 开始，结束边界不包含在内 |
+| `--full` | 将完整报告同时返回 stdout。`--verbose-report` 另启各轨逐小节数据 |
+| `--no-cache` | 禁用缓存。第三方插件可能在重复计算时产生差异，做严格 A/B 比较时可先用 `freeze` 固定音源 |
+
+用 `report DIR` 读取已保存的摘要。用 `report DIR --track ID` 查看单轨分析，或加 `--fx ID` 获取单个效果器的遥测。预览中未计算的轨道分析需要重新执行普通渲染。用 `analyze FILE --full` 查看包括频段数据的独立音频分析。
+
+### 程序接口
+
+成功退出码为 0，stdout 包含 `{"ok":true,"result":...}`。全局 `--pretty` 启用缩进。失败时 stderr 返回带 `code` 和 `error` 的 JSON，命令行解析失败退出码为 2，执行失败为 1。`--help` 和 `--version` 返回人类可读文本。
+
+- `REV_CONFLICT` 时重新读取受影响的路径，按最新值重新判断。
+- `PARAM_OUT_OF_RANGE` 包含 `field`、`expected` 和 `actual`。单项 set 还返回 `path`。
+- `PATH_NOT_FOUND` 时先查看父对象。通过 `PATCH_FAILED` 的 `operation` 和 `path` 定位失败的 JSON Patch 操作。
+
+## 开发
+
+```sh
+cargo fmt --all --check
+cargo clippy --workspace --locked --all-targets -- -D warnings
+cargo test --workspace --locked
+```
+
+当前命令参数以 `./desk --help` 与各子命令的帮助为准。

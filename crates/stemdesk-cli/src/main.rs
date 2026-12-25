@@ -1,25 +1,25 @@
 mod audio_cmd;
+mod diagnostic;
 mod history;
 mod mutate;
+mod query;
 
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::{fs, io::Read};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Result, bail};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use serde_json::{Value, json};
 use stemdesk_clap::preset::inspect_surge_fxp;
 use stemdesk_engine::{compile_and_validate, freeze_project, render_project};
 use stemdesk_schema::{
     ALLOWED_BLOCK_SIZES, BarRange, DEFAULT_BLOCK_SIZE, DitherMode, FreezeOptions, OutputFormat,
-    RenderOptions, json_schema, parse_bar_range,
+    RenderOptions, parse_bar_range,
 };
 
-use crate::history::{
-    commit_project, list_snapshots, load_revision, save_snapshot, unified_diff_docs,
-};
-use crate::mutate::{run_patch, run_set};
+use crate::history::{list_snapshots, load_revision, save_snapshot, unified_diff_docs};
+use crate::mutate::{run_edit, run_patch, run_set, transact};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -28,6 +28,9 @@ use crate::mutate::{run_patch, run_set};
     about = "StemDesk vNext — Agent-Native Offline CLI DAW"
 )]
 struct Cli {
+    /// Indent JSON for interactive use
+    #[arg(long, global = true)]
+    pretty: bool,
     #[command(subcommand)]
     command: Command,
 }
@@ -66,12 +69,47 @@ impl From<CliDither> for DitherMode {
 enum Command {
     /// Emit Draft 2020-12 JSON Schema for StemDesk project files
     Schema {
+        /// One schema definition or FX type (e.g. TrackSpec, duck)
+        #[arg(long = "type")]
+        kind: Option<String>,
         #[arg(short, long)]
         out: Option<PathBuf>,
     },
 
     /// Validate project schema, assets, and DAG acyclicity
     Check { file: PathBuf },
+
+    /// Read one or more authoring paths without validating assets
+    Get {
+        file: PathBuf,
+        #[arg(required = true)]
+        keys: Vec<String>,
+    },
+
+    /// Inspect a saved render summary or one channel / effect
+    Report {
+        file: PathBuf,
+        #[arg(long, alias = "bus")]
+        track: Option<String>,
+        #[arg(long, requires = "track")]
+        fx: Option<String>,
+    },
+
+    /// Apply a JSON object of dot-path assignments in one validated transaction
+    Edit {
+        file: PathBuf,
+        #[arg(
+            long,
+            conflicts_with = "ops_file",
+            required_unless_present = "ops_file"
+        )]
+        ops: Option<String>,
+        /// Read a JSON object from a file or "-" for stdin
+        #[arg(long = "file")]
+        ops_file: Option<PathBuf>,
+        #[arg(long)]
+        if_rev: Option<String>,
+    },
 
     /// Print authoring JSON, compiled Canonical IR (--ir), or a filtered subtree
     Show {
@@ -80,7 +118,7 @@ enum Command {
         ir: bool,
         #[arg(long)]
         track: Option<String>,
-        #[arg(long)]
+        #[arg(long, conflicts_with = "track")]
         bus: Option<String>,
     },
 
@@ -90,6 +128,8 @@ enum Command {
         key: String,
         #[arg(allow_hyphen_values = true)]
         value: String,
+        #[arg(long)]
+        if_rev: Option<String>,
     },
 
     /// Atomic RFC 6902 JSON Patch / RFC 7396 Merge Patch (or inspect a Surge .fxp preset)
@@ -101,6 +141,8 @@ enum Command {
         patch_file: Option<PathBuf>,
         #[arg(long)]
         merge: bool,
+        #[arg(long)]
+        if_rev: Option<String>,
     },
 
     /// Render mix, stems, report.json, and portable settings.json atomically
@@ -114,6 +156,9 @@ enum Command {
         loop_render: bool,
         #[arg(long)]
         mix_only: bool,
+        /// Render the same mix without stem export, stem analysis, masking or per-bar metrics
+        #[arg(long, conflicts_with = "verbose_report")]
+        preview: bool,
         #[arg(long)]
         bars: Option<String>,
         #[arg(long)]
@@ -132,6 +177,12 @@ enum Command {
         dither: CliDither,
         #[arg(long)]
         verbose_report: bool,
+        /// Print the complete report instead of the summary
+        #[arg(long)]
+        full: bool,
+        /// Include FX metrics for one track, bus or master in the summary
+        #[arg(long, conflicts_with = "full")]
+        focus: Option<String>,
         #[arg(long = "clap-path")]
         clap_paths: Vec<PathBuf>,
     },
@@ -145,6 +196,8 @@ enum Command {
         bars: Option<String>,
         #[arg(long)]
         detailed_bars: bool,
+        #[arg(long)]
+        full: bool,
     },
 
     /// Compare a mix against a loudness-matched reference track
@@ -199,7 +252,12 @@ enum Command {
     Diff { file: PathBuf, revision: String },
 
     /// Restore a saved snapshot (matches full revision ID, latest tag, or unique prefix)
-    Restore { file: PathBuf, revision: String },
+    Restore {
+        file: PathBuf,
+        revision: String,
+        #[arg(long)]
+        if_rev: Option<String>,
+    },
 
     /// Discover and inspect cross-platform CLAP plugins
     Plugin(PluginArgs),
@@ -265,11 +323,37 @@ fn is_fxp_file(path: &Path) -> bool {
     false
 }
 
+fn read_ops(file: &Path) -> Result<String> {
+    if file == Path::new("-") {
+        let mut text = String::new();
+        std::io::stdin().read_to_string(&mut text)?;
+        Ok(text)
+    } else {
+        Ok(fs::read_to_string(file)?)
+    }
+}
+
 fn dispatch(cli: Cli) -> Result<Value> {
     match cli.command {
-        Command::Schema { out } => {
-            let schema = json_schema();
-            let val = serde_json::to_value(&schema)?;
+        Command::Get { file, keys } => query::read(&file, &keys),
+        Command::Report { file, track, fx } => {
+            query::report(&file, track.as_deref(), fx.as_deref())
+        }
+        Command::Edit {
+            file,
+            ops,
+            ops_file,
+            if_rev,
+        } => {
+            let text = match (ops, ops_file) {
+                (Some(s), None) => s,
+                (None, Some(p)) => read_ops(&p)?,
+                _ => bail!("Specify --ops or --file"),
+            };
+            run_edit(&fs::canonicalize(file)?, &text, if_rev.as_deref())
+        }
+        Command::Schema { out, kind } => {
+            let val = query::schema(kind.as_deref())?;
             if let Some(dest) = out {
                 if let Some(parent) = dest.parent()
                     && !parent.as_os_str().is_empty()
@@ -316,85 +400,61 @@ fn dispatch(cli: Cli) -> Result<Value> {
 
         Command::Show {
             file,
-            ir: show_ir,
+            ir,
             track,
             bus,
         } => {
-            let path = fs::canonicalize(&file).unwrap_or(file);
-            let (doc, ir) = compile_and_validate(&path)?;
-            if let Some(tid) = track {
-                if show_ir {
-                    let t = ir
-                        .tracks
-                        .get(&tid)
-                        .ok_or_else(|| anyhow::anyhow!("Unknown track: {tid}"))?;
-                    return Ok(serde_json::to_value(t)?);
-                }
-                let v = serde_json::to_value(&doc)?;
-                let t = v
-                    .get("tracks")
-                    .and_then(|m| m.get(&tid))
-                    .ok_or_else(|| anyhow::anyhow!("Unknown track: {tid}"))?;
-                return Ok(t.clone());
-            }
-            if let Some(bid) = bus {
-                if show_ir {
-                    let b = ir
-                        .buses
-                        .get(&bid)
-                        .ok_or_else(|| anyhow::anyhow!("Unknown bus: {bid}"))?;
-                    return Ok(serde_json::to_value(b)?);
-                }
-                let v = serde_json::to_value(&doc)?;
-                let b = v
-                    .get("buses")
-                    .and_then(|m| m.get(&bid))
-                    .ok_or_else(|| anyhow::anyhow!("Unknown bus: {bid}"))?;
-                return Ok(b.clone());
-            }
-            if show_ir {
-                Ok(serde_json::to_value(&ir)?)
+            let mut root: Value = if ir {
+                let (_, compiled) = compile_and_validate(&fs::canonicalize(file)?)?;
+                serde_json::to_value(compiled)?
             } else {
-                Ok(serde_json::to_value(&doc)?)
+                serde_json::from_str(&fs::read_to_string(file)?)?
+            };
+            for (field, id) in [("tracks", track), ("buses", bus)] {
+                if let Some(id) = id {
+                    return root
+                        .get_mut(field)
+                        .and_then(|m| m.get_mut(&id))
+                        .map(Value::take)
+                        .ok_or_else(|| {
+                            diagnostic::failure(
+                                "PATH_NOT_FOUND",
+                                json!({"path":format!("{field}.{id}")}),
+                                "Unknown track or bus",
+                            )
+                        });
+                }
             }
+            Ok(root)
         }
-
-        Command::Set { file, key, value } => {
-            let path = fs::canonicalize(&file).unwrap_or(file);
-            let (backup, parsed) = run_set(&path, &key, &value)?;
-            Ok(json!({
-                "backup": backup,
-                "updated": key,
-                "value": parsed,
-            }))
-        }
+        Command::Set {
+            file,
+            key,
+            value,
+            if_rev,
+        } => run_set(&fs::canonicalize(file)?, &key, &value, if_rev.as_deref()),
 
         Command::Patch {
             file,
             ops,
             patch_file,
             merge,
+            if_rev,
         } => {
-            let path = fs::canonicalize(&file).unwrap_or(file);
+            let path = fs::canonicalize(file)?;
             if ops.is_none() && patch_file.is_none() && !merge && is_fxp_file(&path) {
                 let info = inspect_surge_fxp(&path)?;
                 return Ok(serde_json::to_value(info)?);
             }
             let patch_str = match (ops, patch_file) {
                 (Some(s), None) => s,
-                (None, Some(pf)) => fs::read_to_string(&pf)
-                    .with_context(|| format!("Failed to read patch file {}", pf.display()))?,
+                (None, Some(pf)) => read_ops(&pf)?,
                 (Some(_), Some(_)) => bail!("Specify either --ops or --file, not both"),
                 (None, None) => bail!(
                     "Provide --ops '<json>' or --file <patch.json> (or pass a Surge .fxp file to inspect it)"
                 ),
             };
-            let (backup, count) = run_patch(&path, &patch_str, merge)?;
-            Ok(json!({
-                "backup": backup,
-                "mode": if merge { "merge_patch" } else { "json_patch" },
-                "operations": count,
-            }))
+            run_patch(&path, &patch_str, merge, if_rev.as_deref())
         }
 
         Command::Render {
@@ -403,6 +463,7 @@ fn dispatch(cli: Cli) -> Result<Value> {
             solo,
             loop_render,
             mix_only,
+            preview,
             bars,
             section,
             preroll_bars,
@@ -412,6 +473,8 @@ fn dispatch(cli: Cli) -> Result<Value> {
             format,
             dither,
             verbose_report,
+            full,
+            focus,
             clap_paths,
         } => {
             if !ALLOWED_BLOCK_SIZES.contains(&block_size) {
@@ -447,10 +510,22 @@ fn dispatch(cli: Cli) -> Result<Value> {
                 None
             };
 
+            if let Some(name) = &focus
+                && name != "master"
+                && !ir.tracks.contains_key(name)
+                && !ir.buses.contains_key(name)
+            {
+                bail!(diagnostic::failure(
+                    "TRACK_NOT_FOUND",
+                    json!({"track":name}),
+                    "Unknown focus channel"
+                ))
+            }
             let mut opts = RenderOptions::new(out);
             opts.solo = split_csv(solo);
             opts.loop_render = loop_render;
-            opts.export_stems = !mix_only;
+            opts.preview = preview;
+            opts.export_stems = !mix_only && !preview;
             opts.bar_range = bar_range;
             opts.preroll_bars = preroll_bars;
             opts.use_cache = !no_cache;
@@ -462,7 +537,11 @@ fn dispatch(cli: Cli) -> Result<Value> {
             opts.extra_clap_paths = clap_paths;
 
             let report = render_project(&path, &doc, &ir, &opts)?;
-            Ok(serde_json::to_value(report)?)
+            if full {
+                Ok(serde_json::to_value(report)?)
+            } else {
+                Ok(query::summary(&report, focus.as_deref()))
+            }
         }
 
         Command::Analyze {
@@ -470,7 +549,14 @@ fn dispatch(cli: Cli) -> Result<Value> {
             bpm,
             bars,
             detailed_bars,
-        } => audio_cmd::run_analyze(&file, bpm, bars.as_deref(), detailed_bars),
+            full,
+        } => {
+            let mut data = audio_cmd::run_analyze(&file, bpm, bars.as_deref(), detailed_bars)?;
+            if !full {
+                data.as_object_mut().unwrap().remove("bands");
+            }
+            Ok(data)
+        }
 
         Command::RefDiff { mix, reference } => audio_cmd::run_ref_diff(&mix, &reference),
 
@@ -516,8 +602,9 @@ fn dispatch(cli: Cli) -> Result<Value> {
 
         Command::Save { file, tag } => {
             let path = fs::canonicalize(&file).unwrap_or(file);
-            let (doc, _) = compile_and_validate(&path)?;
-            let rev = save_snapshot(&path, &doc, &tag)?;
+            let text = fs::read_to_string(&path)?;
+            stemdesk_schema::parse_project(&text)?;
+            let rev = save_snapshot(&path, &text, &tag)?;
             Ok(json!({ "revision": rev, "tag": tag }))
         }
 
@@ -533,7 +620,7 @@ fn dispatch(cli: Cli) -> Result<Value> {
 
         Command::Diff { file, revision } => {
             let path = fs::canonicalize(&file).unwrap_or(file);
-            let (cur_doc, _) = compile_and_validate(&path)?;
+            let cur_doc = fs::read_to_string(&path)?;
             let (resolved_id, old_doc) = load_revision(&path, &revision)?;
             let changes = unified_diff_docs(&old_doc, &resolved_id, &cur_doc, "current")?;
             Ok(json!({
@@ -542,24 +629,16 @@ fn dispatch(cli: Cli) -> Result<Value> {
             }))
         }
 
-        Command::Restore { file, revision } => {
-            let path = fs::canonicalize(&file).unwrap_or(file);
-            let (resolved_id, target_doc) = load_revision(&path, &revision)?;
-            let current_text = fs::read_to_string(&path)?;
-            let current_doc = stemdesk_schema::parse_project(&current_text)?;
-            // Validate target before creating backup or writing
-            let base_dir = path.parent().unwrap_or_else(|| Path::new("."));
-            stemdesk_schema::compile_project(
-                &target_doc,
-                base_dir,
-                Some(&stemdesk_engine::DefaultAssetValidator),
-            )?;
-            let backup = save_snapshot(&path, &current_doc, "before_restore")?;
-            commit_project(&path, &target_doc)?;
-            Ok(json!({
-                "backup": backup,
-                "restored": resolved_id,
-            }))
+        Command::Restore {
+            file,
+            revision,
+            if_rev,
+        } => {
+            let path = fs::canonicalize(file)?;
+            transact(&path, if_rev.as_deref(), "before_restore", |_| {
+                let (resolved, target) = load_revision(&path, &revision)?;
+                Ok((target, json!({"restored":resolved})))
+            })
         }
 
         Command::Plugin(args) => match args.sub {
@@ -584,33 +663,30 @@ fn dispatch(cli: Cli) -> Result<Value> {
 }
 
 fn main() -> ExitCode {
-    let cli = Cli::parse();
-    match dispatch(cli) {
-        Ok(result) => {
-            let envelope = json!({ "ok": true, "result": result });
-            match serde_json::to_string_pretty(&envelope) {
-                Ok(text) => {
-                    println!("{text}");
-                    ExitCode::SUCCESS
-                }
-                Err(e) => {
-                    eprintln!(
-                        "{}",
-                        json!({ "ok": false, "code": "SERIALIZE_ERROR", "error": e.to_string() })
-                    );
-                    ExitCode::FAILURE
-                }
-            }
-        }
-        Err(err) => {
+    let cli = match Cli::try_parse() {
+        Ok(c) => c,
+        Err(e) if !e.use_stderr() => e.exit(),
+        Err(e) => {
             eprintln!(
                 "{}",
-                json!({
-                    "ok": false,
-                    "code": "ERROR",
-                    "error": format!("{err:#}"),
-                })
+                json!({"ok":false,"code":"INVALID_ARGUMENT","error":e.to_string()})
             );
+            return ExitCode::from(2);
+        }
+    };
+    let pretty = cli.pretty;
+    match dispatch(cli) {
+        Ok(result) => {
+            let envelope = json!({"ok":true,"result":result});
+            if pretty {
+                println!("{envelope:#}")
+            } else {
+                println!("{envelope}")
+            }
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("{}", diagnostic::describe(&err));
             ExitCode::FAILURE
         }
     }
@@ -654,12 +730,13 @@ mod tests {
         let proj = dir.path().join("session.json");
         fs::write(&proj, SAMPLE_V2).unwrap();
 
-        let doc1 = stemdesk_schema::parse_project(SAMPLE_V2).unwrap();
-        let rev1 = save_snapshot(&proj, &doc1, "dry").unwrap();
+        let doc1 = SAMPLE_V2;
+        let rev1 = save_snapshot(&proj, doc1, "dry").unwrap();
         assert!(rev1.ends_with("-dry"));
 
         // Edit via `set` using named FX ID
-        let (backup, _) = run_set(&proj, "tracks.Bass.fx.sub_hp.hz", "60").unwrap();
+        let update = run_set(&proj, "tracks.Bass.fx.sub_hp.hz", "60", None).unwrap();
+        let backup = update["backup"].as_str().unwrap();
         assert!(backup.ends_with("-before_edit"));
 
         // Resolve by short tag `"dry"` (fixes v0.2 Bug #1!) AND by full revision ID
@@ -669,36 +746,37 @@ mod tests {
         assert_eq!(id_by_full, rev1);
 
         // Diff detects the hz change
-        let cur = stemdesk_schema::parse_project(&fs::read_to_string(&proj).unwrap()).unwrap();
+        let cur = fs::read_to_string(&proj).unwrap();
         let diff_lines = unified_diff_docs(&loaded_by_tag, &id_by_tag, &cur, "current").unwrap();
         assert!(diff_lines.iter().any(|l| l.contains("60")));
 
         // Patch via RFC 6902 and RFC 7396 merge patch
-        let (_, n_ops) = run_patch(
+        let patch = run_patch(
             &proj,
             r#"[{"op": "replace", "path": "/bpm", "value": 140}]"#,
             false,
+            None,
         )
         .unwrap();
-        assert_eq!(n_ops, 1);
+        assert_eq!(patch["operations"], 1);
 
-        let (_, _) = run_patch(&proj, r#"{"tail": 1.5}"#, true).unwrap();
+        run_patch(&proj, r#"{"tail": 1.5}"#, true, None).unwrap();
         let after_patch: Value = serde_json::from_str(&fs::read_to_string(&proj).unwrap()).unwrap();
         assert_eq!(after_patch["bpm"].as_f64(), Some(140.0));
         assert_eq!(after_patch["tail"].as_f64(), Some(1.5));
 
         // Bad patch is rejected atomically without corrupting file
         let before_bad = fs::read_to_string(&proj).unwrap();
-        assert!(run_patch(&proj, r#"{"bpm": 9999}"#, true).is_err());
+        assert!(run_patch(&proj, r#"{"bpm": 9999}"#, true, None).is_err());
         assert_eq!(fs::read_to_string(&proj).unwrap(), before_bad);
 
         // Restore by short tag "dry" restores original bpm=128 and writes before_restore backup
         let (resolved_id, target_doc) = load_revision(&proj, "dry").unwrap();
         assert_eq!(resolved_id, rev1);
-        let cur_doc = stemdesk_schema::parse_project(&fs::read_to_string(&proj).unwrap()).unwrap();
+        let cur_doc = fs::read_to_string(&proj).unwrap();
         let restore_backup = save_snapshot(&proj, &cur_doc, "before_restore").unwrap();
         assert!(restore_backup.ends_with("-before_restore"));
-        commit_project(&proj, &target_doc).unwrap();
+        history::replace_project(&proj, &target_doc).unwrap();
         let restored: Value = serde_json::from_str(&fs::read_to_string(&proj).unwrap()).unwrap();
         assert_eq!(restored["bpm"].as_f64(), Some(128.0));
 
@@ -709,7 +787,7 @@ mod tests {
 
     #[test]
     fn test_schema_generation_contains_both_formats() {
-        let s = serde_json::to_string(&json_schema()).unwrap();
+        let s = serde_json::to_string(&stemdesk_schema::json_schema()).unwrap();
         assert!(s.contains("ProjectV2"));
         assert!(s.contains("ProjectV1"));
         assert!(s.contains("ModularNodeSpec"));
