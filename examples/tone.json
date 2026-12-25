@@ -1,0 +1,11 @@
+{
+  "format": 1, "bpm": 120, "bars": 1, "tail": 0.5,
+  "tracks": {
+    "Tone": {
+      "notes": [[0, 1, 69, 0.8]],
+      "stack": {"voices": [[0, 0.12, 0], [-7, 0.05, -0.8], [7, 0.05, 0.8]], "harmonics": [1, 0.42, 0.25], "seed": 1},
+      "sends": {"Room": -16}
+    }
+  },
+  "buses": {"Room": {"fx": [{"type": "room", "seconds": 0.45, "wet": 1}]}}
+}

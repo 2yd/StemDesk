@@ -1,0 +1,10 @@
+#!/bin/sh
+set -eu
+top="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+py="${STEMDESK_PYTHON:-$top/.venv/bin/python}"
+if [ ! -x "$py" ]; then
+  echo "Run $top/setup first or set STEMDESK_PYTHON" >&2
+  exit 1
+fi
+export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 PYTHONDONTWRITEBYTECODE=1
+exec "$py" "$top/src/main.py" "$@"

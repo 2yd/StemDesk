@@ -1,0 +1,13 @@
+.venv/
+.build/
+.history/
+__pycache__/
+.DS_Store
+*.pyc
+*.wav
+*.flac
+*.mid
+*.mp3
+*.fxp
+.env*
+takes/
