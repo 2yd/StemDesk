@@ -1,0 +1,59 @@
+<header>
+  <div class="brand">
+    <div class="mark">
+      <i style="height: 12px"></i><i style="height: 24px"></i><i style="height: 17px"></i
+      ><i style="height: 28px"></i><i style="height: 10px"></i>
+    </div>
+    <b>StemDesk</b>
+  </div>
+  <div class="title"></div>
+  <div class="controls">
+    <button id="home" title="回到开头 (Home)"></button
+    ><button id="play" title="播放或暂停 (空格)"></button
+    ><button id="loop" title="循环播放 (L)"></button>
+    <div id="position"><time>00:00.000</time><small class="mono" id="beat"></small></div>
+    <div class="tempo mono">
+      <span><b id="bpm"></b><small>BPM</small></span
+      ><span id="meter"></span>
+    </div>
+  </div>
+  <div class="status"><button id="ear" title="切回总混 (Esc)"></button></div>
+</header>
+<main>
+  <section class="arrange">
+    <div class="tools">
+      <b>编排 <small></small></b>
+      <div class="tabs"><button id="notes">音符</button><button id="waves">波形</button></div>
+      <button id="expand"></button>
+    </div>
+    <div id="timeline">
+      <div id="master" class="row"></div>
+      <div id="scale" class="row">
+        <div class="name"><small>小节</small></div>
+        <div class="ruler">
+          <div class="marks"></div>
+          <div class="numbers"></div>
+        </div>
+      </div>
+      <div id="rows"></div>
+      <div id="head"><i></i></div>
+    </div>
+    <div id="bus"><div class="name">输出</div></div>
+  </section>
+  <aside>
+    <div class="asideTop flex between">
+      <span>轨道详情</span>
+      <div class="flex">
+        <button id="prev" title="上一轨"></button><span id="number" class="mono"></span
+        ><button id="next" title="下一轨"></button>
+      </div>
+    </div>
+    <div id="info">
+      <div id="summary"></div>
+      <div id="detailtabs" class="tab"></div>
+      <div id="detail"></div>
+    </div>
+  </aside>
+</main>
+<div id="tip"></div>
+<div id="message" role="alert"></div>

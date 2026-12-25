@@ -9,11 +9,18 @@
 ```sh
 ./setup
 ./desk check examples/tone.json
+./desk view examples/tone.json
 ./desk render examples/tone.json --preview -o takes/first
 ./desk report takes/first --track master
 ```
 
 `./setup` 运行 Release 构建，`./desk` 通过 Cargo 运行 Rust CLI。频繁调用时建议直接使用编译出的二进制，默认在 `target/release/desk`。Windows 可直接用 `cargo build --locked --release -p stemdesk-cli` 和 `target\release\desk.exe`。每次渲染指定一个新目录。旧 Python 原型不参与构建。
+
+## 查看工程
+
+`./desk view song.json` 渲染并生成同目录的 `song.html`。用浏览器打开即可离线播放、独听轨道和总线、切换音符与波形、查看音源、效果器和路由。空格播放或暂停，L 循环，Esc 返回总混。
+
+用 `-o views/song.html` 指定位置。再次运行会更新已有的 StemDesk 页面，保留其他 HTML 文件。支持 `--no-cache` 和 `--clap-path`。生成时需要工程素材和插件，查看时无需安装 StemDesk。文件内含完整的 24 位总混 WAV 和 16 位 FLAC 试听分轨，大型工程文件会较大。独听如需降低峰值，轨道详情会标出衰减量。
 
 ## Agent 工作流
 

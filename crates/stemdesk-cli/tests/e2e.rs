@@ -394,3 +394,122 @@ fn test_e2e_v2_showcase_with_real_surge_xt_and_fx() {
     assert!(rep["mix"]["lufs_i"].as_f64().unwrap() > -30.0);
     assert!(rep["pdc"]["total_samples"].as_u64().unwrap() >= 752);
 }
+fn view_data(html: &str) -> Value {
+    let raw = html
+        .split_once(r#"id="data">"#)
+        .unwrap()
+        .1
+        .split_once("</script>")
+        .unwrap()
+        .0;
+    serde_json::from_str(raw).unwrap()
+}
+
+#[test]
+fn view_embeds_rendered_mix_and_stems_and_preserves_existing_files() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let tmp = tempfile::tempdir().unwrap();
+    let file = tmp.path().join("tone.json");
+    let project = include_str!("../../../examples/tone.json");
+    fs::write(&file, project).unwrap();
+    let path = file.to_str().unwrap();
+    let html_path = file.with_extension("html");
+    let result = run_desk(&["view", path, "--no-cache"]);
+    assert_eq!(result["path"], html_path.to_str().unwrap());
+    assert_eq!(result["bytes"], html_path.metadata().unwrap().len());
+    assert_eq!(result["tracks"], 1);
+    assert_eq!(result["buses"], 1);
+    let html = fs::read_to_string(&html_path).unwrap();
+    let data = view_data(&html);
+    assert_eq!(data["duration"], 2.5);
+    assert_eq!(data["tracks"]["Tone"]["source"]["kind"], "stack");
+    assert_eq!(data["audio"].as_object().unwrap().len(), 3);
+    assert!(!html.contains("只读"));
+    let reference = tmp.path().join("reference");
+    run_desk(&[
+        "render",
+        path,
+        "--no-cache",
+        "-o",
+        reference.to_str().unwrap(),
+    ]);
+    for (id, channel) in data["audio"].as_object().unwrap() {
+        let marker = format!(r#"id="audio-{}">"#, channel["index"]);
+        let encoded = html
+            .split_once(&marker)
+            .unwrap()
+            .1
+            .split_once("</script>")
+            .unwrap()
+            .0;
+        let bytes = STANDARD.decode(encoded).unwrap();
+        if id == "master" {
+            assert_eq!(bytes, fs::read(reference.join("mix.wav")).unwrap());
+        } else {
+            let flac = tmp.path().join(format!("{id}.flac"));
+            fs::write(&flac, bytes).unwrap();
+            let decoded = stemdesk_dsp::io::read_audio(&flac, 48000).unwrap();
+            assert_eq!(decoded.len(), 120000);
+            let folder = if id == "Tone" { "tracks" } else { "buses" };
+            let wav = stemdesk_dsp::io::read_audio(
+                &reference.join(folder).join(format!("{id}.wav")),
+                48000,
+            )
+            .unwrap();
+            for (x, y) in decoded.left.iter().zip(wav.left) {
+                assert!((x - y).abs() <= 1. / 32768.);
+            }
+        }
+    }
+    run_desk(&["view", path, "--no-cache"]);
+    assert_eq!(fs::read_to_string(&file).unwrap(), project);
+    fs::write(&html_path, "unrelated page").unwrap();
+    for args in [vec!["view", path], vec!["view", path, "-o", path]] {
+        let output = Command::new(desk_bin()).args(args).output().unwrap();
+        assert!(!output.status.success());
+        assert!(output.stdout.is_empty());
+    }
+    assert_eq!(fs::read_to_string(&html_path).unwrap(), "unrelated page");
+    assert_eq!(fs::read_to_string(&file).unwrap(), project);
+}
+
+#[test]
+fn view_compiles_patterns_tempo_and_clips_and_escapes_project_strings() {
+    let tmp = tempfile::tempdir().unwrap();
+    write_synth_wav(&tmp.path().join("tone.wav"), 440., 0.15, 0.5, 5.);
+    let file = tmp.path().join("mixed.json");
+    let out = tmp.path().join("views/mixed.html");
+    let project = serde_json::json!({
+        "format":2,"bpm":110,"sample_rate":44100,"time_sig":[7,8],"tail":0.25,
+        "tempo_map":[{"beat":0,"bpm":110,"curve":"linear"},{"beat":3.5,"bpm":160}],
+        "sections":[{"name":"A","bars":2,"comment":"</script><script>bad()</script>"}],
+        "patterns":{"pulse":{"length_beats":1,"notes":[[0,0.25,60,0.7]]}},
+        "tracks":{
+            "Note":{"clips":[{"pattern":"pulse","start_beat":1,"repeat":5}],
+                "stack":{"voices":[[0,0.2,0]],"harmonics":[1]},"output":"Sub"},
+            "Audio":{"clips":[{"file":"tone.wav","start_beat":2}],"sends":{"Room":-12}},
+            "Muted":{"file":"tone.wav","mute":true}
+        },
+        "buses":{"Sub":{"output":"Room"},"Room":{}}
+    });
+    fs::write(&file, project.to_string()).unwrap();
+    run_desk(&["view", file.to_str().unwrap(), "-o", out.to_str().unwrap()]);
+    let html = fs::read_to_string(&out).unwrap();
+    let data = view_data(&html);
+    assert!(!html.contains("</script><script>bad()"));
+    assert_eq!(
+        data["sections"][0]["comment"],
+        project["sections"][0]["comment"]
+    );
+    assert_eq!(
+        data["tracks"]["Audio"]["source"]["clips"][0]["file"],
+        "tone.wav"
+    );
+    assert_eq!(data["tracks"]["Note"]["source"]["notes"][4]["beat"], 5.0);
+    assert_eq!(data["tempo"]["time_sig"]["num"], 7);
+    assert_eq!(data["tempo"]["segments"][0]["curve"], "linear");
+    assert_eq!(data["buses"]["Sub"]["output"]["id"], "Room");
+    assert_eq!(data["tracks"]["Muted"]["mute"], true);
+    assert!(data["audio"].get("Muted").is_none());
+    assert_eq!(data["audio"].as_object().unwrap().len(), 5);
+}

@@ -3,6 +3,7 @@ mod diagnostic;
 mod history;
 mod mutate;
 mod query;
+mod view;
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -78,6 +79,18 @@ enum Command {
 
     /// Validate project schema, assets, and DAG acyclicity
     Check { file: PathBuf },
+
+    /// Render an offline, interactive HTML view of a project and its stems
+    View {
+        file: PathBuf,
+        /// Defaults to the project path with an .html extension
+        #[arg(short, long)]
+        out: Option<PathBuf>,
+        #[arg(long)]
+        no_cache: bool,
+        #[arg(long = "clap-path")]
+        clap_paths: Vec<PathBuf>,
+    },
 
     /// Read one or more authoring paths without validating assets
     Get {
@@ -369,6 +382,12 @@ fn dispatch(cli: Cli) -> Result<Value> {
             }
         }
 
+        Command::View {
+            file,
+            out,
+            no_cache,
+            clap_paths,
+        } => view::export(file, out, no_cache, clap_paths),
         Command::Check { file } => {
             let path = fs::canonicalize(&file).unwrap_or(file);
             let (doc, ir) = compile_and_validate(&path)?;
