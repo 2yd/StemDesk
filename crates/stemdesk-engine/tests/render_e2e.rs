@@ -1,0 +1,285 @@
+use std::path::Path;
+
+use stemdesk_dsp::io::read_audio;
+use stemdesk_engine::{compile_and_validate, freeze_project, render_project};
+use stemdesk_schema::{BarRange, FreezeOptions, RenderOptions};
+
+#[test]
+fn test_e2e_examples_tone_v1_render_cache_loop_and_settings_roundtrip() {
+    let tmp = tempfile::tempdir().unwrap();
+    let project_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("examples")
+        .join("tone.json");
+
+    let (doc, ir) = compile_and_validate(&project_path).unwrap();
+    let cache_dir = tmp.path().join(".cache");
+
+    // 1. Cold render
+    let out1 = tmp.path().join("take1");
+    let mut opts1 = RenderOptions::new(out1.clone());
+    opts1.cache_dir = Some(cache_dir.clone());
+    let rep1 = render_project(&project_path, &doc, &ir, &opts1).unwrap();
+    assert!(out1.join("mix.wav").is_file());
+    assert!(out1.join("tracks/Tone.wav").is_file());
+    assert!(out1.join("buses/Room.wav").is_file());
+    assert!(out1.join("report.json").is_file());
+    assert!(out1.join("settings.json").is_file());
+    assert_eq!(rep1.cache.source_misses, 1);
+    assert!(rep1.mix.true_peak_dbtp <= -0.99);
+    assert!(rep1.mix.lufs_i.is_some());
+
+    // Re-rendering to existing directory MUST fail cleanly
+    assert!(render_project(&project_path, &doc, &ir, &opts1).is_err());
+
+    // 2. Warm cached render: bit-identical mix.wav & full cache hits!
+    let out2 = tmp.path().join("take2");
+    let mut opts2 = RenderOptions::new(out2.clone());
+    opts2.cache_dir = Some(cache_dir.clone());
+    let rep2 = render_project(&project_path, &doc, &ir, &opts2).unwrap();
+    assert!(
+        rep2.cache.node_hits >= 2,
+        "expected cached track+bus+master hits, got {:?}",
+        rep2.cache
+    );
+    assert_eq!(
+        std::fs::read(out1.join("mix.wav")).unwrap(),
+        std::fs::read(out2.join("mix.wav")).unwrap(),
+        "cached render must be byte-identical to cold render"
+    );
+
+    // 3. Re-open settings.json from output dir and re-render with --loop & --mix-only
+    let settings_path = out1.join("settings.json");
+    let (doc_s, ir_s) = compile_and_validate(&settings_path).unwrap();
+    let out3 = tmp.path().join("loop_mix_only");
+    let mut opts3 = RenderOptions::new(out3.clone());
+    opts3.loop_render = true;
+    opts3.export_stems = false;
+    opts3.cache_dir = Some(cache_dir);
+    let rep3 = render_project(&settings_path, &doc_s, &ir_s, &opts3).unwrap();
+    assert!(rep3.loop_render);
+    assert_eq!(rep3.mix.frames, ir_s.bar_frames as usize);
+    assert!(!out3.join("tracks").exists());
+    assert!(rep3.tracks.contains_key("Tone"));
+}
+
+#[test]
+fn test_e2e_v2_pdc_alignment_sidechain_range_preroll_cache_and_freeze() {
+    let tmp = tempfile::tempdir().unwrap();
+    let project_path = tmp.path().join("song.json");
+    let cache_dir = tmp.path().join(".cache");
+
+    // 4-bar v2 project:
+    // - Muted Kick (dry sidechain key)
+    // - Pad track with 4-bar note + linear-phase FIR image (512 samples latency) -> MusicBus
+    // - Lead track with 0-latency gain -> MusicBus (PDC MUST delay Lead by 512 samples!)
+    // - MusicBus with pre-fader send to VerbBus (room) + Master lookahead limiter (240 samples latency)
+    let json = r#"{
+        "format": 2,
+        "bpm": 120,
+        "bars": 4,
+        "tail": 0.5,
+        "tracks": {
+            "Kick": {
+                "mute": true,
+                "stack": {"voices": [[0, 0.7, 0]], "harmonics": [1], "seed": 7, "release": 50},
+                "notes": [[0, 0.25, 36, 1.0], [1, 0.25, 36, 1.0], [2, 0.25, 36, 1.0], [3, 0.25, 36, 1.0],
+                          [4, 0.25, 36, 1.0], [5, 0.25, 36, 1.0], [6, 0.25, 36, 1.0], [7, 0.25, 36, 1.0],
+                          [8, 0.25, 36, 1.0], [9, 0.25, 36, 1.0], [10, 0.25, 36, 1.0], [11, 0.25, 36, 1.0]]
+            },
+            "Pad": {
+                "stack": {"voices": [[0, 0.2, 0], [12, 0.12, -0.7], [-12, 0.12, 0.7]], "harmonics": [1, 0.5, 0.3], "seed": 11},
+                "notes": [[0, 14.0, 57, 0.85]],
+                "output": "MusicBus",
+                "sends": {"VerbBus": {"gain": -12, "tap": "pre_fader"}},
+                "fx": [
+                    {"id": "img_lin", "type": "image", "hz": 200, "low": 0.0, "high": 1.2, "phase": "linear"},
+                    {"id": "duck_k", "type": "duck", "sidechain": {"source": "Kick", "tap": "dry"}, "threshold": -30, "depth": 6}
+                ]
+            },
+            "Lead": {
+                "stack": {"voices": [[0, 0.18, 0]], "harmonics": [1, 0.35], "seed": 22},
+                "notes": [[4, 2.0, 69, 0.9], [8, 2.0, 72, 0.9]],
+                "output": "MusicBus",
+                "fx": [
+                    {"id": "trim", "type": "gain", "db": -3},
+                    {"id": "bypassed_lim", "type": "limit", "bypass": true}
+                ]
+            }
+        },
+        "buses": {
+            "MusicBus": {"output": "master", "fx": [{"id": "bus_comp", "type": "compress", "threshold": -18, "ratio": 3}]},
+            "VerbBus": {"output": "master", "fx": [{"id": "verb", "type": "room", "seconds": 0.6, "wet": 1.0}]}
+        },
+        "master": {
+            "fx": [{"id": "master_lim", "type": "limit", "ceiling_dbtp": -1.0, "lookahead_ms": 5.0}]
+        }
+    }"#;
+    std::fs::write(&project_path, json).unwrap();
+    let (doc, ir) = compile_and_validate(&project_path).unwrap();
+
+    // 1. Full render -> verify PDC (512 image + 240 master limit = 752 samples), bypassed_lim = 0 lat
+    let full_out = tmp.path().join("full");
+    let mut opts = RenderOptions::new(full_out.clone());
+    opts.cache_dir = Some(cache_dir.clone());
+    let rep = render_project(&project_path, &doc, &ir, &opts).unwrap();
+    assert_eq!(rep.pdc.total_samples, 512 + 240);
+    assert!(
+        !rep.tracks.contains_key("Kick"),
+        "muted sidechain key must not appear as audible track stem"
+    );
+    assert!(rep.tracks.contains_key("Pad"));
+    assert!(rep.tracks.contains_key("Lead"));
+    assert!(rep.mix.true_peak_dbtp <= -0.95);
+    let pad_tele = &rep.fx_telemetry["Pad"];
+    assert!(
+        pad_tele
+            .iter()
+            .any(|t| t.fx_id == "duck_k" && t.max_gr_db.unwrap_or(0.0) > 1.0)
+    );
+    let lead_tele = &rep.fx_telemetry["Lead"];
+    assert!(
+        lead_tele
+            .iter()
+            .any(|t| t.fx_id == "bypassed_lim" && t.bypassed && t.latency_samples == 0)
+    );
+
+    // 2. Range render (--bars 2..4 = bars 2 & 3) -> automatic pre-roll pulls back to beat 0 for overlapping Pad note!
+    let range_out = tmp.path().join("range_2_4");
+    let mut ropts = RenderOptions::new(range_out.clone());
+    ropts.bar_range = Some(BarRange {
+        start_bar: 2,
+        end_bar: 4,
+    });
+    ropts.cache_dir = Some(cache_dir.clone());
+    let rrep = render_project(&project_path, &doc, &ir, &ropts).unwrap();
+    assert_eq!(rrep.bars, 2);
+    assert_eq!(rrep.render_range.start_bar, 2);
+    assert_eq!(rrep.render_range.end_bar, 4);
+    assert!(rrep.render_range.preroll_frames > 0);
+    assert_eq!(
+        rrep.mix.per_bar.iter().map(|b| b.bar).collect::<Vec<_>>(),
+        vec![2, 3]
+    );
+    assert!(
+        rrep.mix.peak_dbfs > -40.0,
+        "Pad sustaining from bar 1 must be audible in bars 2..4!"
+    );
+
+    // 3. Partial freeze (--tracks Pad) + re-render twice -> byte-identical mix!
+    let freeze_dir = tmp.path().join("frozen_partial");
+    let mut fopts = FreezeOptions::default_enabled();
+    fopts.tracks = Some(vec!["Pad".into()]);
+    fopts.cache_dir = Some(cache_dir.clone());
+    let fres = freeze_project(&project_path, &doc, &ir, &freeze_dir, &fopts).unwrap();
+    assert_eq!(fres.tracks, vec!["Pad".to_owned()]);
+    assert!(freeze_dir.join("audio/Pad.wav").is_file());
+    assert!(!freeze_dir.join("audio/Lead.wav").exists());
+
+    let frozen_proj = freeze_dir.join("frozen.json");
+    let (fdoc, fir) = compile_and_validate(&frozen_proj).unwrap();
+    let fa = tmp.path().join("fa");
+    let fb = tmp.path().join("fb");
+    let mut oa = RenderOptions::new(fa.clone());
+    oa.use_cache = false;
+    let mut ob = RenderOptions::new(fb.clone());
+    ob.use_cache = false;
+    render_project(&frozen_proj, &fdoc, &fir, &oa).unwrap();
+    render_project(&frozen_proj, &fdoc, &fir, &ob).unwrap();
+    assert_eq!(
+        std::fs::read(fa.join("mix.wav")).unwrap(),
+        std::fs::read(fb.join("mix.wav")).unwrap(),
+        "frozen project must render byte-identically"
+    );
+}
+
+#[test]
+fn test_e2e_real_surge_xt_and_surge_effects_project_with_cache() {
+    let surge_path = Path::new("/usr/lib/clap/Surge XT.clap");
+    let fx_path = Path::new("/usr/lib/clap/Surge XT Effects.clap");
+    let fxp_path =
+        Path::new("/usr/share/surge-xt/patches_3rdparty/Kyurumi/Leads/Road To Ascend.fxp");
+    if !surge_path.exists() || !fx_path.exists() || !fxp_path.exists() {
+        eprintln!("Skipping real Surge XT e2e test");
+        return;
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let project_path = tmp.path().join("surge_song.json");
+    let cache_dir = tmp.path().join(".cache");
+
+    let json = format!(
+        r#"{{
+            "format": 2,
+            "bpm": 120,
+            "bars": 1,
+            "tail": 0.5,
+            "tracks": {{
+                "Synth": {{
+                    "clap": {{
+                        "plugin": "org.surge-synth-team.surge-xt",
+                        "preset": {{"surge_fxp": "{}"}},
+                        "macros": {{"Reverb": 0.15, "Color": 0.6}},
+                        "params": {{
+                            "A Filter 1 Cutoff": [[0, 0.25], [2, 0.85]]
+                        }}
+                    }},
+                    "notes": [[0, 1.5, 60, 0.9], [2, 1.5, 67, 0.85]],
+                    "fx": [
+                        {{
+                            "id": "surge_fx",
+                            "type": "clap",
+                            "plugin": "org.surge-synth-team.surge-xt-fx",
+                            "params": {{"FX Type": 0.05}},
+                            "wet": 0.4
+                        }}
+                    ]
+                }}
+            }},
+            "master": {{
+                "fx": [{{"id": "lim", "type": "limit", "ceiling_dbtp": -1.0}}]
+            }}
+        }}"#,
+        fxp_path.display()
+    );
+    std::fs::write(&project_path, &json).unwrap();
+    let (doc, ir) = compile_and_validate(&project_path).unwrap();
+
+    // Cold render with Surge XT + Surge XT Effects
+    let out1 = tmp.path().join("surge_take1");
+    let mut o1 = RenderOptions::new(out1.clone());
+    o1.cache_dir = Some(cache_dir.clone());
+    let r1 = render_project(&project_path, &doc, &ir, &o1).unwrap();
+    assert!(r1.mix.peak_dbfs > -30.0);
+    assert!(r1.mix.true_peak_dbtp <= -0.95);
+    assert_eq!(r1.cache.source_misses, 1);
+
+    // Warm render: Surge XT is cached (bit-identical even though Surge XT oscillators are non-deterministic!)
+    let out2 = tmp.path().join("surge_take2");
+    let mut o2 = RenderOptions::new(out2.clone());
+    o2.cache_dir = Some(cache_dir.clone());
+    let r2 = render_project(&project_path, &doc, &ir, &o2).unwrap();
+    assert!(r2.cache.node_hits >= 1);
+    assert_eq!(
+        read_audio(&out1.join("mix.wav"), 48_000).unwrap(),
+        read_audio(&out2.join("mix.wav"), 48_000).unwrap()
+    );
+
+    // Tweaking ONLY master gain keeps Synth Layer A & B cached (source_hits/node_hits > 0)!
+    let json_master_edit = json.replace(r#""master": {"#, r#""master": { "gain": -3.0,"#);
+    std::fs::write(&project_path, &json_master_edit).unwrap();
+    let (doc3, ir3) = compile_and_validate(&project_path).unwrap();
+    let out3 = tmp.path().join("surge_take3");
+    let mut o3 = RenderOptions::new(out3.clone());
+    o3.cache_dir = Some(cache_dir);
+    let r3 = render_project(&project_path, &doc3, &ir3, &o3).unwrap();
+    assert!(
+        r3.cache.node_hits >= 1,
+        "Synth node must remain cached on master-only edit: {:?}",
+        r3.cache
+    );
+    assert!(r3.mix.rms_dbfs < r1.mix.rms_dbfs);
+}
