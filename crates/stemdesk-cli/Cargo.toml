@@ -17,11 +17,8 @@ stemdesk-engine.workspace = true
 clap.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-schemars.workspace = true
 json-patch.workspace = true
 similar.workspace = true
 chrono.workspace = true
 anyhow.workspace = true
-
-[dev-dependencies]
 tempfile.workspace = true

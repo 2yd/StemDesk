@@ -206,6 +206,7 @@ pub struct RenderReport {
     pub report: String,
     pub bpm: f64,
     pub bars: u32,
+    #[serde(rename = "loop")]
     pub loop_render: bool,
     pub sample_rate: u32,
     pub render_range: RenderRangeReport,
