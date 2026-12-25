@@ -1,12 +1,30 @@
+//! Audio Build Engine for StemDesk vNext:
+//! General Audio/Control DAG, exact multi-tap PDC solver, two-layer BLAKE3 incremental cache,
+//! `rayon` level-parallel block streaming, `--bars`/`--section` automatic pre-roll,
+//! atomic staged rendering, and deterministic `freeze`.
+
+pub mod cache;
+pub mod clap_bridge;
+pub mod dag;
+pub mod executor;
+pub mod freeze;
+pub mod pdc;
+pub mod range;
+pub mod render;
+pub mod strip;
+
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use serde::{Deserialize, Serialize};
 use stemdesk_schema::{
-    AssetValidator, AudioFileMeta, CanonicalProject, FreezeOptions, NodeId, PdcReport,
-    ProjectDocument, RawMidiNote, RenderOptions, RenderReport, SchemaError,
+    AssetValidator, AudioFileMeta, CanonicalProject, ProjectDocument, RawMidiNote, SchemaError,
 };
 use thiserror::Error;
+
+pub use dag::{AudioDag, compile_dag};
+pub use freeze::{FreezeResult, freeze_project};
+pub use pdc::{NodeLatencies, NodePdcPlan, PdcPlan, SlotPdcPlan, solve_pdc, solve_pdc_with_sr};
+pub use render::render_project;
 
 #[derive(Debug, Error)]
 pub enum EngineError {
@@ -53,26 +71,6 @@ impl AssetValidator for DefaultAssetValidator {
     }
 }
 
-#[derive(Debug, Clone)]
-pub struct AudioDag;
-
-#[derive(Debug, Clone, Default)]
-pub struct NodeLatencies {
-    pub source_latency: BTreeMap<NodeId, usize>,
-    pub fx_latencies: BTreeMap<NodeId, Vec<usize>>,
-}
-
-#[derive(Debug, Clone, Default)]
-pub struct PdcPlan {
-    pub report: PdcReport,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct FreezeResult {
-    pub project: String,
-    pub tracks: Vec<String>,
-}
-
 pub fn compile_and_validate(
     project_path: &Path,
 ) -> Result<(ProjectDocument, CanonicalProject), EngineError> {
@@ -80,34 +78,4 @@ pub fn compile_and_validate(
         project_path,
         Some(&DefaultAssetValidator),
     )?)
-}
-
-pub fn compile_dag(
-    _ir: &CanonicalProject,
-    _solo: Option<&[String]>,
-) -> Result<AudioDag, EngineError> {
-    unimplemented!("stemdesk-engine::compile_dag implemented by plugin-eng in Step 2.1")
-}
-
-pub fn solve_pdc(_dag: &AudioDag, _latencies: &NodeLatencies) -> PdcPlan {
-    unimplemented!("stemdesk-engine::solve_pdc implemented by plugin-eng in Step 2.1")
-}
-
-pub fn render_project(
-    _project_path: &Path,
-    _doc: &ProjectDocument,
-    _ir: &CanonicalProject,
-    _opts: &RenderOptions,
-) -> Result<RenderReport, EngineError> {
-    unimplemented!("stemdesk-engine::render_project implemented by plugin-eng in Step 2.1")
-}
-
-pub fn freeze_project(
-    _project_path: &Path,
-    _doc: &ProjectDocument,
-    _ir: &CanonicalProject,
-    _output_dir: &Path,
-    _opts: &FreezeOptions,
-) -> Result<FreezeResult, EngineError> {
-    unimplemented!("stemdesk-engine::freeze_project implemented by plugin-eng in Step 2.1")
 }
