@@ -335,3 +335,82 @@ fn concurrent_writers_with_same_rev_only_commit_once() {
         1
     );
 }
+
+#[test]
+fn init_in_current_directory_accepts_bare_filename() {
+    let tmp = project();
+    let dir = tmp.path();
+    run(dir, &["render", "p.json", "--preview", "-o", "raw"]);
+    for format in ["1", "2"] {
+        let target = format!("song{format}.json");
+        run(
+            dir,
+            &[
+                "init",
+                &target,
+                "raw/mix.wav",
+                "--bpm",
+                "120",
+                "--format",
+                format,
+            ],
+        );
+        run(dir, &["check", &target]);
+        let doc: Value = serde_json::from_slice(&fs::read(dir.join(&target)).unwrap()).unwrap();
+        assert_eq!(doc["tracks"]["mix"]["file"], "raw/mix.wav");
+    }
+}
+
+#[test]
+fn rendered_settings_survive_moving_project_with_relative_output() {
+    let tmp = project();
+    let dir = tmp.path();
+    run(dir, &["render", "p.json", "--preview", "-o", "assets"]);
+    run(
+        dir,
+        &[
+            "init",
+            "session/song.json",
+            "assets/mix.wav",
+            "--bpm",
+            "120",
+        ],
+    );
+    run(
+        dir,
+        &[
+            "render",
+            "session/song.json",
+            "--preview",
+            "-o",
+            "takes/first",
+        ],
+    );
+    let doc: Value =
+        serde_json::from_slice(&fs::read(dir.join("takes/first/settings.json")).unwrap()).unwrap();
+    assert_eq!(doc["tracks"]["mix"]["file"], "../../assets/mix.wav");
+    let moved = tempfile::tempdir().unwrap();
+    for name in ["assets", "takes"] {
+        fs::rename(dir.join(name), moved.path().join(name)).unwrap();
+    }
+    run(moved.path(), &["check", "takes/first/settings.json"]);
+}
+
+#[test]
+fn partial_freeze_keeps_unfrozen_assets_relative() {
+    let tmp = project();
+    let dir = tmp.path();
+    run(dir, &["render", "p.json", "--preview", "-o", "assets"]);
+    let mut doc: Value = serde_json::from_str(SAMPLE).unwrap();
+    doc["tracks"]["Dry"] = json!({"file":"assets/mix.wav"});
+    fs::write(dir.join("two.json"), doc.to_string()).unwrap();
+    run(
+        dir,
+        &["freeze", "two.json", "--tracks", "Bass", "-o", "print"],
+    );
+    let frozen: Value =
+        serde_json::from_slice(&fs::read(dir.join("print/frozen.json")).unwrap()).unwrap();
+    assert_eq!(frozen["tracks"]["Dry"]["file"], "../assets/mix.wav");
+    assert_eq!(frozen["tracks"]["Bass"]["file"], "audio/Bass.wav");
+    run(dir, &["check", "print/frozen.json"]);
+}

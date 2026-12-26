@@ -340,7 +340,9 @@ pub fn render_project(
     rewrite_project_paths(
         &mut portable_doc,
         project_base,
-        &opts.output_dir,
+        // The final path cannot be canonicalized before commit. The staging
+        // directory is an existing sibling, so external relative paths match.
+        stage.path(),
         &BTreeSet::new(),
     );
     let settings_json = serde_json::to_string_pretty(&portable_doc)

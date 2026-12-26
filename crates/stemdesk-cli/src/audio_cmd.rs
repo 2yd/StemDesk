@@ -74,9 +74,13 @@ pub fn run_init(
         bail!("Provide at least one audio file");
     }
 
-    let parent = project_path.parent().unwrap_or_else(|| Path::new("."));
+    // A bare filename has an empty parent, which cannot be canonicalized.
+    let parent = project_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent)?;
-    let parent_abs = fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
+    let parent_abs = fs::canonicalize(parent)?;
 
     let mut longest_secs = 0.0_f64;
     let mut entries: Vec<(String, String)> = Vec::with_capacity(audio_files.len());

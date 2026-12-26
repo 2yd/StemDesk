@@ -305,17 +305,14 @@ pub fn freeze_project(
         }
     }
 
-    rewrite_project_paths(&mut frozen_doc, project_base, output_dir, &frozen_set);
+    // Resolve external assets against the existing sibling before the rename.
+    rewrite_project_paths(&mut frozen_doc, project_base, stage.path(), &frozen_set);
 
     let frozen_json_path = stage.path().join("frozen.json");
     let frozen_json = serde_json::to_string_pretty(&frozen_doc)
         .map_err(|e| EngineError::Message(format!("Failed to serialize frozen.json: {e}")))?;
     fs::write(&frozen_json_path, format!("{frozen_json}\n"))?;
 
-    // Validate the frozen bundle directly via stemdesk-schema BEFORE committing!
-    // Note: unfrozen relative paths were rewritten relative to `output_dir`, which is a sibling
-    // of `stage.path()` in the exact same parent directory, so all `..` relative paths resolve
-    // identically during staging validation!
     stemdesk_schema::load_and_compile(&frozen_json_path, Some(&DefaultAssetValidator))?;
 
     stage.commit(output_dir)?;
