@@ -1,9 +1,9 @@
 use stemdesk_schema::{
     AudioProcessor, Param, ProcessContext, ProcessorTelemetry, SaturateMode, StereoBlockMut,
-    db_to_amp,
+    SvfMode, db_to_amp,
 };
 
-use crate::dsp_core::{DcBlocker, Lr4Crossover3, Oversampler, waveshape};
+use crate::dsp_core::{DcBlocker, Lr4Crossover3, Oversampler, TptSvf, waveshape};
 use crate::fx::filter::RmsStats;
 use crate::param::ParamEvaluator;
 
@@ -260,6 +260,255 @@ impl AudioProcessor for MultibandDriveFx {
         ProcessorTelemetry {
             fx_id: self.id.clone(),
             fx_type: "multiband_drive".into(),
+            latency_samples: self.latency_samples(),
+            input_rms_dbfs: in_rms,
+            output_rms_dbfs: out_rms,
+            ..Default::default()
+        }
+    }
+}
+
+/// Bit-depth quantizer + zero-order-hold sample-rate reducer for chiptune / speedcore crunch.
+pub struct BitcrushFx {
+    id: String,
+    bits: Param,
+    rate_hz: Param,
+    sr: f64,
+    phase: f64,
+    hold_l: f64,
+    hold_r: f64,
+    ev_bits: ParamEvaluator,
+    ev_rate: ParamEvaluator,
+    stats: RmsStats,
+}
+
+impl BitcrushFx {
+    pub fn new(id: String, bits: Param, rate_hz: Param, sr: u32, max_block_size: usize) -> Self {
+        Self {
+            id,
+            bits,
+            rate_hz,
+            sr: sr as f64,
+            phase: 1.0,
+            hold_l: 0.0,
+            hold_r: 0.0,
+            ev_bits: ParamEvaluator::new(max_block_size),
+            ev_rate: ParamEvaluator::new(max_block_size),
+            stats: RmsStats::default(),
+        }
+    }
+}
+
+impl AudioProcessor for BitcrushFx {
+    fn reset(&mut self, sample_rate: u32, max_block_size: usize) {
+        self.sr = sample_rate as f64;
+        self.phase = 1.0;
+        self.hold_l = 0.0;
+        self.hold_r = 0.0;
+        self.ev_bits = ParamEvaluator::new(max_block_size);
+        self.ev_rate = ParamEvaluator::new(max_block_size);
+        self.stats.reset();
+    }
+
+    fn latency_samples(&self) -> usize {
+        0
+    }
+
+    fn process(&mut self, io: &mut StereoBlockMut<'_>, ctx: &ProcessContext<'_>) {
+        let n = ctx.block_len;
+        let bits_b = self.ev_bits.eval_block(&self.bits, ctx, (1.0, 24.0));
+        let rate_b = self
+            .ev_rate
+            .eval_block(&self.rate_hz, ctx, (200.0, self.sr));
+
+        for i in 0..n {
+            let il = io.left[i];
+            let ir = io.right[i];
+            self.stats.record_in(il, ir);
+
+            let rate = rate_b.at(i).clamp(200.0, self.sr);
+            self.phase += rate / self.sr;
+            if self.phase >= 1.0 {
+                self.phase -= self.phase.floor();
+                let b = bits_b.at(i).clamp(1.0, 24.0);
+                if b < 23.5 {
+                    let levels = 2.0_f64.powf(b - 1.0);
+                    self.hold_l = (il * levels).round() / levels;
+                    self.hold_r = (ir * levels).round() / levels;
+                } else {
+                    self.hold_l = il;
+                    self.hold_r = ir;
+                }
+            }
+
+            io.left[i] = self.hold_l;
+            io.right[i] = self.hold_r;
+            self.stats.record_out(self.hold_l, self.hold_r);
+        }
+    }
+
+    fn reset_telemetry(&mut self) {
+        self.stats.reset();
+    }
+
+    fn telemetry(&self) -> ProcessorTelemetry {
+        let (in_rms, out_rms) = self.stats.finalize();
+        ProcessorTelemetry {
+            fx_id: self.id.clone(),
+            fx_type: "bitcrush".into(),
+            latency_samples: 0,
+            input_rms_dbfs: in_rms,
+            output_rms_dbfs: out_rms,
+            ..Default::default()
+        }
+    }
+}
+
+/// Adjustable-knee Studio Hard/Soft Clipper with oversampling, optional asymmetric even-harmonic
+/// warmth, DC blocking, and smooth post-clip low-pass tone control (StandardCLIP / KClip style).
+pub struct ClipperFx {
+    id: String,
+    ceiling_db: Param,
+    drive_db: Param,
+    knee_db: f64,
+    asymmetry: f64,
+    tone_hz: f64,
+    oversample: u8,
+    sr: f64,
+    os_l: Oversampler,
+    os_r: Oversampler,
+    dc_l: DcBlocker,
+    dc_r: DcBlocker,
+    lp_l: TptSvf,
+    lp_r: TptSvf,
+    ev_ceil: ParamEvaluator,
+    ev_drive: ParamEvaluator,
+    stats: RmsStats,
+}
+
+impl ClipperFx {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        id: String,
+        ceiling_db: Param,
+        drive_db: Param,
+        knee_db: f64,
+        asymmetry: f64,
+        tone_hz: f64,
+        oversample: u8,
+        sr: u32,
+        max_block_size: usize,
+    ) -> Self {
+        let mut s = Self {
+            id,
+            ceiling_db,
+            drive_db,
+            knee_db: knee_db.clamp(0.0, 18.0),
+            asymmetry: asymmetry.clamp(-0.5, 0.5),
+            tone_hz: tone_hz.clamp(500.0, 22_000.0),
+            oversample,
+            sr: sr as f64,
+            os_l: Oversampler::new(oversample),
+            os_r: Oversampler::new(oversample),
+            dc_l: DcBlocker::new(12.0, sr as f64),
+            dc_r: DcBlocker::new(12.0, sr as f64),
+            lp_l: TptSvf::new(),
+            lp_r: TptSvf::new(),
+            ev_ceil: ParamEvaluator::new(max_block_size),
+            ev_drive: ParamEvaluator::new(max_block_size),
+            stats: RmsStats::default(),
+        };
+        s.reset(sr, max_block_size);
+        s
+    }
+}
+
+#[inline]
+fn soft_knee_clip(x: f64, ceil: f64, knee_ratio: f64) -> f64 {
+    let ax = x.abs();
+    if knee_ratio <= 1e-4 {
+        return x.clamp(-ceil, ceil);
+    }
+    let start = ceil * (1.0 - knee_ratio);
+    if ax <= start {
+        x
+    } else {
+        let excess = (ax - start) / (ceil - start).max(1e-6);
+        // Smooth asymptotic tanh knee above `start`, strictly bounded by `ceil`
+        let y = start + (ceil - start) * excess.tanh();
+        x.signum() * y
+    }
+}
+
+impl AudioProcessor for ClipperFx {
+    fn reset(&mut self, sample_rate: u32, max_block_size: usize) {
+        self.sr = sample_rate as f64;
+        self.os_l.reset();
+        self.os_r.reset();
+        self.dc_l = DcBlocker::new(12.0, self.sr);
+        self.dc_r = DcBlocker::new(12.0, self.sr);
+        let q = std::f64::consts::FRAC_1_SQRT_2;
+        self.lp_l.reset();
+        self.lp_r.reset();
+        self.lp_l
+            .set_params(SvfMode::Lp, self.tone_hz, q, 0.0, self.sr);
+        self.lp_r
+            .set_params(SvfMode::Lp, self.tone_hz, q, 0.0, self.sr);
+        self.ev_ceil = ParamEvaluator::new(max_block_size);
+        self.ev_drive = ParamEvaluator::new(max_block_size);
+        self.stats.reset();
+    }
+
+    fn latency_samples(&self) -> usize {
+        self.os_l.latency_samples()
+    }
+
+    fn process(&mut self, io: &mut StereoBlockMut<'_>, ctx: &ProcessContext<'_>) {
+        let n = ctx.block_len;
+        let ceil_b = self.ev_ceil.eval_block(&self.ceiling_db, ctx, (-36.0, 0.0));
+        let drv_b = self.ev_drive.eval_block(&self.drive_db, ctx, (-12.0, 36.0));
+        let knee_ratio = (self.knee_db / 18.0).clamp(0.0, 0.85);
+        let asym = self.asymmetry;
+        let do_lp = self.tone_hz < 19_500.0;
+        let do_dc = asym.abs() > 1e-4;
+
+        for i in 0..n {
+            let ceil = db_to_amp(ceil_b.at(i));
+            let drv = db_to_amp(drv_b.at(i));
+            let il = io.left[i];
+            let ir = io.right[i];
+            self.stats.record_in(il, ir);
+
+            let mut ol = self.os_l.process_sample(il, |s| {
+                soft_knee_clip(s * drv + asym * ceil, ceil, knee_ratio) - asym * ceil * 0.5
+            });
+            let mut or = self.os_r.process_sample(ir, |s| {
+                soft_knee_clip(s * drv + asym * ceil, ceil, knee_ratio) - asym * ceil * 0.5
+            });
+            if do_dc {
+                ol = self.dc_l.process(ol);
+                or = self.dc_r.process(or);
+            }
+            if do_lp {
+                ol = self.lp_l.process(ol);
+                or = self.lp_r.process(or);
+            }
+            io.left[i] = ol;
+            io.right[i] = or;
+            self.stats.record_out(ol, or);
+        }
+    }
+
+    fn reset_telemetry(&mut self) {
+        self.stats.reset();
+    }
+
+    fn telemetry(&self) -> ProcessorTelemetry {
+        let (in_rms, out_rms) = self.stats.finalize();
+        let _ = self.oversample;
+        ProcessorTelemetry {
+            fx_id: self.id.clone(),
+            fx_type: "clipper".into(),
             latency_samples: self.latency_samples(),
             input_rms_dbfs: in_rms,
             output_rms_dbfs: out_rms,

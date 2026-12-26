@@ -1007,6 +1007,8 @@ fn stack_sampler_choke_clips_and_modular_neuro_synth() {
             wave: OscWave::SuperSaw,
             freq: SignalOrParam::scalar(110.0),
             phase: 0.0,
+            pulse_width: SignalOrParam::scalar(0.5),
+            retrigger: false,
             detune_cents: 15.0,
             voices: 5,
             spread: 0.8,
@@ -1019,6 +1021,8 @@ fn stack_sampler_choke_clips_and_modular_neuro_synth() {
             wave: OscWave::PinkNoise,
             freq: SignalOrParam::scalar(100.0),
             phase: 0.0,
+            pulse_width: SignalOrParam::scalar(0.5),
+            retrigger: false,
             detune_cents: 0.0,
             voices: 1,
             spread: 0.0,
@@ -1109,4 +1113,291 @@ fn stack_sampler_choke_clips_and_modular_neuro_synth() {
     assert!(mbuf2.is_all_finite());
     let m2_rms = (mbuf2.left[512..4096].iter().map(|v| v * v).sum::<f64>() / 3584.0).sqrt();
     assert!(m2_rms > 0.02, "drone modular rms={m2_rms}");
+}
+
+#[test]
+fn super_pulse_ott_and_transient_shaper_work() {
+    use crate::fx::build_processor;
+    use crate::inst::{AssetBank, build_source};
+    use std::collections::BTreeMap;
+    use stemdesk_schema::{
+        CanonicalFx, CanonicalFxKind, CanonicalSource, ModularNodeSpec, ModularSpec, OscWave,
+        Param, PolyphonyMode, SignalOrParam,
+    };
+
+    let sr = 48_000;
+    let tm = TempoMap::constant(185.0, TimeSig::default()).unwrap();
+    let bank = AssetBank::default();
+
+    let mut nodes = BTreeMap::new();
+    nodes.insert(
+        "sp".into(),
+        ModularNodeSpec::Osc {
+            wave: OscWave::SuperPulse,
+            freq: SignalOrParam::scalar(440.0),
+            phase: 0.0,
+            pulse_width: SignalOrParam::scalar(0.25),
+            retrigger: false,
+            detune_cents: 18.0,
+            voices: 5,
+            spread: 0.85,
+            seed: 42,
+        },
+    );
+    let src_spec = CanonicalSource::Modular {
+        spec: ModularSpec {
+            polyphony: PolyphonyMode::Drone,
+            max_voices: 1,
+            glide_ms: 0.0,
+            nodes,
+            output: "sp".into(),
+        },
+        notes: vec![],
+    };
+    let mut src = build_source(&src_spec, sr, 256, &bank).unwrap();
+    let mut buf = StereoBuffer::zeros(4096, sr);
+    for pos in (0..4096).step_by(256) {
+        let ctx = ProcessContext {
+            sample_rate: sr,
+            musical_start_frame: pos as i64,
+            block_len: 256,
+            tempo_map: &tm,
+            sidechain: None,
+        };
+        let mut blk = buf.slice_mut(pos, pos + 256);
+        src.render_block(&mut blk, &[], &ctx);
+    }
+    let diff_sq: f64 = buf
+        .left
+        .iter()
+        .zip(buf.right.iter())
+        .map(|(l, r)| (l - r) * (l - r))
+        .sum();
+    assert!(diff_sq > 1.0, "SuperPulse should be genuinely stereo");
+
+    let mut ott = build_processor(
+        &CanonicalFx {
+            id: "ott".into(),
+            fx_type: "ott".into(),
+            bypass: false,
+            wet: Param::Scalar(1.0),
+            sidechain: None,
+            kind: CanonicalFxKind::Ott {
+                low_hz: 140.0,
+                high_hz: 2500.0,
+                depth: Param::Scalar(0.6),
+                time: 1.0,
+                in_gain_db: Param::Scalar(0.0),
+                out_gain_db: Param::Scalar(0.0),
+                band_gains_db: [0.0, 0.0, 2.0],
+                upward_ratio: 4.0,
+                downward_ratio: 8.0,
+                max_up_db: 15.0,
+            },
+        },
+        sr,
+        256,
+        &bank,
+    )
+    .unwrap();
+    let mut tr = build_processor(
+        &CanonicalFx {
+            id: "tr".into(),
+            fx_type: "transient".into(),
+            bypass: false,
+            wet: Param::Scalar(1.0),
+            sidechain: None,
+            kind: CanonicalFxKind::Transient {
+                attack_db: Param::Scalar(4.0),
+                sustain_db: Param::Scalar(-2.0),
+                speed: 1.0,
+            },
+        },
+        sr,
+        256,
+        &bank,
+    )
+    .unwrap();
+    for pos in (0..4096).step_by(256) {
+        let ctx = ProcessContext {
+            sample_rate: sr,
+            musical_start_frame: pos as i64,
+            block_len: 256,
+            tempo_map: &tm,
+            sidechain: None,
+        };
+        let mut blk = buf.slice_mut(pos, pos + 256);
+        ott.process(&mut blk, &ctx);
+        tr.process(&mut blk, &ctx);
+    }
+    assert!(buf.is_all_finite());
+}
+
+#[test]
+fn chorus_phaser_clipper_and_modal_bank_work() {
+    use crate::fx::build_processor;
+    use crate::inst::{AssetBank, build_source};
+    use std::collections::BTreeMap;
+    use stemdesk_schema::{
+        CanonicalFx, CanonicalFxKind, CanonicalSource, ModalModeSpec, ModularNodeSpec, ModularSpec,
+        OscWave, Param, PolyphonyMode, SignalOrParam,
+    };
+
+    let sr = 48_000;
+    let tm = TempoMap::constant(185.0, TimeSig::default()).unwrap();
+    let bank = AssetBank::default();
+
+    let mut nodes = BTreeMap::new();
+    nodes.insert(
+        "nz".into(),
+        ModularNodeSpec::Osc {
+            wave: OscWave::WhiteNoise,
+            freq: SignalOrParam::scalar(1000.0),
+            phase: 0.0,
+            pulse_width: SignalOrParam::scalar(0.5),
+            retrigger: false,
+            detune_cents: 0.0,
+            voices: 1,
+            spread: 0.0,
+            seed: 7,
+        },
+    );
+    nodes.insert(
+        "mb".into(),
+        ModularNodeSpec::ModalBank {
+            input: "nz".into(),
+            freq: SignalOrParam::scalar(220.0),
+            modes: vec![
+                ModalModeSpec {
+                    ratio: 1.0,
+                    decay_ms: 45.0,
+                    gain: 1.0,
+                    pan: -0.2,
+                },
+                ModalModeSpec {
+                    ratio: 1.62,
+                    decay_ms: 30.0,
+                    gain: 0.7,
+                    pan: 0.2,
+                },
+            ],
+        },
+    );
+    let src_spec = CanonicalSource::Modular {
+        spec: ModularSpec {
+            polyphony: PolyphonyMode::Drone,
+            max_voices: 1,
+            glide_ms: 0.0,
+            nodes,
+            output: "mb".into(),
+        },
+        notes: vec![],
+    };
+    let mut src = build_source(&src_spec, sr, 256, &bank).unwrap();
+    let mut buf = StereoBuffer::zeros(4096, sr);
+    for pos in (0..4096).step_by(256) {
+        let ctx = ProcessContext {
+            sample_rate: sr,
+            musical_start_frame: pos as i64,
+            block_len: 256,
+            tempo_map: &tm,
+            sidechain: None,
+        };
+        let mut blk = buf.slice_mut(pos, pos + 256);
+        src.render_block(&mut blk, &[], &ctx);
+    }
+    let rms = (buf.left.iter().map(|v| v * v).sum::<f64>() / buf.left.len() as f64).sqrt();
+    assert!(
+        rms > 0.005,
+        "ModalBank should resonate with noise input, rms={rms}"
+    );
+
+    let mut chorus = build_processor(
+        &CanonicalFx {
+            id: "ch".into(),
+            fx_type: "chorus".into(),
+            bypass: false,
+            wet: Param::Scalar(0.5),
+            sidechain: None,
+            kind: CanonicalFxKind::Chorus {
+                rate_hz: Param::Scalar(1.2),
+                depth_ms: Param::Scalar(3.0),
+                delay_ms: 9.0,
+                feedback: Param::Scalar(0.15),
+                hp_hz: 200.0,
+                lp_hz: 12000.0,
+                width: Param::Scalar(1.3),
+            },
+        },
+        sr,
+        256,
+        &bank,
+    )
+    .unwrap();
+    let mut phaser = build_processor(
+        &CanonicalFx {
+            id: "ph".into(),
+            fx_type: "phaser".into(),
+            bypass: false,
+            wet: Param::Scalar(0.8),
+            sidechain: None,
+            kind: CanonicalFxKind::Phaser {
+                stages: 6,
+                rate_hz: Param::Scalar(0.9),
+                min_hz: 300.0,
+                max_hz: 4500.0,
+                feedback: Param::Scalar(0.5),
+                stereo_phase: 0.25,
+            },
+        },
+        sr,
+        256,
+        &bank,
+    )
+    .unwrap();
+    let mut clipper = build_processor(
+        &CanonicalFx {
+            id: "cl".into(),
+            fx_type: "clipper".into(),
+            bypass: false,
+            wet: Param::Scalar(1.0),
+            sidechain: None,
+            kind: CanonicalFxKind::Clipper {
+                ceiling_db: Param::Scalar(-3.0),
+                drive_db: Param::Scalar(12.0),
+                knee_db: 3.0,
+                asymmetry: 0.15,
+                tone_hz: 8000.0,
+                oversample: 2,
+            },
+        },
+        sr,
+        256,
+        &bank,
+    )
+    .unwrap();
+
+    for pos in (0..4096).step_by(256) {
+        let ctx = ProcessContext {
+            sample_rate: sr,
+            musical_start_frame: pos as i64,
+            block_len: 256,
+            tempo_map: &tm,
+            sidechain: None,
+        };
+        let mut blk = buf.slice_mut(pos, pos + 256);
+        chorus.process(&mut blk, &ctx);
+        phaser.process(&mut blk, &ctx);
+        clipper.process(&mut blk, &ctx);
+    }
+    assert!(buf.is_all_finite());
+    let peak = buf
+        .left
+        .iter()
+        .chain(buf.right.iter())
+        .fold(0.0_f64, |acc, &v| acc.max(v.abs()));
+    assert!(
+        peak <= 0.95,
+        "Clipper should limit peak cleanly, peak={peak}"
+    );
 }

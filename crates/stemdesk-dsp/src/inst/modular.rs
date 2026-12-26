@@ -24,7 +24,12 @@ fn node_deps(spec: &ModularNodeSpec) -> Vec<String> {
                 deps.push(m.clone());
             }
         }
-        ModularNodeSpec::Osc { freq, .. } => push_sop(&mut deps, freq),
+        ModularNodeSpec::Osc {
+            freq, pulse_width, ..
+        } => {
+            push_sop(&mut deps, freq);
+            push_sop(&mut deps, pulse_width);
+        }
         ModularNodeSpec::FmOsc {
             freq,
             index,
@@ -112,6 +117,10 @@ fn node_deps(spec: &ModularNodeSpec) -> Vec<String> {
         ModularNodeSpec::Width { input, amount, .. } => {
             deps.push(input.clone());
             push_sop(&mut deps, amount);
+        }
+        ModularNodeSpec::ModalBank { input, freq, .. } => {
+            deps.push(input.clone());
+            push_sop(&mut deps, freq);
         }
     }
     deps

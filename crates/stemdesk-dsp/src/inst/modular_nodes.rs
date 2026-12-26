@@ -8,8 +8,8 @@ use realfft::RealFftPlanner;
 use rustfft::num_complex::Complex64;
 use stemdesk_schema::{
     BandshapePoint, Breakpoint, EnvCurveMode, FormantBand, FormantMode, LfoSpec, MathOp, MixInput,
-    ModularNodeSpec, OscWave, Param, ProcessContext, SaturateMode, SignalOrParam, SvfMode,
-    db_to_amp, eval_breakpoints,
+    ModalModeSpec, ModularNodeSpec, OscWave, Param, ProcessContext, SaturateMode, SignalOrParam,
+    SvfMode, db_to_amp, eval_breakpoints,
 };
 
 use crate::dsp_core::{
@@ -334,6 +334,9 @@ pub enum ModularNodeRuntime {
     Osc {
         wave: OscWave,
         freq: CompiledInput,
+        pulse_width: CompiledInput,
+        retrigger: bool,
+        init_phases: Vec<f64>,
         phases: Vec<f64>,
         detune_factors: Vec<f64>,
         pans: Vec<f64>,
@@ -466,6 +469,16 @@ pub enum ModularNodeRuntime {
         env_m: f64,
         env_s: f64,
     },
+    ModalBank {
+        input: usize,
+        in_delay: StereoIntDelay,
+        freq: CompiledInput,
+        modes: Vec<ModalModeSpec>,
+        y1: Vec<f64>,
+        y2: Vec<f64>,
+        x1: f64,
+        x2: f64,
+    },
 }
 
 impl ModularNodeRuntime {
@@ -505,12 +518,14 @@ impl ModularNodeRuntime {
                 wave,
                 freq,
                 phase,
+                pulse_width,
+                retrigger,
                 detune_cents,
                 voices,
                 spread,
                 seed,
             } => {
-                let n_v = if *wave == OscWave::SuperSaw {
+                let n_v = if matches!(*wave, OscWave::SuperSaw | OscWave::SuperPulse) {
                     (*voices as usize).clamp(1, 16)
                 } else {
                     1
@@ -531,9 +546,13 @@ impl ModularNodeRuntime {
                     detune_factors.push(2.0_f64.powf((frac * detune_cents) / 1200.0));
                     pans.push((frac * spread).clamp(-1.0, 1.0));
                 }
+                let init_phases = phases.clone();
                 Self::Osc {
                     wave: *wave,
                     freq: mk_in(freq, (1.0, 0.49 * sr_f)),
+                    pulse_width: mk_in(pulse_width, (0.05, 0.95)),
+                    retrigger: *retrigger,
+                    init_phases,
                     phases,
                     detune_factors,
                     pans,
@@ -853,11 +872,35 @@ impl ModularNodeRuntime {
                     env_s: 1e-6,
                 }
             }
+            ModularNodeSpec::ModalBank { input, freq, modes } => {
+                let (idx, d) = mk_delay(input);
+                let nm = modes.len();
+                Self::ModalBank {
+                    input: idx,
+                    in_delay: d,
+                    freq: mk_in(freq, (20.0, 12_000.0)),
+                    modes: modes.clone(),
+                    y1: vec![0.0; nm],
+                    y2: vec![0.0; nm],
+                    x1: 0.0,
+                    x2: 0.0,
+                }
+            }
         }
     }
 
     pub fn trigger_note(&mut self) {
         match self {
+            Self::Osc {
+                retrigger: true,
+                init_phases,
+                phases,
+                tri_int,
+                ..
+            } => {
+                phases.copy_from_slice(init_phases);
+                *tri_int = 0.0;
+            }
             Self::Adsr {
                 stage, stage_pos, ..
             } => {
@@ -953,12 +996,14 @@ impl ModularNodeRuntime {
             Self::Osc {
                 wave,
                 freq,
+                pulse_width,
                 phases,
                 detune_factors,
                 pans,
                 rng,
                 pink_b,
                 tri_int,
+                ..
             } => {
                 freq.eval_mono(bufs, ctx, scratch_a);
                 match wave {
@@ -977,6 +1022,32 @@ impl ModularNodeRuntime {
                                 let p = pans[v];
                                 sl += saw * (1.0 - p).max(0.0).sqrt();
                                 sr_s += saw * (1.0 + p).max(0.0).sqrt();
+                            }
+                            out.left[i] = sl * norm;
+                            out.right[i] = sr_s * norm;
+                        }
+                    }
+                    OscWave::SuperPulse => {
+                        out.is_stereo = true;
+                        pulse_width.eval_mono(bufs, ctx, scratch_b);
+                        let nv = phases.len();
+                        let norm = 1.0 / (nv as f64).sqrt();
+                        for (i, &f0) in scratch_a[..n].iter().enumerate() {
+                            let pw = scratch_b[i].clamp(0.05, 0.95);
+                            let dc = 2.0 * pw - 1.0;
+                            let mut sl = 0.0;
+                            let mut sr_s = 0.0;
+                            for v in 0..nv {
+                                let dt = (f0 * detune_factors[v] / sr).clamp(0.0, 0.49);
+                                let ph = phases[v];
+                                let raw = if ph < pw { 1.0 } else { -1.0 };
+                                let b1 = poly_blep(ph, dt);
+                                let b2 = poly_blep((ph + 1.0 - pw).rem_euclid(1.0), dt);
+                                let sq = raw + b1 - b2 - dc;
+                                phases[v] = (ph + dt).rem_euclid(1.0);
+                                let p = pans[v];
+                                sl += sq * (1.0 - p).max(0.0).sqrt();
+                                sr_s += sq * (1.0 + p).max(0.0).sqrt();
                             }
                             out.left[i] = sl * norm;
                             out.right[i] = sr_s * norm;
@@ -1001,13 +1072,16 @@ impl ModularNodeRuntime {
                     }
                     OscWave::Square => {
                         out.is_stereo = false;
-                        for (i, &freq) in scratch_a[..n].iter().enumerate() {
-                            let dt = (freq / sr).clamp(0.0, 0.49);
+                        pulse_width.eval_mono(bufs, ctx, scratch_b);
+                        for i in 0..n {
+                            let dt = (scratch_a[i] / sr).clamp(0.0, 0.49);
+                            let pw = scratch_b[i].clamp(0.05, 0.95);
                             let ph = phases[0];
-                            let raw = if ph < 0.5 { 1.0 } else { -1.0 };
+                            let raw = if ph < pw { 1.0 } else { -1.0 };
                             let b1 = poly_blep(ph, dt);
-                            let b2 = poly_blep((ph + 0.5).rem_euclid(1.0), dt);
-                            out.left[i] = raw + b1 - b2;
+                            let b2 = poly_blep((ph + 1.0 - pw).rem_euclid(1.0), dt);
+                            let dc = 2.0 * pw - 1.0;
+                            out.left[i] = raw + b1 - b2 - dc;
                             phases[0] = (ph + dt).rem_euclid(1.0);
                         }
                     }
@@ -1588,6 +1662,53 @@ impl ModularNodeRuntime {
                     };
                     out.left[i] = m + s_scaled;
                     out.right[i] = m - s_scaled;
+                }
+            }
+            Self::ModalBank {
+                input,
+                in_delay,
+                freq,
+                modes,
+                y1,
+                y2,
+                x1,
+                x2,
+            } => {
+                out.is_stereo = true;
+                freq.eval_mono(bufs, ctx, scratch_a);
+                let src = &bufs[*input];
+                let nm = modes.len();
+                let inv_sr = 1.0 / sr;
+                let norm = 1.0 / (nm as f64).sqrt().max(1.0);
+                for (i, &f0) in scratch_a[..n].iter().enumerate() {
+                    let il = src.left[i];
+                    let ir = if src.is_stereo { src.right[i] } else { il };
+                    let (l, r) = in_delay.push_pop(il, ir);
+                    let x = 0.5 * (l + r);
+                    let mut sl = 0.0;
+                    let mut sr_s = 0.0;
+                    for m_idx in 0..nm {
+                        let md = &modes[m_idx];
+                        let fm = (f0 * md.ratio).clamp(20.0, 0.45 * sr);
+                        let tau_s = (md.decay_ms * 0.001).max(0.002);
+                        let rad = (-6.907_755_278_982_137 * inv_sr / tau_s)
+                            .exp()
+                            .clamp(0.5, 0.99995);
+                        let w = TAU * fm * inv_sr;
+                        let a1 = 2.0 * rad * w.cos();
+                        let a2 = rad * rad;
+                        let g = (1.0 - rad) * md.gain;
+                        let y = g * (x - rad * *x2) + a1 * y1[m_idx] - a2 * y2[m_idx];
+                        y2[m_idx] = y1[m_idx];
+                        y1[m_idx] = y;
+                        let p = md.pan.clamp(-1.0_f64, 1.0_f64);
+                        sl += y * (1.0_f64 - p).max(0.0).sqrt();
+                        sr_s += y * (1.0_f64 + p).max(0.0).sqrt();
+                    }
+                    *x2 = *x1;
+                    *x1 = x;
+                    out.left[i] = sl * norm;
+                    out.right[i] = sr_s * norm;
                 }
             }
         }

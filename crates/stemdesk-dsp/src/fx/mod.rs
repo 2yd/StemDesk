@@ -2,6 +2,7 @@ pub mod delay;
 pub mod dynamics;
 pub mod filter;
 pub mod image;
+pub mod mod_fx;
 pub mod room;
 pub mod saturate;
 
@@ -13,11 +14,12 @@ use stemdesk_schema::{
 use crate::DspError;
 use crate::dsp_core::StereoIntDelay;
 use crate::fx::delay::DelayFx;
-use crate::fx::dynamics::{DynamicsFx, LimiterFx};
+use crate::fx::dynamics::{DynamicsFx, LimiterFx, OttFx, TransientFx};
 use crate::fx::filter::{DcBlockFx, EqFx, FilterFx, GainFx, SweepFx, WidthFx};
 use crate::fx::image::ImageFx;
+use crate::fx::mod_fx::{ChorusFx, PhaserFx};
 use crate::fx::room::{ConvRoomFx, FdnRoomFx};
-use crate::fx::saturate::{MultibandDriveFx, SaturateFx};
+use crate::fx::saturate::{BitcrushFx, ClipperFx, MultibandDriveFx, SaturateFx};
 use crate::inst::AssetBank;
 use crate::param::ParamEvaluator;
 
@@ -247,6 +249,103 @@ pub fn build_processor(
             trim.clone(),
             *mode,
             *oversample,
+            sr,
+            mbs,
+        )),
+        CanonicalFxKind::Bitcrush { bits, rate_hz } => {
+            Box::new(BitcrushFx::new(id, bits.clone(), rate_hz.clone(), sr, mbs))
+        }
+        CanonicalFxKind::Ott {
+            low_hz,
+            high_hz,
+            depth,
+            time,
+            in_gain_db,
+            out_gain_db,
+            band_gains_db,
+            upward_ratio,
+            downward_ratio,
+            max_up_db,
+        } => Box::new(OttFx::new(
+            id,
+            *low_hz,
+            *high_hz,
+            depth.clone(),
+            *time,
+            in_gain_db.clone(),
+            out_gain_db.clone(),
+            *band_gains_db,
+            *upward_ratio,
+            *downward_ratio,
+            *max_up_db,
+            sr,
+            mbs,
+        )),
+        CanonicalFxKind::Transient {
+            attack_db,
+            sustain_db,
+            speed,
+        } => Box::new(TransientFx::new(
+            id,
+            attack_db.clone(),
+            sustain_db.clone(),
+            *speed,
+            sr,
+            mbs,
+        )),
+        CanonicalFxKind::Clipper {
+            ceiling_db,
+            drive_db,
+            knee_db,
+            asymmetry,
+            tone_hz,
+            oversample,
+        } => Box::new(ClipperFx::new(
+            id,
+            ceiling_db.clone(),
+            drive_db.clone(),
+            *knee_db,
+            *asymmetry,
+            *tone_hz,
+            *oversample,
+            sr,
+            mbs,
+        )),
+        CanonicalFxKind::Chorus {
+            rate_hz,
+            depth_ms,
+            delay_ms,
+            feedback,
+            hp_hz,
+            lp_hz,
+            width,
+        } => Box::new(ChorusFx::new(
+            id,
+            rate_hz.clone(),
+            depth_ms.clone(),
+            *delay_ms,
+            feedback.clone(),
+            *hp_hz,
+            *lp_hz,
+            width.clone(),
+            sr,
+            mbs,
+        )),
+        CanonicalFxKind::Phaser {
+            stages,
+            rate_hz,
+            min_hz,
+            max_hz,
+            feedback,
+            stereo_phase,
+        } => Box::new(PhaserFx::new(
+            id,
+            *stages,
+            rate_hz.clone(),
+            *min_hz,
+            *max_hz,
+            feedback.clone(),
+            *stereo_phase,
             sr,
             mbs,
         )),

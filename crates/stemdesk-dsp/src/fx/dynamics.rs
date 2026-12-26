@@ -5,7 +5,7 @@ use stemdesk_schema::{
     SvfMode, amp_to_db, db_to_amp,
 };
 
-use crate::dsp_core::{StereoIntDelay, StreamingTruePeak, TptSvf};
+use crate::dsp_core::{Lr4Crossover3, StereoIntDelay, StreamingTruePeak, TptSvf};
 use crate::fx::filter::{RmsStats, round2};
 use crate::param::ParamEvaluator;
 
@@ -269,6 +269,322 @@ impl AudioProcessor for DynamicsFx {
             max_gr_db: Some(round2(self.max_gr_db)),
             avg_gr_db: avg_gr,
             active_ratio: active,
+            input_rms_dbfs: in_rms,
+            output_rms_dbfs: out_rms,
+            ..Default::default()
+        }
+    }
+}
+
+/// OTT-style 3-Band Multiband Upward + Downward Compressor (zero-latency LR4 crossover).
+/// Delivers dense, glossy, balanced high-energy electronic texture with a smooth noise-floor
+/// gate so silence cuts remain dead silent.
+pub struct OttFx {
+    id: String,
+    low_hz: f64,
+    high_hz: f64,
+    depth: Param,
+    time: f64,
+    in_gain_db: Param,
+    out_gain_db: Param,
+    band_gains_db: [f64; 3],
+    upward_ratio: f64,
+    downward_ratio: f64,
+    max_up_db: f64,
+    sr: f64,
+    xover_l: Lr4Crossover3,
+    xover_r: Lr4Crossover3,
+    env: [f64; 3],
+    gain_smooth: [f64; 3],
+    ev_depth: ParamEvaluator,
+    ev_in_gain: ParamEvaluator,
+    ev_out_gain: ParamEvaluator,
+    stats: RmsStats,
+}
+
+impl OttFx {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        id: String,
+        low_hz: f64,
+        high_hz: f64,
+        depth: Param,
+        time: f64,
+        in_gain_db: Param,
+        out_gain_db: Param,
+        band_gains_db: [f64; 3],
+        upward_ratio: f64,
+        downward_ratio: f64,
+        max_up_db: f64,
+        sr: u32,
+        max_block_size: usize,
+    ) -> Self {
+        let mut s = Self {
+            id,
+            low_hz,
+            high_hz,
+            depth,
+            time: time.clamp(0.1, 8.0),
+            in_gain_db,
+            out_gain_db,
+            band_gains_db,
+            upward_ratio: upward_ratio.clamp(1.0, 20.0),
+            downward_ratio: downward_ratio.clamp(1.0, 50.0),
+            max_up_db: max_up_db.clamp(0.0, 30.0),
+            sr: sr as f64,
+            xover_l: Lr4Crossover3::new(low_hz, high_hz, sr as f64),
+            xover_r: Lr4Crossover3::new(low_hz, high_hz, sr as f64),
+            env: [0.0; 3],
+            gain_smooth: [1.0; 3],
+            ev_depth: ParamEvaluator::new(max_block_size),
+            ev_in_gain: ParamEvaluator::new(max_block_size),
+            ev_out_gain: ParamEvaluator::new(max_block_size),
+            stats: RmsStats::default(),
+        };
+        s.reset(sr, max_block_size);
+        s
+    }
+}
+
+impl AudioProcessor for OttFx {
+    fn reset(&mut self, sample_rate: u32, max_block_size: usize) {
+        self.sr = sample_rate as f64;
+        self.xover_l = Lr4Crossover3::new(self.low_hz, self.high_hz, self.sr);
+        self.xover_r = Lr4Crossover3::new(self.low_hz, self.high_hz, self.sr);
+        self.env = [0.0; 3];
+        self.gain_smooth = [1.0; 3];
+        self.ev_depth = ParamEvaluator::new(max_block_size);
+        self.ev_in_gain = ParamEvaluator::new(max_block_size);
+        self.ev_out_gain = ParamEvaluator::new(max_block_size);
+        self.stats.reset();
+    }
+
+    fn latency_samples(&self) -> usize {
+        0
+    }
+
+    fn process(&mut self, io: &mut StereoBlockMut<'_>, ctx: &ProcessContext<'_>) {
+        let n = ctx.block_len;
+        let dep_b = self.ev_depth.eval_block(&self.depth, ctx, (0.0, 1.0));
+        let ig_b = self
+            .ev_in_gain
+            .eval_block(&self.in_gain_db, ctx, (-24.0, 24.0));
+        let og_b = self
+            .ev_out_gain
+            .eval_block(&self.out_gain_db, ctx, (-24.0, 24.0));
+
+        // Classic Xfer OTT band thresholds (downward ceiling, upward floor) and time constants
+        const DOWN_TH: [f64; 3] = [-20.0, -21.0, -24.0];
+        const UP_TH: [f64; 3] = [-36.0, -34.0, -36.0];
+        const ATT_MS: [f64; 3] = [18.0, 11.0, 7.0];
+        const REL_MS: [f64; 3] = [120.0, 95.0, 70.0];
+        const BASE_MAKEUP: [f64; 3] = [4.0, 4.5, 5.5];
+
+        let mut a_att = [0.0; 3];
+        let mut a_rel = [0.0; 3];
+        let mut band_amp = [1.0; 3];
+        for b in 0..3 {
+            a_att[b] = (-1.0 / (self.sr * (ATT_MS[b] * self.time * 0.001).max(1e-4))).exp();
+            a_rel[b] = (-1.0 / (self.sr * (REL_MS[b] * self.time * 0.001).max(1e-4))).exp();
+            band_amp[b] = db_to_amp(BASE_MAKEUP[b] + self.band_gains_db[b]);
+        }
+        let g_smooth_a = (-1.0 / (self.sr * 0.002)).exp();
+        let down_slope = 1.0 - 1.0 / self.downward_ratio.max(1.0);
+        let up_slope = 1.0 - 1.0 / self.upward_ratio.max(1.0);
+
+        for i in 0..n {
+            let dry_l = io.left[i];
+            let dry_r = io.right[i];
+            self.stats.record_in(dry_l, dry_r);
+
+            let ig = db_to_amp(ig_b.at(i));
+            let in_l = dry_l * ig;
+            let in_r = dry_r * ig;
+
+            let (lo_l, mid_l, hi_l) = self.xover_l.split(in_l);
+            let (lo_r, mid_r, hi_r) = self.xover_r.split(in_r);
+            let bl = [lo_l, mid_l, hi_l];
+            let br = [lo_r, mid_r, hi_r];
+
+            let mut wet_l = 0.0;
+            let mut wet_r = 0.0;
+
+            for b in 0..3 {
+                let det = (0.5 * (bl[b] * bl[b] + br[b] * br[b])).sqrt();
+                let coeff = if det > self.env[b] {
+                    a_att[b]
+                } else {
+                    a_rel[b]
+                };
+                self.env[b] = coeff * self.env[b] + (1.0 - coeff) * det;
+
+                let lvl_db = 20.0 * (self.env[b] + 1e-10).log10();
+                let mut g_db = 0.0;
+                if lvl_db > DOWN_TH[b] {
+                    g_db = -(lvl_db - DOWN_TH[b]) * down_slope;
+                } else if lvl_db < UP_TH[b] {
+                    // Smooth gate below -60 dBFS so silence stays silent!
+                    let gate = ((lvl_db + 64.0) / 10.0).clamp(0.0, 1.0);
+                    let raw_up = ((UP_TH[b] - lvl_db) * up_slope).min(self.max_up_db);
+                    g_db = raw_up * gate;
+                }
+                let target_g = db_to_amp(g_db) * band_amp[b];
+                self.gain_smooth[b] =
+                    g_smooth_a * self.gain_smooth[b] + (1.0 - g_smooth_a) * target_g;
+
+                wet_l += bl[b] * self.gain_smooth[b];
+                wet_r += br[b] * self.gain_smooth[b];
+            }
+
+            let og = db_to_amp(og_b.at(i));
+            wet_l *= og;
+            wet_r *= og;
+
+            let d = dep_b.at(i).clamp(0.0, 1.0);
+            let out_l = dry_l + (wet_l - dry_l) * d;
+            let out_r = dry_r + (wet_r - dry_r) * d;
+            io.left[i] = out_l;
+            io.right[i] = out_r;
+            self.stats.record_out(out_l, out_r);
+        }
+    }
+
+    fn reset_telemetry(&mut self) {
+        self.stats.reset();
+    }
+
+    fn telemetry(&self) -> ProcessorTelemetry {
+        let (in_rms, out_rms) = self.stats.finalize();
+        ProcessorTelemetry {
+            fx_id: self.id.clone(),
+            fx_type: "ott".into(),
+            latency_samples: 0,
+            input_rms_dbfs: in_rms,
+            output_rms_dbfs: out_rms,
+            ..Default::default()
+        }
+    }
+}
+
+/// Dual-envelope SPL-style Attack / Sustain Transient Shaper (zero latency).
+pub struct TransientFx {
+    id: String,
+    attack_db: Param,
+    sustain_db: Param,
+    speed: f64,
+    sr: f64,
+    fast_env: f64,
+    slow_env: f64,
+    gain_smooth: f64,
+    ev_att: ParamEvaluator,
+    ev_sus: ParamEvaluator,
+    stats: RmsStats,
+}
+
+impl TransientFx {
+    pub fn new(
+        id: String,
+        attack_db: Param,
+        sustain_db: Param,
+        speed: f64,
+        sr: u32,
+        max_block_size: usize,
+    ) -> Self {
+        let mut s = Self {
+            id,
+            attack_db,
+            sustain_db,
+            speed: speed.clamp(0.2, 5.0),
+            sr: sr as f64,
+            fast_env: 0.0,
+            slow_env: 0.0,
+            gain_smooth: 1.0,
+            ev_att: ParamEvaluator::new(max_block_size),
+            ev_sus: ParamEvaluator::new(max_block_size),
+            stats: RmsStats::default(),
+        };
+        s.reset(sr, max_block_size);
+        s
+    }
+}
+
+impl AudioProcessor for TransientFx {
+    fn reset(&mut self, sample_rate: u32, max_block_size: usize) {
+        self.sr = sample_rate as f64;
+        self.fast_env = 0.0;
+        self.slow_env = 0.0;
+        self.gain_smooth = 1.0;
+        self.ev_att = ParamEvaluator::new(max_block_size);
+        self.ev_sus = ParamEvaluator::new(max_block_size);
+        self.stats.reset();
+    }
+
+    fn latency_samples(&self) -> usize {
+        0
+    }
+
+    fn process(&mut self, io: &mut StereoBlockMut<'_>, ctx: &ProcessContext<'_>) {
+        let n = ctx.block_len;
+        let att_b = self.ev_att.eval_block(&self.attack_db, ctx, (-24.0, 24.0));
+        let sus_b = self.ev_sus.eval_block(&self.sustain_db, ctx, (-24.0, 24.0));
+
+        let inv_spd = 1.0 / self.speed;
+        let a_fast_att = (-1.0 / (self.sr * 0.0008 * inv_spd)).exp();
+        let a_fast_rel = (-1.0 / (self.sr * 0.014 * inv_spd)).exp();
+        let a_slow_att = (-1.0 / (self.sr * 0.018 * inv_spd)).exp();
+        let a_slow_rel = (-1.0 / (self.sr * 0.120 * inv_spd)).exp();
+        let g_sm = (-1.0 / (self.sr * 0.0012)).exp();
+
+        for i in 0..n {
+            let l = io.left[i];
+            let r = io.right[i];
+            self.stats.record_in(l, r);
+
+            let det = l.abs().max(r.abs());
+            let cf = if det > self.fast_env {
+                a_fast_att
+            } else {
+                a_fast_rel
+            };
+            let cs = if det > self.slow_env {
+                a_slow_att
+            } else {
+                a_slow_rel
+            };
+            self.fast_env = cf * self.fast_env + (1.0 - cf) * det;
+            self.slow_env = cs * self.slow_env + (1.0 - cs) * det;
+
+            // Normalized transient contrast in [-1, 1]: positive = attack spike, negative = sustain tail
+            let denom = self.fast_env + self.slow_env + 1e-6;
+            let diff = (self.fast_env - self.slow_env) / denom;
+            let g_db = if diff >= 0.0 {
+                diff * 2.2 * att_b.at(i)
+            } else {
+                (-diff) * 1.8 * sus_b.at(i)
+            }
+            .clamp(-24.0, 24.0);
+
+            let target = db_to_amp(g_db);
+            self.gain_smooth = g_sm * self.gain_smooth + (1.0 - g_sm) * target;
+
+            let out_l = l * self.gain_smooth;
+            let out_r = r * self.gain_smooth;
+            io.left[i] = out_l;
+            io.right[i] = out_r;
+            self.stats.record_out(out_l, out_r);
+        }
+    }
+
+    fn reset_telemetry(&mut self) {
+        self.stats.reset();
+    }
+
+    fn telemetry(&self) -> ProcessorTelemetry {
+        let (in_rms, out_rms) = self.stats.finalize();
+        ProcessorTelemetry {
+            fx_id: self.id.clone(),
+            fx_type: "transient".into(),
+            latency_samples: 0,
             input_rms_dbfs: in_rms,
             output_rms_dbfs: out_rms,
             ..Default::default()

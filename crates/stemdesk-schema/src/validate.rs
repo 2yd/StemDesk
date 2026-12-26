@@ -2170,6 +2170,7 @@ fn validate_modular(track_name: &str, m: &ModularSpec) -> Result<(), SchemaError
             ModularNodeSpec::Osc {
                 freq,
                 phase,
+                pulse_width,
                 detune_cents,
                 voices,
                 spread,
@@ -2177,6 +2178,7 @@ fn validate_modular(track_name: &str, m: &ModularSpec) -> Result<(), SchemaError
             } => {
                 push_sop(&mut refs, freq, 0.01, 24_000.0, "osc.freq")?;
                 validate_finite_range(*phase, -100.0, 100.0, "osc.phase")?;
+                push_sop(&mut refs, pulse_width, 0.05, 0.95, "osc.pulse_width")?;
                 validate_finite_range(*detune_cents, 0.0, 200.0, "osc.detune_cents")?;
                 if !(1..=16).contains(voices) {
                     return Err(SchemaError::validation("osc.voices must be 1..=16"));
@@ -2433,7 +2435,22 @@ fn validate_modular(track_name: &str, m: &ModularSpec) -> Result<(), SchemaError
             } => {
                 push_ref(&mut refs, input, "width.input")?;
                 push_sop(&mut refs, amount, 0.0, 4.0, "width.amount")?;
-                validate_finite_range(*low_hz, 20.0, 10_000.0, "width.low_hz")?;
+                validate_finite_range(*low_hz, 20.0, 4_000.0, "width.low_hz")?;
+            }
+            ModularNodeSpec::ModalBank { input, freq, modes } => {
+                push_ref(&mut refs, input, "modal_bank.input")?;
+                push_sop(&mut refs, freq, 20.0, 12_000.0, "modal_bank.freq")?;
+                if modes.is_empty() || modes.len() > 16 {
+                    return Err(SchemaError::validation(
+                        "modal_bank.modes must have 1..=16 modes",
+                    ));
+                }
+                for m in modes {
+                    validate_finite_range(m.ratio, 0.1, 32.0, "modal_bank.mode.ratio")?;
+                    validate_finite_range(m.decay_ms, 2.0, 4_000.0, "modal_bank.mode.decay_ms")?;
+                    validate_finite_range(m.gain, 0.0, 16.0, "modal_bank.mode.gain")?;
+                    validate_finite_range(m.pan, -1.0, 1.0, "modal_bank.mode.pan")?;
+                }
             }
         }
         deps_map.insert(nid.clone(), refs);
@@ -3021,6 +3038,212 @@ fn lower_v2_fx_list(
                         trim: trim.clone(),
                         mode: *mode,
                         oversample: *oversample,
+                    },
+                )
+            }
+            FxSpec::Bitcrush {
+                id,
+                bits,
+                rate_hz,
+                wet,
+                bypass,
+            } => {
+                bits.validate(1.0, 24.0, "bitcrush.bits")?;
+                rate_hz.validate(200.0, 96_000.0, "bitcrush.rate_hz")?;
+                (
+                    "bitcrush",
+                    id,
+                    *bypass,
+                    1.0,
+                    wet.as_ref(),
+                    None,
+                    CanonicalFxKind::Bitcrush {
+                        bits: bits.clone(),
+                        rate_hz: rate_hz.clone(),
+                    },
+                )
+            }
+            FxSpec::Ott {
+                id,
+                low_hz,
+                high_hz,
+                depth,
+                time,
+                in_gain_db,
+                out_gain_db,
+                band_gains_db,
+                upward_ratio,
+                downward_ratio,
+                max_up_db,
+                wet,
+                bypass,
+            } => {
+                validate_finite_range(*low_hz, 30.0, 4_000.0, "ott.low_hz")?;
+                validate_finite_range(*high_hz, *low_hz + 50.0, 16_000.0, "ott.high_hz")?;
+                depth.validate(0.0, 1.0, "ott.depth")?;
+                validate_finite_range(*time, 0.1, 8.0, "ott.time")?;
+                in_gain_db.validate(-24.0, 24.0, "ott.in_gain_db")?;
+                out_gain_db.validate(-24.0, 24.0, "ott.out_gain_db")?;
+                for g in band_gains_db {
+                    validate_finite_range(*g, -24.0, 24.0, "ott.band_gains_db")?;
+                }
+                validate_finite_range(*upward_ratio, 1.0, 20.0, "ott.upward_ratio")?;
+                validate_finite_range(*downward_ratio, 1.0, 50.0, "ott.downward_ratio")?;
+                validate_finite_range(*max_up_db, 0.0, 30.0, "ott.max_up_db")?;
+                (
+                    "ott",
+                    id,
+                    *bypass,
+                    1.0,
+                    wet.as_ref(),
+                    None,
+                    CanonicalFxKind::Ott {
+                        low_hz: *low_hz,
+                        high_hz: *high_hz,
+                        depth: depth.clone(),
+                        time: *time,
+                        in_gain_db: in_gain_db.clone(),
+                        out_gain_db: out_gain_db.clone(),
+                        band_gains_db: *band_gains_db,
+                        upward_ratio: *upward_ratio,
+                        downward_ratio: *downward_ratio,
+                        max_up_db: *max_up_db,
+                    },
+                )
+            }
+            FxSpec::Transient {
+                id,
+                attack_db,
+                sustain_db,
+                speed,
+                wet,
+                bypass,
+            } => {
+                attack_db.validate(-24.0, 24.0, "transient.attack_db")?;
+                sustain_db.validate(-24.0, 24.0, "transient.sustain_db")?;
+                validate_finite_range(*speed, 0.2, 5.0, "transient.speed")?;
+                (
+                    "transient",
+                    id,
+                    *bypass,
+                    1.0,
+                    wet.as_ref(),
+                    None,
+                    CanonicalFxKind::Transient {
+                        attack_db: attack_db.clone(),
+                        sustain_db: sustain_db.clone(),
+                        speed: *speed,
+                    },
+                )
+            }
+            FxSpec::Clipper {
+                id,
+                ceiling_db,
+                drive_db,
+                knee_db,
+                asymmetry,
+                tone_hz,
+                oversample,
+                wet,
+                bypass,
+            } => {
+                ceiling_db.validate(-36.0, 0.0, "clipper.ceiling_db")?;
+                drive_db.validate(-12.0, 36.0, "clipper.drive_db")?;
+                validate_finite_range(*knee_db, 0.0, 18.0, "clipper.knee_db")?;
+                validate_finite_range(*asymmetry, -0.5, 0.5, "clipper.asymmetry")?;
+                validate_finite_range(*tone_hz, 500.0, 22_000.0, "clipper.tone_hz")?;
+                if !matches!(oversample, 1 | 2 | 4) {
+                    return Err(SchemaError::validation(
+                        "clipper.oversample must be 1, 2, or 4",
+                    ));
+                }
+                (
+                    "clipper",
+                    id,
+                    *bypass,
+                    1.0,
+                    wet.as_ref(),
+                    None,
+                    CanonicalFxKind::Clipper {
+                        ceiling_db: ceiling_db.clone(),
+                        drive_db: drive_db.clone(),
+                        knee_db: *knee_db,
+                        asymmetry: *asymmetry,
+                        tone_hz: *tone_hz,
+                        oversample: *oversample,
+                    },
+                )
+            }
+            FxSpec::Chorus {
+                id,
+                rate_hz,
+                depth_ms,
+                delay_ms,
+                feedback,
+                hp_hz,
+                lp_hz,
+                width,
+                wet,
+                bypass,
+            } => {
+                rate_hz.validate(0.05, 12.0, "chorus.rate_hz")?;
+                depth_ms.validate(0.0, 20.0, "chorus.depth_ms")?;
+                validate_finite_range(*delay_ms, 1.0, 40.0, "chorus.delay_ms")?;
+                feedback.validate(-0.85, 0.85, "chorus.feedback")?;
+                validate_finite_range(*hp_hz, 20.0, 12_000.0, "chorus.hp_hz")?;
+                validate_finite_range(*lp_hz, 500.0, 22_000.0, "chorus.lp_hz")?;
+                width.validate(0.0, 2.5, "chorus.width")?;
+                (
+                    "chorus",
+                    id,
+                    *bypass,
+                    1.0,
+                    wet.as_ref(),
+                    None,
+                    CanonicalFxKind::Chorus {
+                        rate_hz: rate_hz.clone(),
+                        depth_ms: depth_ms.clone(),
+                        delay_ms: *delay_ms,
+                        feedback: feedback.clone(),
+                        hp_hz: *hp_hz,
+                        lp_hz: *lp_hz,
+                        width: width.clone(),
+                    },
+                )
+            }
+            FxSpec::Phaser {
+                id,
+                stages,
+                rate_hz,
+                min_hz,
+                max_hz,
+                feedback,
+                stereo_phase,
+                wet,
+                bypass,
+            } => {
+                if !(2..=12).contains(stages) {
+                    return Err(SchemaError::validation("phaser.stages must be 2..=12"));
+                }
+                rate_hz.validate(0.02, 20.0, "phaser.rate_hz")?;
+                validate_finite_range(*min_hz, 40.0, 12_000.0, "phaser.min_hz")?;
+                validate_finite_range(*max_hz, *min_hz + 10.0, 18_000.0, "phaser.max_hz")?;
+                feedback.validate(-0.92, 0.92, "phaser.feedback")?;
+                validate_finite_range(*stereo_phase, 0.0, 1.0, "phaser.stereo_phase")?;
+                (
+                    "phaser",
+                    id,
+                    *bypass,
+                    1.0,
+                    wet.as_ref(),
+                    None,
+                    CanonicalFxKind::Phaser {
+                        stages: *stages,
+                        rate_hz: rate_hz.clone(),
+                        min_hz: *min_hz,
+                        max_hz: *max_hz,
+                        feedback: feedback.clone(),
+                        stereo_phase: *stereo_phase,
                     },
                 )
             }

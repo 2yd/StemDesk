@@ -85,6 +85,12 @@ fn default_q_09() -> Param {
 fn default_drive_3() -> Param {
     Param::Scalar(3.0)
 }
+fn default_bits_8() -> Param {
+    Param::Scalar(8.0)
+}
+fn default_rate_12000() -> Param {
+    Param::Scalar(12000.0)
+}
 fn default_trim_neg2() -> Param {
     Param::Scalar(-2.0)
 }
@@ -144,6 +150,72 @@ fn default_mb_low() -> f64 {
 }
 fn default_mb_high() -> f64 {
     2600.0
+}
+fn default_ott_low() -> f64 {
+    140.0
+}
+fn default_ott_high() -> f64 {
+    2500.0
+}
+fn default_ott_depth() -> Param {
+    Param::Scalar(0.5)
+}
+fn default_ott_time() -> f64 {
+    1.0
+}
+fn default_ott_up_ratio() -> f64 {
+    4.0
+}
+fn default_ott_down_ratio() -> f64 {
+    8.0
+}
+fn default_ott_max_up() -> f64 {
+    15.0
+}
+fn default_zero_3() -> [f64; 3] {
+    [0.0, 0.0, 0.0]
+}
+fn default_chorus_rate() -> Param {
+    Param::Scalar(0.8)
+}
+fn default_chorus_depth() -> Param {
+    Param::Scalar(2.4)
+}
+fn default_chorus_delay() -> f64 {
+    9.0
+}
+fn default_chorus_hp() -> f64 {
+    220.0
+}
+fn default_chorus_lp() -> f64 {
+    12000.0
+}
+fn default_phaser_stages() -> u8 {
+    6
+}
+fn default_phaser_rate() -> Param {
+    Param::Scalar(0.6)
+}
+fn default_phaser_min() -> f64 {
+    300.0
+}
+fn default_phaser_max() -> f64 {
+    4500.0
+}
+fn default_phaser_fb() -> Param {
+    Param::Scalar(0.45)
+}
+fn default_phaser_st() -> f64 {
+    0.25
+}
+fn default_clip_knee() -> f64 {
+    2.5
+}
+fn default_clip_tone() -> f64 {
+    20000.0
+}
+fn default_modal_decay() -> f64 {
+    45.0
 }
 fn default_mb_drive() -> [Param; 3] {
     [Param::Scalar(1.1), Param::Scalar(2.8), Param::Scalar(1.7)]
@@ -983,6 +1055,7 @@ pub enum OscWave {
     Square,
     Tri,
     SuperSaw,
+    SuperPulse,
     WhiteNoise,
     PinkNoise,
 }
@@ -1058,6 +1131,18 @@ pub struct BandshapePoint {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+pub struct ModalModeSpec {
+    pub ratio: f64,
+    #[serde(default = "default_modal_decay")]
+    pub decay_ms: f64,
+    #[serde(default = "default_one")]
+    pub gain: f64,
+    #[serde(default)]
+    pub pan: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct ModularSpec {
     #[serde(default)]
     pub polyphony: PolyphonyMode,
@@ -1091,6 +1176,10 @@ pub enum ModularNodeSpec {
         freq: SignalOrParam,
         #[serde(default)]
         phase: f64,
+        #[serde(default = "sop_half")]
+        pulse_width: SignalOrParam,
+        #[serde(default)]
+        retrigger: bool,
         #[serde(default = "d_detune_12")]
         detune_cents: f64,
         #[serde(default = "d_voices_5")]
@@ -1244,6 +1333,11 @@ pub enum ModularNodeSpec {
         low_hz: f64,
         #[serde(default = "default_true")]
         rms_match: bool,
+    },
+    ModalBank {
+        input: String,
+        freq: SignalOrParam,
+        modes: Vec<ModalModeSpec>,
     },
 }
 
@@ -1518,6 +1612,122 @@ pub enum FxSpec {
         mode: SaturateMode,
         #[serde(default = "default_oversample")]
         oversample: u8,
+        #[serde(default)]
+        wet: Option<Param>,
+        #[serde(default)]
+        bypass: bool,
+    },
+    Bitcrush {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        #[serde(default = "default_bits_8")]
+        bits: Param,
+        #[serde(default = "default_rate_12000")]
+        rate_hz: Param,
+        #[serde(default)]
+        wet: Option<Param>,
+        #[serde(default)]
+        bypass: bool,
+    },
+    Ott {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        #[serde(default = "default_ott_low")]
+        low_hz: f64,
+        #[serde(default = "default_ott_high")]
+        high_hz: f64,
+        #[serde(default = "default_ott_depth")]
+        depth: Param,
+        #[serde(default = "default_ott_time")]
+        time: f64,
+        #[serde(default = "param_zero")]
+        in_gain_db: Param,
+        #[serde(default = "param_zero")]
+        out_gain_db: Param,
+        #[serde(default = "default_zero_3")]
+        band_gains_db: [f64; 3],
+        #[serde(default = "default_ott_up_ratio")]
+        upward_ratio: f64,
+        #[serde(default = "default_ott_down_ratio")]
+        downward_ratio: f64,
+        #[serde(default = "default_ott_max_up")]
+        max_up_db: f64,
+        #[serde(default)]
+        wet: Option<Param>,
+        #[serde(default)]
+        bypass: bool,
+    },
+    Transient {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        #[serde(default = "param_zero")]
+        attack_db: Param,
+        #[serde(default = "param_zero")]
+        sustain_db: Param,
+        #[serde(default = "default_one")]
+        speed: f64,
+        #[serde(default)]
+        wet: Option<Param>,
+        #[serde(default)]
+        bypass: bool,
+    },
+    Clipper {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        #[serde(default = "param_zero")]
+        ceiling_db: Param,
+        #[serde(default = "param_zero")]
+        drive_db: Param,
+        #[serde(default = "default_clip_knee")]
+        knee_db: f64,
+        #[serde(default)]
+        asymmetry: f64,
+        #[serde(default = "default_clip_tone")]
+        tone_hz: f64,
+        #[serde(default = "default_oversample")]
+        oversample: u8,
+        #[serde(default)]
+        wet: Option<Param>,
+        #[serde(default)]
+        bypass: bool,
+    },
+    Chorus {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        #[serde(default = "default_chorus_rate")]
+        rate_hz: Param,
+        #[serde(default = "default_chorus_depth")]
+        depth_ms: Param,
+        #[serde(default = "default_chorus_delay")]
+        delay_ms: f64,
+        #[serde(default = "param_zero")]
+        feedback: Param,
+        #[serde(default = "default_chorus_hp")]
+        hp_hz: f64,
+        #[serde(default = "default_chorus_lp")]
+        lp_hz: f64,
+        #[serde(default = "param_one")]
+        width: Param,
+        #[serde(default)]
+        wet: Option<Param>,
+        #[serde(default)]
+        bypass: bool,
+    },
+    Phaser {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        #[serde(default = "default_phaser_stages")]
+        stages: u8,
+        #[serde(default = "default_phaser_rate")]
+        rate_hz: Param,
+        #[serde(default = "default_phaser_min")]
+        min_hz: f64,
+        #[serde(default = "default_phaser_max")]
+        max_hz: f64,
+        #[serde(default = "default_phaser_fb")]
+        feedback: Param,
+        #[serde(default = "default_phaser_st")]
+        stereo_phase: f64,
         #[serde(default)]
         wet: Option<Param>,
         #[serde(default)]

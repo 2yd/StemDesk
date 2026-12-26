@@ -35,11 +35,11 @@ pub use spec::{
     AudioClipSpec, BandshapePoint, BusSpec, BusV1, ClapFxSpec, ClapInstrumentSpec,
     DetailedSendSpec, DetectorMode, EnvCurveMode, EqBandSpec, FormantBand, FormantMode, FxSpec,
     FxV1, HumanizeSpec, ImagePhase, MasterSpec, MasterV1, MathOp, MidiClipSpec, MixInput,
-    ModularNodeSpec, ModularSpec, NoteInput, NoteKey, OscWave, PatternSpec, PolyphonyMode,
-    PresetRef, ProjectDocument, ProjectV1, ProjectV2, RichNoteSpec, RoomMode, SamplerSpec,
-    SamplerZoneSpec, SaturateMode, SectionSpec, SendSpec, SendTap, SidechainSpec, SidechainTap,
-    StackFilterSpec, StackSpec, StepGridSpec, StretchMode, SvfMode, TrackClipSpec, TrackSpec,
-    TrackV1, ZoneAdsrSpec, ZoneFilterSpec, ZoneMode, ZonePitchEnvSpec,
+    ModalModeSpec, ModularNodeSpec, ModularSpec, NoteInput, NoteKey, OscWave, PatternSpec,
+    PolyphonyMode, PresetRef, ProjectDocument, ProjectV1, ProjectV2, RichNoteSpec, RoomMode,
+    SamplerSpec, SamplerZoneSpec, SaturateMode, SectionSpec, SendSpec, SendTap, SidechainSpec,
+    SidechainTap, StackFilterSpec, StackSpec, StepGridSpec, StretchMode, SvfMode, TrackClipSpec,
+    TrackSpec, TrackV1, ZoneAdsrSpec, ZoneFilterSpec, ZoneMode, ZonePitchEnvSpec,
 };
 pub use tempo::{
     BarBeat, TempoCurve, TempoMap, TempoPoint, TempoSegment, TimeSig, parse_bar_range,
