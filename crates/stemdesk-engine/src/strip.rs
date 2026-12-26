@@ -51,6 +51,7 @@ pub fn render_builtin_source(
         channel: u8,
         pitch_offset_cents: f64,
         pan: f64,
+        slide: bool,
     }
     let mut frame_notes: Vec<FrameNote> = notes
         .iter()
@@ -68,6 +69,7 @@ pub fn render_builtin_source(
                 channel: n.channel,
                 pitch_offset_cents: n.pitch_offset_cents,
                 pan: n.pan,
+                slide: n.slide,
             }
         })
         .collect();
@@ -101,6 +103,7 @@ pub fn render_builtin_source(
                         duration_frames: note.dur,
                         pitch_offset_cents: note.pitch_offset_cents,
                         pan: note.pan,
+                        slide: note.slide,
                     },
                 });
             }

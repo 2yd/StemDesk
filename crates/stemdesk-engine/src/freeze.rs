@@ -299,6 +299,7 @@ pub fn freeze_project(
                     t.stack = None;
                     t.sampler = None;
                     t.modular = None;
+                    t.drum_rack = None;
                     t.clap = None;
                     t.patch = None;
                     t.macros.clear();

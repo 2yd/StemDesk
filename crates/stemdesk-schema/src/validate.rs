@@ -10,17 +10,17 @@ use crate::audio::{ALLOWED_SAMPLE_RATES, DEFAULT_SAMPLE_RATE};
 use crate::error::SchemaError;
 use crate::ir::{
     AudioEdge, AudioEdgeKind, CanonicalAudioClip, CanonicalBus, CanonicalClapInstrument,
-    CanonicalFx, CanonicalFxKind, CanonicalMaster, CanonicalNoteEvent, CanonicalPreset,
-    CanonicalProject, CanonicalSampler, CanonicalSamplerZone, CanonicalSection, CanonicalSend,
-    CanonicalSidechain, CanonicalSource, CanonicalStack, CanonicalTrack, DagTopology, NodeId,
-    SidechainEdge, TapKind,
+    CanonicalDrumRack, CanonicalDrumRackPad, CanonicalFx, CanonicalFxKind, CanonicalMaster,
+    CanonicalNoteEvent, CanonicalPreset, CanonicalProject, CanonicalSampler, CanonicalSamplerZone,
+    CanonicalSection, CanonicalSend, CanonicalSidechain, CanonicalSource, CanonicalStack,
+    CanonicalTrack, DagTopology, NodeId, SidechainEdge, TapKind,
 };
 use crate::param::{Param, SignalOrParam, validate_finite_range};
 use crate::spec::{
-    AudioClipSpec, ClapFxSpec, ClapInstrumentSpec, FxSpec, FxV1, MidiClipSpec, ModularNodeSpec,
-    ModularSpec, NoteInput, NoteKey, PatternSpec, PolyphonyMode, PresetRef, ProjectDocument,
-    ProjectV1, ProjectV2, RoomMode, SamplerSpec, SendSpec, SendTap, SidechainSpec, SidechainTap,
-    StackSpec, StretchMode, TrackClipSpec, TrackSpec, TrackV1,
+    AudioClipSpec, ClapFxSpec, ClapInstrumentSpec, DrumRackSpec, FxSpec, FxV1, MidiClipSpec,
+    ModularNodeSpec, ModularSpec, NoteInput, NoteKey, PatternSpec, PolyphonyMode, PresetRef,
+    ProjectDocument, ProjectV1, ProjectV2, RoomMode, SamplerSpec, SendSpec, SendTap, SidechainSpec,
+    SidechainTap, StackSpec, StretchMode, SubgraphSpec, TrackClipSpec, TrackSpec, TrackV1,
 };
 use crate::tempo::{TempoMap, TimeSig};
 
@@ -686,6 +686,7 @@ fn lower_v1_source(
                 pitch_offset_cents: 0.0,
                 pan: 0.0,
                 channel: 0,
+                slide: false,
             });
         }
         out
@@ -713,6 +714,7 @@ fn lower_v1_source(
                 pitch_offset_cents: 0.0,
                 pan: 0.0,
                 channel: n.channel,
+                slide: false,
             })
             .collect()
     };
@@ -1087,6 +1089,7 @@ fn compile_v2(
     for pat_id in p.patterns.keys() {
         validate_entity_id(pat_id, "pattern")?;
     }
+    validate_subgraphs(&p.subgraphs)?;
     let (track_ids, bus_ids) = validate_unique_node_ids(
         p.tracks.keys().map(String::as_str),
         p.buses.keys().map(String::as_str),
@@ -1110,6 +1113,7 @@ fn compile_v2(
             name,
             t,
             &p.patterns,
+            &p.subgraphs,
             base_dir,
             &tempo_map,
             p.sample_rate,
@@ -1321,6 +1325,7 @@ fn lower_v2_source(
     name: &str,
     t: &TrackSpec,
     patterns: &BTreeMap<String, PatternSpec>,
+    subgraphs: &BTreeMap<String, SubgraphSpec>,
     base_dir: &Path,
     tempo_map: &TempoMap,
     sr: u32,
@@ -1332,6 +1337,7 @@ fn lower_v2_source(
     let inst_count = usize::from(t.stack.is_some())
         + usize::from(t.sampler.is_some())
         + usize::from(t.modular.is_some())
+        + usize::from(t.drum_rack.is_some())
         + usize::from(t.clap.is_some() || t.patch.is_some());
 
     if t.clap.is_some() && t.patch.is_some() {
@@ -1341,7 +1347,7 @@ fn lower_v2_source(
     }
     if inst_count > 1 {
         return Err(SchemaError::validation(format!(
-            "{name}: Track can specify at most one instrument (stack, sampler, modular, clap/patch)"
+            "{name}: Track can specify at most one instrument (stack, sampler, modular, drum_rack, clap/patch)"
         )));
     }
 
@@ -1415,12 +1421,15 @@ fn lower_v2_source(
         )));
     }
 
-    // Build optional sampler zone-name -> MIDI key lookup for step grid lane resolution
-    let (canonical_sampler, zone_map) = if let Some(s) = &t.sampler {
+    // Build optional sampler / drum_rack lane-name -> MIDI key lookup for step grid resolution
+    let (canonical_sampler, canonical_drum_rack, zone_map) = if let Some(s) = &t.sampler {
         let (cs, zm) = validate_and_lower_sampler(name, s, base_dir, max_duration_secs, validator)?;
-        (Some(cs), Some(zm))
+        (Some(cs), None, Some(zm))
+    } else if let Some(dr) = &t.drum_rack {
+        let (cdr, zm) = validate_and_lower_drum_rack(name, dr, subgraphs)?;
+        (None, Some(cdr), Some(zm))
     } else {
-        (None, None)
+        (None, None, None)
     };
 
     let allow_empty_notes = matches!(
@@ -1450,10 +1459,13 @@ fn lower_v2_source(
         })
     } else if let Some(cs) = canonical_sampler {
         Ok(CanonicalSource::Sampler { spec: cs, notes })
+    } else if let Some(cdr) = canonical_drum_rack {
+        Ok(CanonicalSource::DrumRack { spec: cdr, notes })
     } else if let Some(modular) = &t.modular {
-        validate_modular(name, modular)?;
+        let expanded = expand_modular_subgraphs(name, modular, subgraphs)?;
+        validate_modular(name, &expanded)?;
         Ok(CanonicalSource::Modular {
-            spec: modular.clone(),
+            spec: expanded,
             notes,
         })
     } else if let Some(clap) = &t.clap {
@@ -1601,6 +1613,7 @@ fn lower_v2_performance(
                     pitch_offset_cents: 0.0,
                     pan: 0.0,
                     channel: n.channel,
+                    slide: false,
                 });
             }
         }
@@ -1665,6 +1678,7 @@ fn parse_note_input(
                 pitch_offset_cents: 0.0,
                 pan: 0.0,
                 channel: 0,
+                slide: false,
             })
         }
         NoteInput::Rich(r) => {
@@ -1689,6 +1703,7 @@ fn parse_note_input(
                 pitch_offset_cents: r.pitch_cents,
                 pan: r.pan,
                 channel: r.channel,
+                slide: r.slide,
             })
         }
     }
@@ -1818,6 +1833,7 @@ fn lower_midi_clip(
                 pitch_offset_cents: proto.event.pitch_offset_cents,
                 pan: proto.event.pan,
                 channel: proto.event.channel,
+                slide: proto.event.slide,
             });
         }
     }
@@ -1864,14 +1880,14 @@ fn expand_pattern(
             } else {
                 parse_note_name(lane).map_err(|_| {
                     SchemaError::validation(format!(
-                        "{track_name}: pattern {pat_name:?} step lane {lane:?} does not match any sampler zone name or MIDI note"
+                        "{track_name}: pattern {pat_name:?} step lane {lane:?} does not match any sampler zone / drum_rack pad name or MIDI note"
                     ))
                 })?
             }
         } else {
             parse_note_name(lane).map_err(|_| {
                 SchemaError::validation(format!(
-                    "{track_name}: pattern {pat_name:?} step lane {lane:?} is not a valid MIDI note (zone names require a `sampler` track)"
+                    "{track_name}: pattern {pat_name:?} step lane {lane:?} is not a valid MIDI note (named lanes require a `sampler` or `drum_rack` track)"
                 ))
             })?
         };
@@ -1920,6 +1936,7 @@ fn expand_pattern(
                             pitch_offset_cents: 0.0,
                             pan: 0.0,
                             channel: 0,
+                            slide: false,
                         },
                         probability: 1.0,
                     });
@@ -2099,6 +2116,475 @@ fn validate_and_lower_sampler(
     Ok((CanonicalSampler { zones }, zone_map))
 }
 
+fn validate_subgraphs(subgraphs: &BTreeMap<String, SubgraphSpec>) -> Result<(), SchemaError> {
+    let mut deps_map: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (sg_id, sg) in subgraphs {
+        validate_entity_id(sg_id, "subgraph")?;
+        if sg.nodes.is_empty() {
+            return Err(SchemaError::validation(format!(
+                "subgraph {sg_id:?}: nodes must not be empty"
+            )));
+        }
+        if !sg.nodes.contains_key(&sg.output) {
+            return Err(SchemaError::validation(format!(
+                "subgraph {sg_id:?}: output {:?} not found in nodes",
+                sg.output
+            )));
+        }
+        let mut seen_inputs = BTreeSet::new();
+        for inp in &sg.inputs {
+            validate_entity_id(inp, "subgraph input")?;
+            if !seen_inputs.insert(inp.as_str()) {
+                return Err(SchemaError::validation(format!(
+                    "subgraph {sg_id:?}: duplicate input name {inp:?}"
+                )));
+            }
+        }
+        for pname in sg.params.keys() {
+            validate_entity_id(pname, "subgraph param")?;
+            if seen_inputs.contains(pname.as_str()) {
+                return Err(SchemaError::validation(format!(
+                    "subgraph {sg_id:?}: name {pname:?} cannot be both an input and a param"
+                )));
+            }
+        }
+        let mut sg_deps = Vec::new();
+        for (nid, node) in &sg.nodes {
+            validate_entity_id(nid, "subgraph node")?;
+            if let ModularNodeSpec::Subgraph { name, .. } = node {
+                if !subgraphs.contains_key(name) {
+                    return Err(SchemaError::validation(format!(
+                        "subgraph {sg_id:?}: node {nid:?} references unknown subgraph {name:?}"
+                    )));
+                }
+                sg_deps.push(name.clone());
+            }
+        }
+        deps_map.insert(sg_id.clone(), sg_deps);
+    }
+    check_string_dag_acyclic(&deps_map)
+}
+
+fn rewrite_modular_node_refs(
+    node: &mut ModularNodeSpec,
+    map_str: &mut dyn FnMut(&str) -> Result<String, SchemaError>,
+    map_sop: &mut dyn FnMut(&SignalOrParam) -> Result<SignalOrParam, SchemaError>,
+) -> Result<(), SchemaError> {
+    match node {
+        ModularNodeSpec::Pitch { mod_in, .. } => {
+            if let Some(m) = mod_in {
+                *m = map_str(m)?;
+            }
+        }
+        ModularNodeSpec::Osc {
+            freq,
+            pulse_width,
+            sync_in,
+            ..
+        } => {
+            *freq = map_sop(freq)?;
+            *pulse_width = map_sop(pulse_width)?;
+            if let Some(si) = sync_in {
+                *si = map_str(si)?;
+            }
+        }
+        ModularNodeSpec::FmOsc {
+            freq,
+            index,
+            ratio,
+            warp,
+            ..
+        } => {
+            *freq = map_sop(freq)?;
+            *index = map_sop(index)?;
+            *ratio = map_sop(ratio)?;
+            *warp = map_sop(warp)?;
+        }
+        ModularNodeSpec::Adsr { .. }
+        | ModularNodeSpec::EnvCurve { .. }
+        | ModularNodeSpec::Lfo { .. }
+        | ModularNodeSpec::Velocity { .. }
+        | ModularNodeSpec::KeyTrack { .. } => {}
+        ModularNodeSpec::Math { a, b, .. } => {
+            *a = map_sop(a)?;
+            if let Some(bi) = b {
+                *bi = map_sop(bi)?;
+            }
+        }
+        ModularNodeSpec::Mix { inputs } => {
+            for mi in inputs {
+                mi.signal = map_str(&mi.signal)?;
+                mi.gain = map_sop(&mi.gain)?;
+            }
+        }
+        ModularNodeSpec::StereoPair { mid, side, width } => {
+            *mid = map_sop(mid)?;
+            *side = map_sop(side)?;
+            *width = map_sop(width)?;
+        }
+        ModularNodeSpec::Svf {
+            input, hz, q, db, ..
+        } => {
+            *input = map_str(input)?;
+            *hz = map_sop(hz)?;
+            *q = map_sop(q)?;
+            *db = map_sop(db)?;
+        }
+        ModularNodeSpec::FormantSweep { input, bands, .. } => {
+            *input = map_str(input)?;
+            for b in bands {
+                b.hz = map_sop(&b.hz)?;
+                b.width_oct = map_sop(&b.width_oct)?;
+                b.db = map_sop(&b.db)?;
+            }
+        }
+        ModularNodeSpec::Comb {
+            input,
+            delay_ms,
+            depth,
+            feedback,
+            damping_hz,
+            ..
+        } => {
+            *input = map_str(input)?;
+            *delay_ms = map_sop(delay_ms)?;
+            *depth = map_sop(depth)?;
+            *feedback = map_sop(feedback)?;
+            *damping_hz = map_sop(damping_hz)?;
+        }
+        ModularNodeSpec::Bandshape { input, .. } => {
+            *input = map_str(input)?;
+        }
+        ModularNodeSpec::SplitDrive {
+            input, drive, gain, ..
+        } => {
+            *input = map_str(input)?;
+            for d in drive {
+                *d = map_sop(d)?;
+            }
+            for g in gain {
+                *g = map_sop(g)?;
+            }
+        }
+        ModularNodeSpec::Saturate {
+            input,
+            drive_db,
+            trim_db,
+            ..
+        } => {
+            *input = map_str(input)?;
+            *drive_db = map_sop(drive_db)?;
+            *trim_db = map_sop(trim_db)?;
+        }
+        ModularNodeSpec::Width { input, amount, .. } => {
+            *input = map_str(input)?;
+            *amount = map_sop(amount)?;
+        }
+        ModularNodeSpec::ModalBank { input, freq, .. } => {
+            *input = map_str(input)?;
+            *freq = map_sop(freq)?;
+        }
+        ModularNodeSpec::Subgraph { inputs, params, .. } => {
+            for v in inputs.values_mut() {
+                *v = map_sop(v)?;
+            }
+            for v in params.values_mut() {
+                *v = map_sop(v)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn expand_modular_subgraphs(
+    owner: &str,
+    m: &ModularSpec,
+    subgraphs: &BTreeMap<String, SubgraphSpec>,
+) -> Result<ModularSpec, SchemaError> {
+    for nid in m.nodes.keys() {
+        validate_entity_id(nid, "modular node")?;
+    }
+    if !m
+        .nodes
+        .values()
+        .any(|n| matches!(n, ModularNodeSpec::Subgraph { .. }))
+    {
+        return Ok(m.clone());
+    }
+    let mut stack = Vec::new();
+    let (nodes, output) = expand_node_map(owner, &m.nodes, &m.output, subgraphs, &mut stack)?;
+    Ok(ModularSpec {
+        polyphony: m.polyphony,
+        max_voices: m.max_voices,
+        glide_ms: m.glide_ms,
+        slide_only: m.slide_only,
+        nodes,
+        output,
+    })
+}
+
+fn expand_node_map(
+    owner: &str,
+    nodes: &BTreeMap<String, ModularNodeSpec>,
+    output: &str,
+    subgraphs: &BTreeMap<String, SubgraphSpec>,
+    stack: &mut Vec<String>,
+) -> Result<(BTreeMap<String, ModularNodeSpec>, String), SchemaError> {
+    const MAX_SUBGRAPH_DEPTH: usize = 8;
+    if stack.len() > MAX_SUBGRAPH_DEPTH {
+        return Err(SchemaError::validation(format!(
+            "{owner}: subgraph nesting exceeds maximum depth ({MAX_SUBGRAPH_DEPTH})"
+        )));
+    }
+
+    let mut out_nodes: BTreeMap<String, ModularNodeSpec> = BTreeMap::new();
+    let mut aliases: BTreeMap<String, String> = BTreeMap::new();
+
+    for (nid, node) in nodes {
+        let ModularNodeSpec::Subgraph {
+            name,
+            inputs,
+            params,
+        } = node
+        else {
+            out_nodes.insert(nid.clone(), node.clone());
+            continue;
+        };
+
+        let sg = subgraphs.get(name).ok_or_else(|| {
+            SchemaError::validation(format!(
+                "{owner}: modular node {nid:?} references unknown subgraph {name:?}"
+            ))
+        })?;
+
+        if let Some(pos) = stack.iter().position(|s| s == name) {
+            let mut path = stack[pos..].to_vec();
+            path.push(name.clone());
+            return Err(SchemaError::CycleDetected { path });
+        }
+
+        // Validate bindings
+        for req_in in &sg.inputs {
+            if !inputs.contains_key(req_in) {
+                return Err(SchemaError::validation(format!(
+                    "{owner}: subgraph node {nid:?} ({name:?}) missing required input {req_in:?}"
+                )));
+            }
+        }
+        for provided_in in inputs.keys() {
+            if !sg.inputs.iter().any(|x| x == provided_in) {
+                return Err(SchemaError::validation(format!(
+                    "{owner}: subgraph node {nid:?} ({name:?}) received unknown input {provided_in:?}"
+                )));
+            }
+        }
+        for provided_param in params.keys() {
+            if !sg.params.contains_key(provided_param) {
+                return Err(SchemaError::validation(format!(
+                    "{owner}: subgraph node {nid:?} ({name:?}) received unknown param {provided_param:?}"
+                )));
+            }
+        }
+
+        let mut bound_params: BTreeMap<String, SignalOrParam> = sg
+            .params
+            .iter()
+            .map(|(k, v)| (k.clone(), SignalOrParam::Param(v.clone())))
+            .collect();
+        for (k, v) in params {
+            bound_params.insert(k.clone(), v.clone());
+        }
+
+        let mut instantiated: BTreeMap<String, ModularNodeSpec> = BTreeMap::new();
+        for (inner_id, inner_spec) in &sg.nodes {
+            let mut cloned = inner_spec.clone();
+            let prefixed_id = format!("{nid}__{inner_id}");
+            rewrite_modular_node_refs(
+                &mut cloned,
+                &mut |r| {
+                    if let Some(var) = r.strip_prefix('$') {
+                        match inputs.get(var) {
+                            Some(SignalOrParam::NodeRef(outer_ref)) => Ok(outer_ref.clone()),
+                            Some(SignalOrParam::Param(_)) => Err(SchemaError::validation(format!(
+                                "{owner}: subgraph {name:?} input ${var} is wired to a signal input and must reference a node, not a scalar/param"
+                            ))),
+                            None => Err(SchemaError::validation(format!(
+                                "{owner}: subgraph {name:?} node {inner_id:?} references unknown signal input ${var}"
+                            ))),
+                        }
+                    } else {
+                        if !sg.nodes.contains_key(r) {
+                            return Err(SchemaError::validation(format!(
+                                "{owner}: subgraph {name:?} node {inner_id:?} references unknown inner node {r:?}"
+                            )));
+                        }
+                        Ok(format!("{nid}__{r}"))
+                    }
+                },
+                &mut |sop| match sop {
+                    SignalOrParam::Param(p) => Ok(SignalOrParam::Param(p.clone())),
+                    SignalOrParam::NodeRef(r) => {
+                        if let Some(var) = r.strip_prefix('$') {
+                            if let Some(v) = inputs.get(var) {
+                                Ok(v.clone())
+                            } else if let Some(v) = bound_params.get(var) {
+                                Ok(v.clone())
+                            } else {
+                                Err(SchemaError::validation(format!(
+                                    "{owner}: subgraph {name:?} node {inner_id:?} references unknown placeholder ${var}"
+                                )))
+                            }
+                        } else {
+                            if !sg.nodes.contains_key(r) {
+                                return Err(SchemaError::validation(format!(
+                                    "{owner}: subgraph {name:?} node {inner_id:?} references unknown inner node {r:?}"
+                                )));
+                            }
+                            Ok(SignalOrParam::NodeRef(format!("{nid}__{r}")))
+                        }
+                    }
+                },
+            )?;
+            instantiated.insert(prefixed_id, cloned);
+        }
+
+        let inst_out = format!("{nid}__{}", sg.output);
+        stack.push(name.clone());
+        let (expanded_sub, final_sub_out) =
+            expand_node_map(owner, &instantiated, &inst_out, subgraphs, stack)?;
+        stack.pop();
+
+        for (k, v) in expanded_sub {
+            if out_nodes.contains_key(&k) {
+                return Err(SchemaError::validation(format!(
+                    "{owner}: expanded subgraph node name collision on {k:?}"
+                )));
+            }
+            out_nodes.insert(k, v);
+        }
+        aliases.insert(nid.clone(), final_sub_out);
+    }
+
+    if !aliases.is_empty() {
+        for node in out_nodes.values_mut() {
+            rewrite_modular_node_refs(
+                node,
+                &mut |r| Ok(aliases.get(r).cloned().unwrap_or_else(|| r.to_string())),
+                &mut |sop| match sop {
+                    SignalOrParam::NodeRef(r) => Ok(SignalOrParam::NodeRef(
+                        aliases.get(r).cloned().unwrap_or_else(|| r.clone()),
+                    )),
+                    SignalOrParam::Param(p) => Ok(SignalOrParam::Param(p.clone())),
+                },
+            )?;
+        }
+    }
+
+    let final_output = aliases
+        .get(output)
+        .cloned()
+        .unwrap_or_else(|| output.to_string());
+    Ok((out_nodes, final_output))
+}
+
+fn validate_and_lower_drum_rack(
+    track_name: &str,
+    dr: &DrumRackSpec,
+    subgraphs: &BTreeMap<String, SubgraphSpec>,
+) -> Result<(CanonicalDrumRack, BTreeMap<String, u8>), SchemaError> {
+    if dr.pads.is_empty() || dr.pads.len() > 64 {
+        return Err(SchemaError::validation(format!(
+            "{track_name}: drum_rack.pads must contain 1..=64 pads"
+        )));
+    }
+    let mut pads = Vec::with_capacity(dr.pads.len());
+    let mut zone_map = BTreeMap::new();
+
+    for (idx, p) in dr.pads.iter().enumerate() {
+        let (key_lo, key_hi) = match (&p.key, &p.key_range) {
+            (Some(k), None) => {
+                let m = parse_note_key(k)?;
+                (m, m)
+            }
+            (None, Some([lo, hi])) => {
+                let a = parse_note_key(lo)?;
+                let b = parse_note_key(hi)?;
+                if a > b {
+                    return Err(SchemaError::validation(format!(
+                        "{track_name}: drum_rack.pads[{idx}] key_range lo ({a}) > hi ({b})"
+                    )));
+                }
+                (a, b)
+            }
+            _ => {
+                return Err(SchemaError::validation(format!(
+                    "{track_name}: drum_rack.pads[{idx}] must specify exactly one of `key` or `key_range`"
+                )));
+            }
+        };
+        let root_key = match &p.root_key {
+            Some(rk) => parse_note_key(rk)?,
+            None => key_lo,
+        };
+        validate_finite_range(p.vel_range[0], 0.0, 1.0, "drum_rack.pad.vel_range[0]")?;
+        validate_finite_range(p.vel_range[1], 0.0, 1.0, "drum_rack.pad.vel_range[1]")?;
+        if p.vel_range[0] > p.vel_range[1] {
+            return Err(SchemaError::validation(format!(
+                "{track_name}: drum_rack.pads[{idx}] vel_range lo > hi"
+            )));
+        }
+        if let Some(cg) = &p.choke_group
+            && cg.trim().is_empty()
+        {
+            return Err(SchemaError::validation(format!(
+                "{track_name}: drum_rack.pads[{idx}] choke_group must not be empty"
+            )));
+        }
+        validate_finite_range(p.choke_fade_ms, 0.2, 200.0, "drum_rack.pad.choke_fade_ms")?;
+        validate_finite_range(p.gain_db, -120.0, 36.0, "drum_rack.pad.gain_db")?;
+        validate_finite_range(p.pan, -1.0, 1.0, "drum_rack.pad.pan")?;
+
+        let pad_label = match &p.name {
+            Some(pname) => format!("{track_name}.drum_rack[{pname}]"),
+            None => format!("{track_name}.drum_rack[{idx}]"),
+        };
+        let expanded = expand_modular_subgraphs(&pad_label, &p.modular, subgraphs)?;
+        validate_modular(&pad_label, &expanded)?;
+
+        if let Some(pname) = &p.name {
+            zone_map.insert(pname.clone(), key_lo);
+        }
+
+        pads.push(CanonicalDrumRackPad {
+            name: p.name.clone(),
+            key_lo,
+            key_hi,
+            root_key,
+            vel_lo: p.vel_range[0],
+            vel_hi: p.vel_range[1],
+            choke_group: p.choke_group.clone(),
+            choke_fade_ms: p.choke_fade_ms,
+            gain_db: p.gain_db,
+            pan: p.pan,
+            modular: expanded,
+        });
+    }
+
+    Ok((CanonicalDrumRack { pads }, zone_map))
+}
+
+fn validate_modular_node_id(id: &str) -> Result<(), SchemaError> {
+    if id.is_empty() || id.len() > 256 {
+        return Err(SchemaError::validation(format!(
+            "Invalid modular node id: {id}"
+        )));
+    }
+    for seg in id.split("__") {
+        validate_entity_id(seg, "modular node")?;
+    }
+    Ok(())
+}
+
 fn validate_modular(track_name: &str, m: &ModularSpec) -> Result<(), SchemaError> {
     if !(1..=32).contains(&m.max_voices) {
         return Err(SchemaError::validation(format!(
@@ -2121,7 +2607,7 @@ fn validate_modular(track_name: &str, m: &ModularSpec) -> Result<(), SchemaError
     // Collect directed dependencies (dep -> node) and validate node references + static bounds
     let mut deps_map: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for (nid, node) in &m.nodes {
-        validate_entity_id(nid, "modular node")?;
+        validate_modular_node_id(nid)?;
         let mut refs: Vec<String> = Vec::new();
         let push_sop = |refs: &mut Vec<String>,
                         sop: &SignalOrParam,
@@ -2171,6 +2657,7 @@ fn validate_modular(track_name: &str, m: &ModularSpec) -> Result<(), SchemaError
                 freq,
                 phase,
                 pulse_width,
+                sync_in,
                 detune_cents,
                 voices,
                 spread,
@@ -2179,6 +2666,9 @@ fn validate_modular(track_name: &str, m: &ModularSpec) -> Result<(), SchemaError
                 push_sop(&mut refs, freq, 0.01, 24_000.0, "osc.freq")?;
                 validate_finite_range(*phase, -100.0, 100.0, "osc.phase")?;
                 push_sop(&mut refs, pulse_width, 0.05, 0.95, "osc.pulse_width")?;
+                if let Some(si) = sync_in {
+                    push_ref(&mut refs, si, "osc.sync_in")?;
+                }
                 validate_finite_range(*detune_cents, 0.0, 200.0, "osc.detune_cents")?;
                 if !(1..=16).contains(voices) {
                     return Err(SchemaError::validation("osc.voices must be 1..=16"));
@@ -2451,6 +2941,25 @@ fn validate_modular(track_name: &str, m: &ModularSpec) -> Result<(), SchemaError
                     validate_finite_range(m.gain, 0.0, 16.0, "modal_bank.mode.gain")?;
                     validate_finite_range(m.pan, -1.0, 1.0, "modal_bank.mode.pan")?;
                 }
+            }
+            ModularNodeSpec::Velocity { curve, min, max } => {
+                validate_finite_range(*curve, 0.1, 10.0, "velocity.curve")?;
+                validate_finite_range(*min, -1e6, 1e6, "velocity.min")?;
+                validate_finite_range(*max, -1e6, 1e6, "velocity.max")?;
+            }
+            ModularNodeSpec::KeyTrack {
+                root_midi,
+                scale,
+                offset,
+            } => {
+                validate_finite_range(*root_midi, 0.0, 127.0, "key_track.root_midi")?;
+                validate_finite_range(*scale, -1e6, 1e6, "key_track.scale")?;
+                validate_finite_range(*offset, -1e6, 1e6, "key_track.offset")?;
+            }
+            ModularNodeSpec::Subgraph { name, .. } => {
+                return Err(SchemaError::validation(format!(
+                    "{track_name}: unexpanded subgraph node {nid:?} ({name:?})"
+                )));
             }
         }
         deps_map.insert(nid.clone(), refs);
@@ -4219,5 +4728,203 @@ mod tests {
         assert_eq!(parse_note_name("C-1").unwrap(), 0);
         assert_eq!(parse_note_name("G9").unwrap(), 127);
         assert!(parse_note_name("C10").is_err());
+    }
+
+    #[test]
+    fn test_subgraphs_drum_rack_expressive_nodes_and_cycles() {
+        let json = r#"{
+            "format": 2,
+            "bpm": 140,
+            "bars": 2,
+            "subgraphs": {
+                "sat_stage": {
+                    "inputs": ["sig"],
+                    "params": { "drive": 4.0 },
+                    "nodes": {
+                        "sat": { "type": "saturate", "input": "$sig", "drive_db": "$drive", "trim_db": -1.0, "oversample": 2 }
+                    },
+                    "output": "sat"
+                },
+                "sync_voice": {
+                    "inputs": ["pitch_in", "vel_in"],
+                    "params": { "cutoff": 2200.0, "drive": 6.0 },
+                    "nodes": {
+                        "master": { "type": "osc", "wave": "saw", "freq": "$pitch_in", "retrigger": true },
+                        "slave_f": { "type": "math", "op": "scale_offset", "a": "$pitch_in", "scale": 2.5, "offset": 0.0 },
+                        "slave": { "type": "osc", "wave": "saw", "freq": "slave_f", "sync_in": "master", "retrigger": true },
+                        "flt": { "type": "svf", "input": "slave", "mode": "lp", "hz": "$cutoff", "q": 1.4 },
+                        "drv": {
+                            "type": "subgraph",
+                            "name": "sat_stage",
+                            "inputs": { "sig": "flt" },
+                            "params": { "drive": "$drive" }
+                        },
+                        "vca": { "type": "math", "op": "mul", "a": "drv", "b": "$vel_in" }
+                    },
+                    "output": "vca"
+                }
+            },
+            "patterns": {
+                "kit_pat": {
+                    "length_beats": 4,
+                    "steps": {
+                        "step_beats": 0.5,
+                        "lanes": {
+                            "kick": "X...x...",
+                            "open_hat": "..x.....",
+                            "closed_hat": "....X..."
+                        }
+                    }
+                }
+            },
+            "tracks": {
+                "Lead": {
+                    "modular": {
+                        "polyphony": "mono",
+                        "glide_ms": 60,
+                        "slide_only": true,
+                        "nodes": {
+                            "p": { "type": "pitch" },
+                            "v": { "type": "velocity", "curve": 1.2, "min": 0.2, "max": 1.0 },
+                            "kt": { "type": "key_track", "root_midi": 60, "scale": 800, "offset": 1600 },
+                            "body": {
+                                "type": "subgraph",
+                                "name": "sync_voice",
+                                "inputs": { "pitch_in": "p", "vel_in": "v" },
+                                "params": { "cutoff": "kt", "drive": 8.0 }
+                            }
+                        },
+                        "output": "body"
+                    },
+                    "clips": [
+                        {
+                            "notes": [
+                                { "beat": 0.0, "dur": 1.0, "key": "D4", "vel": 0.9 },
+                                { "beat": 1.0, "dur": 1.0, "key": "A4", "vel": 1.0, "slide": true }
+                            ],
+                            "start_beat": 0.0,
+                            "repeat": 2,
+                            "loop_beats": 2.0
+                        }
+                    ]
+                },
+                "Kit": {
+                    "drum_rack": {
+                        "pads": [
+                            {
+                                "name": "kick",
+                                "key": "C1",
+                                "modular": {
+                                    "nodes": {
+                                        "p": { "type": "pitch" },
+                                        "o": { "type": "osc", "wave": "sine", "freq": "p", "retrigger": true },
+                                        "s": { "type": "subgraph", "name": "sat_stage", "inputs": { "sig": "o" } }
+                                    },
+                                    "output": "s"
+                                }
+                            },
+                            {
+                                "name": "open_hat",
+                                "key": "A#1",
+                                "choke_group": "hats",
+                                "choke_fade_ms": 4.0,
+                                "modular": {
+                                    "nodes": {
+                                        "n": { "type": "osc", "wave": "white_noise", "freq": 1000 }
+                                    },
+                                    "output": "n"
+                                }
+                            },
+                            {
+                                "name": "closed_hat",
+                                "key": "F#1",
+                                "choke_group": "hats",
+                                "modular": {
+                                    "nodes": {
+                                        "n": { "type": "osc", "wave": "white_noise", "freq": 1000 }
+                                    },
+                                    "output": "n"
+                                }
+                            }
+                        ]
+                    },
+                    "clips": [
+                        { "pattern": "kit_pat", "start_beat": 0, "repeat": 2 }
+                    ]
+                }
+            }
+        }"#;
+
+        let doc = parse_project(json).expect("parse subgraph + drum_rack project");
+        let ir = compile_project(&doc, Path::new("."), None).expect("compile project");
+
+        // Lead modular graph must be completely flattened (no Subgraph nodes left)
+        match &ir.tracks["Lead"].source {
+            CanonicalSource::Modular { spec, notes } => {
+                assert!(spec.slide_only);
+                assert!(
+                    !spec
+                        .nodes
+                        .values()
+                        .any(|n| matches!(n, ModularNodeSpec::Subgraph { .. }))
+                );
+                assert!(spec.nodes.contains_key("body__drv__sat"));
+                assert_eq!(spec.output, "body__vca");
+                // Clip repeated twice: 4 notes, indices 1 and 3 must preserve slide=true
+                assert_eq!(notes.len(), 4);
+                assert!(!notes[0].slide);
+                assert!(notes[1].slide);
+                assert!(!notes[2].slide);
+                assert!(notes[3].slide);
+            }
+            other => panic!("Expected Modular source, got {other:?}"),
+        }
+
+        // Kit drum_rack pads expanded and step-grid lanes mapped to C1(24), F#1(30), A#1(34)
+        match &ir.tracks["Kit"].source {
+            CanonicalSource::DrumRack { spec, notes } => {
+                assert_eq!(spec.pads.len(), 3);
+                assert!(spec.pads[0].modular.nodes.contains_key("s__sat"));
+                assert!(notes.iter().any(|n| n.key == 24));
+                assert!(notes.iter().any(|n| n.key == 30));
+                assert!(notes.iter().any(|n| n.key == 34));
+            }
+            other => panic!("Expected DrumRack source, got {other:?}"),
+        }
+
+        // Recursive subgraph cycle A -> B -> A must fail with CycleDetected
+        let cyclic_sg = r#"{
+            "format": 2, "bpm": 120, "bars": 1,
+            "subgraphs": {
+                "a": { "nodes": { "b_call": { "type": "subgraph", "name": "b" } }, "output": "b_call" },
+                "b": { "nodes": { "a_call": { "type": "subgraph", "name": "a" } }, "output": "a_call" }
+            },
+            "tracks": {
+                "T": {
+                    "modular": { "nodes": { "x": { "type": "subgraph", "name": "a" } }, "output": "x" },
+                    "notes": [[0, 1, 60, 0.8]]
+                }
+            }
+        }"#;
+        let err =
+            compile_project(&parse_project(cyclic_sg).unwrap(), Path::new("."), None).unwrap_err();
+        assert!(matches!(err, SchemaError::CycleDetected { .. }));
+
+        // Missing required subgraph input must fail validation
+        let missing_in = r#"{
+            "format": 2, "bpm": 120, "bars": 1,
+            "subgraphs": {
+                "g": { "inputs": ["sig"], "nodes": { "f": { "type": "svf", "input": "$sig", "mode": "lp", "hz": 1000 } }, "output": "f" }
+            },
+            "tracks": {
+                "T": {
+                    "modular": { "nodes": { "x": { "type": "subgraph", "name": "g" } }, "output": "x" },
+                    "notes": [[0, 1, 60, 0.8]]
+                }
+            }
+        }"#;
+        assert!(
+            compile_project(&parse_project(missing_in).unwrap(), Path::new("."), None).is_err()
+        );
     }
 }

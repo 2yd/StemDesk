@@ -319,6 +319,7 @@ pub fn node_self_latency(spec: &ModularNodeSpec) -> usize {
 
 pub struct VoiceStateInfo {
     pub freq_hz: f64,
+    pub key: u8,
     pub gate: bool,
     pub note_age_samples: u64,
     pub velocity: f64,
@@ -336,6 +337,8 @@ pub enum ModularNodeRuntime {
         freq: CompiledInput,
         pulse_width: CompiledInput,
         retrigger: bool,
+        sync_in: Option<(usize, StereoIntDelay)>,
+        sync_prev: f64,
         init_phases: Vec<f64>,
         phases: Vec<f64>,
         detune_factors: Vec<f64>,
@@ -479,6 +482,16 @@ pub enum ModularNodeRuntime {
         x1: f64,
         x2: f64,
     },
+    Velocity {
+        curve: f64,
+        min: f64,
+        max: f64,
+    },
+    KeyTrack {
+        root_midi: f64,
+        scale: f64,
+        offset: f64,
+    },
 }
 
 impl ModularNodeRuntime {
@@ -520,6 +533,7 @@ impl ModularNodeRuntime {
                 phase,
                 pulse_width,
                 retrigger,
+                sync_in,
                 detune_cents,
                 voices,
                 spread,
@@ -552,6 +566,8 @@ impl ModularNodeRuntime {
                     freq: mk_in(freq, (1.0, 0.49 * sr_f)),
                     pulse_width: mk_in(pulse_width, (0.05, 0.95)),
                     retrigger: *retrigger,
+                    sync_in: sync_in.as_deref().map(mk_delay),
+                    sync_prev: 0.0,
                     init_phases,
                     phases,
                     detune_factors,
@@ -886,6 +902,23 @@ impl ModularNodeRuntime {
                     x2: 0.0,
                 }
             }
+            ModularNodeSpec::Velocity { curve, min, max } => Self::Velocity {
+                curve: *curve,
+                min: *min,
+                max: *max,
+            },
+            ModularNodeSpec::KeyTrack {
+                root_midi,
+                scale,
+                offset,
+            } => Self::KeyTrack {
+                root_midi: *root_midi,
+                scale: *scale,
+                offset: *offset,
+            },
+            ModularNodeSpec::Subgraph { .. } => {
+                unreachable!("Subgraph nodes must be expanded before building runtime")
+            }
         }
     }
 
@@ -896,10 +929,12 @@ impl ModularNodeRuntime {
                 init_phases,
                 phases,
                 tri_int,
+                sync_prev,
                 ..
             } => {
                 phases.copy_from_slice(init_phases);
                 *tri_int = 0.0;
+                *sync_prev = 0.0;
             }
             Self::Adsr {
                 stage, stage_pos, ..
@@ -997,6 +1032,9 @@ impl ModularNodeRuntime {
                 wave,
                 freq,
                 pulse_width,
+                sync_in,
+                sync_prev,
+                init_phases,
                 phases,
                 detune_factors,
                 pans,
@@ -1006,16 +1044,43 @@ impl ModularNodeRuntime {
                 ..
             } => {
                 freq.eval_mono(bufs, ctx, scratch_a);
+                let has_sync = if let Some((s_idx, s_delay)) = sync_in {
+                    let src = &bufs[*s_idx];
+                    for (i, dst) in scratch_c[..n].iter_mut().enumerate() {
+                        let x = if src.is_stereo {
+                            0.5 * (src.left[i] + src.right[i])
+                        } else {
+                            src.left[i]
+                        };
+                        let (dx, _) = s_delay.push_pop(x, 0.0);
+                        *dst = dx;
+                    }
+                    true
+                } else {
+                    false
+                };
                 match wave {
                     OscWave::SuperSaw => {
                         out.is_stereo = true;
                         let nv = phases.len();
                         let norm = 1.0 / (nv as f64).sqrt();
                         for (i, &f0) in scratch_a[..n].iter().enumerate() {
+                            let sync_frac = if has_sync {
+                                let cur = scratch_c[i];
+                                let trig = (*sync_prev <= 0.0 && cur > 0.0)
+                                    .then(|| (cur / (cur - *sync_prev)).clamp(0.0, 1.0));
+                                *sync_prev = cur;
+                                trig
+                            } else {
+                                None
+                            };
                             let mut sl = 0.0;
                             let mut sr_s = 0.0;
                             for v in 0..nv {
                                 let dt = (f0 * detune_factors[v] / sr).clamp(0.0, 0.49);
+                                if let Some(frac) = sync_frac {
+                                    phases[v] = (init_phases[v] + frac * dt).rem_euclid(1.0);
+                                }
                                 let ph = phases[v];
                                 let saw = (2.0 * ph - 1.0) - poly_blep(ph, dt);
                                 phases[v] = (ph + dt).rem_euclid(1.0);
@@ -1033,12 +1098,24 @@ impl ModularNodeRuntime {
                         let nv = phases.len();
                         let norm = 1.0 / (nv as f64).sqrt();
                         for (i, &f0) in scratch_a[..n].iter().enumerate() {
+                            let sync_frac = if has_sync {
+                                let cur = scratch_c[i];
+                                let trig = (*sync_prev <= 0.0 && cur > 0.0)
+                                    .then(|| (cur / (cur - *sync_prev)).clamp(0.0, 1.0));
+                                *sync_prev = cur;
+                                trig
+                            } else {
+                                None
+                            };
                             let pw = scratch_b[i].clamp(0.05, 0.95);
                             let dc = 2.0 * pw - 1.0;
                             let mut sl = 0.0;
                             let mut sr_s = 0.0;
                             for v in 0..nv {
                                 let dt = (f0 * detune_factors[v] / sr).clamp(0.0, 0.49);
+                                if let Some(frac) = sync_frac {
+                                    phases[v] = (init_phases[v] + frac * dt).rem_euclid(1.0);
+                                }
                                 let ph = phases[v];
                                 let raw = if ph < pw { 1.0 } else { -1.0 };
                                 let b1 = poly_blep(ph, dt);
@@ -1057,6 +1134,14 @@ impl ModularNodeRuntime {
                         out.is_stereo = false;
                         for (i, &freq) in scratch_a[..n].iter().enumerate() {
                             let dt = (freq / sr).clamp(0.0, 0.49);
+                            if has_sync {
+                                let cur = scratch_c[i];
+                                if *sync_prev <= 0.0 && cur > 0.0 {
+                                    let frac = (cur / (cur - *sync_prev)).clamp(0.0, 1.0);
+                                    phases[0] = (init_phases[0] + frac * dt).rem_euclid(1.0);
+                                }
+                                *sync_prev = cur;
+                            }
                             out.left[i] = (TAU * phases[0]).sin();
                             phases[0] = (phases[0] + dt).rem_euclid(1.0);
                         }
@@ -1065,6 +1150,14 @@ impl ModularNodeRuntime {
                         out.is_stereo = false;
                         for (i, &freq) in scratch_a[..n].iter().enumerate() {
                             let dt = (freq / sr).clamp(0.0, 0.49);
+                            if has_sync {
+                                let cur = scratch_c[i];
+                                if *sync_prev <= 0.0 && cur > 0.0 {
+                                    let frac = (cur / (cur - *sync_prev)).clamp(0.0, 1.0);
+                                    phases[0] = (init_phases[0] + frac * dt).rem_euclid(1.0);
+                                }
+                                *sync_prev = cur;
+                            }
                             let ph = phases[0];
                             out.left[i] = (2.0 * ph - 1.0) - poly_blep(ph, dt);
                             phases[0] = (ph + dt).rem_euclid(1.0);
@@ -1075,6 +1168,14 @@ impl ModularNodeRuntime {
                         pulse_width.eval_mono(bufs, ctx, scratch_b);
                         for i in 0..n {
                             let dt = (scratch_a[i] / sr).clamp(0.0, 0.49);
+                            if has_sync {
+                                let cur = scratch_c[i];
+                                if *sync_prev <= 0.0 && cur > 0.0 {
+                                    let frac = (cur / (cur - *sync_prev)).clamp(0.0, 1.0);
+                                    phases[0] = (init_phases[0] + frac * dt).rem_euclid(1.0);
+                                }
+                                *sync_prev = cur;
+                            }
                             let pw = scratch_b[i].clamp(0.05, 0.95);
                             let ph = phases[0];
                             let raw = if ph < pw { 1.0 } else { -1.0 };
@@ -1089,6 +1190,15 @@ impl ModularNodeRuntime {
                         out.is_stereo = false;
                         for (i, &freq) in scratch_a[..n].iter().enumerate() {
                             let dt = (freq / sr).clamp(1e-6, 0.49);
+                            if has_sync {
+                                let cur = scratch_c[i];
+                                if *sync_prev <= 0.0 && cur > 0.0 {
+                                    let frac = (cur / (cur - *sync_prev)).clamp(0.0, 1.0);
+                                    phases[0] = (init_phases[0] + frac * dt).rem_euclid(1.0);
+                                    *tri_int = 0.0;
+                                }
+                                *sync_prev = cur;
+                            }
                             let ph = phases[0];
                             let raw = if ph < 0.5 { 1.0 } else { -1.0 };
                             let sq =
@@ -1710,6 +1820,21 @@ impl ModularNodeRuntime {
                     out.left[i] = sl * norm;
                     out.right[i] = sr_s * norm;
                 }
+            }
+            Self::Velocity { curve, min, max } => {
+                out.is_stereo = false;
+                let shaped = voice.velocity.clamp(0.0, 1.0).powf(*curve);
+                let val = *min + (*max - *min) * shaped;
+                out.left[..n].fill(val);
+            }
+            Self::KeyTrack {
+                root_midi,
+                scale,
+                offset,
+            } => {
+                out.is_stereo = false;
+                let val = (((voice.key as f64) - *root_midi) / 12.0) * *scale + *offset;
+                out.left[..n].fill(val);
             }
         }
     }

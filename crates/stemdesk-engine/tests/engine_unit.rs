@@ -328,6 +328,7 @@ fn test_clap_bridge_live_surge_instrument_and_effects() {
         pitch_offset_cents: 0.0,
         pan: 0.0,
         channel: 0,
+        slide: false,
     }];
     let mut rendered = render_clap_instrument(
         &mut act.processor,

@@ -252,7 +252,9 @@ pub fn compute_source_key(
                 hash_clap_binary(&mut hw, bundle, id)?;
             }
         }
-        CanonicalSource::Stack { .. } | CanonicalSource::Modular { .. } => {}
+        CanonicalSource::Stack { .. }
+        | CanonicalSource::Modular { .. }
+        | CanonicalSource::DrumRack { .. } => {}
     }
 
     Ok(hw.finalize())

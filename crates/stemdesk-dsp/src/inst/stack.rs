@@ -139,6 +139,7 @@ impl AudioSource for StackSource {
                         duration_frames,
                         pitch_offset_cents,
                         pan,
+                        ..
                     } => {
                         if duration_frames > 0 {
                             // Legato glide fix: trigger for BOTH overlapping notes and <35ms gaps!

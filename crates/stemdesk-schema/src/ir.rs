@@ -102,6 +102,8 @@ pub struct CanonicalNoteEvent {
     pub pitch_offset_cents: f64,
     pub pan: f64,
     pub channel: u8,
+    #[serde(default)]
+    pub slide: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -149,6 +151,26 @@ pub struct CanonicalSampler {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CanonicalDrumRackPad {
+    pub name: Option<String>,
+    pub key_lo: u8,
+    pub key_hi: u8,
+    pub root_key: u8,
+    pub vel_lo: f64,
+    pub vel_hi: f64,
+    pub choke_group: Option<String>,
+    pub choke_fade_ms: f64,
+    pub gain_db: f64,
+    pub pan: f64,
+    pub modular: ModularSpec,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CanonicalDrumRack {
+    pub pads: Vec<CanonicalDrumRackPad>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum CanonicalPreset {
     Default,
     SurgeFxp {
@@ -186,6 +208,10 @@ pub enum CanonicalSource {
         spec: ModularSpec,
         notes: Vec<CanonicalNoteEvent>,
     },
+    DrumRack {
+        spec: CanonicalDrumRack,
+        notes: Vec<CanonicalNoteEvent>,
+    },
     Clap {
         spec: CanonicalClapInstrument,
         notes: Vec<CanonicalNoteEvent>,
@@ -199,6 +225,7 @@ impl CanonicalSource {
             Self::Stack { notes, .. }
             | Self::Sampler { notes, .. }
             | Self::Modular { notes, .. }
+            | Self::DrumRack { notes, .. }
             | Self::Clap { notes, .. } => notes,
         }
     }

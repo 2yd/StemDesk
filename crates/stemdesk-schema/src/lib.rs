@@ -16,10 +16,10 @@ pub use audio::{
 pub use error::SchemaError;
 pub use ir::{
     AudioEdge, AudioEdgeKind, CanonicalAudioClip, CanonicalBus, CanonicalClapInstrument,
-    CanonicalFx, CanonicalFxKind, CanonicalMaster, CanonicalNoteEvent, CanonicalPreset,
-    CanonicalProject, CanonicalSampler, CanonicalSamplerZone, CanonicalSection, CanonicalSend,
-    CanonicalSidechain, CanonicalSource, CanonicalStack, CanonicalTrack, DagTopology, NodeId,
-    SidechainEdge, TapKind,
+    CanonicalDrumRack, CanonicalDrumRackPad, CanonicalFx, CanonicalFxKind, CanonicalMaster,
+    CanonicalNoteEvent, CanonicalPreset, CanonicalProject, CanonicalSampler, CanonicalSamplerZone,
+    CanonicalSection, CanonicalSend, CanonicalSidechain, CanonicalSource, CanonicalStack,
+    CanonicalTrack, DagTopology, NodeId, SidechainEdge, TapKind,
 };
 pub use param::{
     AutomationCurve, Breakpoint, CurveKind, LfoOnlySpec, LfoRate, LfoShape, LfoSpec, Param,
@@ -33,13 +33,14 @@ pub use report::{
 pub use runtime::{AudioProcessor, AudioSource, BlockNoteEvent, NoteEventKind, ProcessContext};
 pub use spec::{
     AudioClipSpec, BandshapePoint, BusSpec, BusV1, ClapFxSpec, ClapInstrumentSpec,
-    DetailedSendSpec, DetectorMode, EnvCurveMode, EqBandSpec, FormantBand, FormantMode, FxSpec,
-    FxV1, HumanizeSpec, ImagePhase, MasterSpec, MasterV1, MathOp, MidiClipSpec, MixInput,
-    ModalModeSpec, ModularNodeSpec, ModularSpec, NoteInput, NoteKey, OscWave, PatternSpec,
-    PolyphonyMode, PresetRef, ProjectDocument, ProjectV1, ProjectV2, RichNoteSpec, RoomMode,
-    SamplerSpec, SamplerZoneSpec, SaturateMode, SectionSpec, SendSpec, SendTap, SidechainSpec,
-    SidechainTap, StackFilterSpec, StackSpec, StepGridSpec, StretchMode, SvfMode, TrackClipSpec,
-    TrackSpec, TrackV1, ZoneAdsrSpec, ZoneFilterSpec, ZoneMode, ZonePitchEnvSpec,
+    DetailedSendSpec, DetectorMode, DrumRackPadSpec, DrumRackSpec, EnvCurveMode, EqBandSpec,
+    FormantBand, FormantMode, FxSpec, FxV1, HumanizeSpec, ImagePhase, MasterSpec, MasterV1, MathOp,
+    MidiClipSpec, MixInput, ModalModeSpec, ModularNodeSpec, ModularSpec, NoteInput, NoteKey,
+    OscWave, PatternSpec, PolyphonyMode, PresetRef, ProjectDocument, ProjectV1, ProjectV2,
+    RichNoteSpec, RoomMode, SamplerSpec, SamplerZoneSpec, SaturateMode, SectionSpec, SendSpec,
+    SendTap, SidechainSpec, SidechainTap, StackFilterSpec, StackSpec, StepGridSpec, StretchMode,
+    SubgraphSpec, SvfMode, TrackClipSpec, TrackSpec, TrackV1, ZoneAdsrSpec, ZoneFilterSpec,
+    ZoneMode, ZonePitchEnvSpec,
 };
 pub use tempo::{
     BarBeat, TempoCurve, TempoMap, TempoPoint, TempoSegment, TimeSig, parse_bar_range,

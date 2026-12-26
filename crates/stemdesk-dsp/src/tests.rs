@@ -665,6 +665,7 @@ fn stack_sampler_choke_clips_and_modular_neuro_synth() {
                         duration_frames: 14_000,
                         pitch_offset_cents: 0.0,
                         pan: 0.0,
+                        slide: false,
                     },
                 });
             }
@@ -678,6 +679,7 @@ fn stack_sampler_choke_clips_and_modular_neuro_synth() {
                         duration_frames: 12_000,
                         pitch_offset_cents: 0.0,
                         pan: 0.0,
+                        slide: false,
                     },
                 });
             }
@@ -776,6 +778,7 @@ fn stack_sampler_choke_clips_and_modular_neuro_synth() {
                     duration_frames: 1000,
                     pitch_offset_cents: 0.0,
                     pan: 0.0,
+                    slide: false,
                 },
             });
         }
@@ -789,6 +792,7 @@ fn stack_sampler_choke_clips_and_modular_neuro_synth() {
                     duration_frames: 500,
                     pitch_offset_cents: 0.0,
                     pan: 0.0,
+                    slide: false,
                 },
             });
         }
@@ -962,6 +966,7 @@ fn stack_sampler_choke_clips_and_modular_neuro_synth() {
             polyphony: PolyphonyMode::Mono,
             max_voices: 1,
             glide_ms: 20.0,
+            slide_only: false,
             nodes,
             output: "out".into(),
         },
@@ -983,6 +988,7 @@ fn stack_sampler_choke_clips_and_modular_neuro_synth() {
                     duration_frames: 12_000,
                     pitch_offset_cents: 0.0,
                     pan: 0.0,
+                    slide: false,
                 },
             });
         }
@@ -1009,6 +1015,7 @@ fn stack_sampler_choke_clips_and_modular_neuro_synth() {
             phase: 0.0,
             pulse_width: SignalOrParam::scalar(0.5),
             retrigger: false,
+            sync_in: None,
             detune_cents: 15.0,
             voices: 5,
             spread: 0.8,
@@ -1023,6 +1030,7 @@ fn stack_sampler_choke_clips_and_modular_neuro_synth() {
             phase: 0.0,
             pulse_width: SignalOrParam::scalar(0.5),
             retrigger: false,
+            sync_in: None,
             detune_cents: 0.0,
             voices: 1,
             spread: 0.0,
@@ -1092,6 +1100,7 @@ fn stack_sampler_choke_clips_and_modular_neuro_synth() {
             polyphony: PolyphonyMode::Drone,
             max_voices: 1,
             glide_ms: 0.0,
+            slide_only: false,
             nodes: n2,
             output: "bs".into(),
         },
@@ -1138,6 +1147,7 @@ fn super_pulse_ott_and_transient_shaper_work() {
             phase: 0.0,
             pulse_width: SignalOrParam::scalar(0.25),
             retrigger: false,
+            sync_in: None,
             detune_cents: 18.0,
             voices: 5,
             spread: 0.85,
@@ -1149,6 +1159,7 @@ fn super_pulse_ott_and_transient_shaper_work() {
             polyphony: PolyphonyMode::Drone,
             max_voices: 1,
             glide_ms: 0.0,
+            slide_only: false,
             nodes,
             output: "sp".into(),
         },
@@ -1256,6 +1267,7 @@ fn chorus_phaser_clipper_and_modal_bank_work() {
             phase: 0.0,
             pulse_width: SignalOrParam::scalar(0.5),
             retrigger: false,
+            sync_in: None,
             detune_cents: 0.0,
             voices: 1,
             spread: 0.0,
@@ -1288,6 +1300,7 @@ fn chorus_phaser_clipper_and_modal_bank_work() {
             polyphony: PolyphonyMode::Drone,
             max_voices: 1,
             glide_ms: 0.0,
+            slide_only: false,
             nodes,
             output: "mb".into(),
         },
@@ -1400,4 +1413,586 @@ fn chorus_phaser_clipper_and_modal_bank_work() {
         peak <= 0.95,
         "Clipper should limit peak cleanly, peak={peak}"
     );
+}
+
+#[test]
+fn velocity_keytrack_slide_only_and_hard_sync_work() {
+    use crate::inst::{AssetBank, build_source};
+    use std::collections::BTreeMap;
+    use stemdesk_schema::{
+        CanonicalSource, MathOp, ModularNodeSpec, ModularSpec, OscWave, PolyphonyMode,
+        SignalOrParam,
+    };
+
+    let sr = 48_000;
+    let tm = TempoMap::constant(120.0, TimeSig::default()).unwrap();
+    let bank = AssetBank::default();
+
+    // 1) Velocity + KeyTrack direct numerical accuracy
+    let mut nodes = BTreeMap::new();
+    nodes.insert(
+        "vel".into(),
+        ModularNodeSpec::Velocity {
+            curve: 1.0,
+            min: 0.1,
+            max: 1.0,
+        },
+    );
+    nodes.insert(
+        "kt".into(),
+        ModularNodeSpec::KeyTrack {
+            root_midi: 60.0,
+            scale: 1.0,
+            offset: 1.0,
+        },
+    );
+    nodes.insert(
+        "prod".into(),
+        ModularNodeSpec::Math {
+            op: MathOp::Mul,
+            a: SignalOrParam::NodeRef("vel".into()),
+            b: Some(SignalOrParam::NodeRef("kt".into())),
+            scale: 1.0,
+            offset: 0.0,
+            min: -1e6,
+            max: 1e6,
+        },
+    );
+    let vk_src = CanonicalSource::Modular {
+        spec: ModularSpec {
+            polyphony: PolyphonyMode::Mono,
+            max_voices: 1,
+            glide_ms: 0.0,
+            slide_only: false,
+            nodes,
+            output: "prod".into(),
+        },
+        notes: vec![],
+    };
+    let mut vk = build_source(&vk_src, sr, 128, &bank).unwrap();
+    let mut buf = StereoBuffer::zeros(256, sr);
+    let ctx0 = ProcessContext {
+        sample_rate: sr,
+        musical_start_frame: 0,
+        block_len: 128,
+        tempo_map: &tm,
+        sidechain: None,
+    };
+    // Key 60 (kt=1.0), vel 0.2 (vel=0.1 + 0.9*0.2 = 0.28) => 0.28
+    vk.render_block(
+        &mut buf.slice_mut(0, 128),
+        &[BlockNoteEvent {
+            sample_offset: 0,
+            kind: NoteEventKind::NoteOn {
+                key: 60,
+                velocity: 0.2,
+                channel: 0,
+                duration_frames: 128,
+                pitch_offset_cents: 0.0,
+                pan: 0.0,
+                slide: false,
+            },
+        }],
+        &ctx0,
+    );
+    assert!((buf.left[10] - 0.28).abs() < 1e-6, "got {}", buf.left[10]);
+
+    // Key 72 (kt=2.0), vel 1.0 (vel=1.0) => 2.0
+    vk.render_block(
+        &mut buf.slice_mut(128, 256),
+        &[BlockNoteEvent {
+            sample_offset: 0,
+            kind: NoteEventKind::NoteOn {
+                key: 72,
+                velocity: 1.0,
+                channel: 0,
+                duration_frames: 128,
+                pitch_offset_cents: 0.0,
+                pan: 0.0,
+                slide: false,
+            },
+        }],
+        &ctx0,
+    );
+    assert!((buf.left[138] - 2.0).abs() < 1e-6, "got {}", buf.left[138]);
+
+    // 2) Per-note slide with slide_only=true: Pitch outputs exact Hz so we can inspect glide directly
+    let mut slide_nodes = BTreeMap::new();
+    slide_nodes.insert(
+        "p".into(),
+        ModularNodeSpec::Pitch {
+            octave: 0,
+            semitones: 0.0,
+            cents: 0.0,
+            mod_in: None,
+            mod_semitones: 0.0,
+        },
+    );
+    let slide_src = CanonicalSource::Modular {
+        spec: ModularSpec {
+            polyphony: PolyphonyMode::Mono,
+            max_voices: 1,
+            glide_ms: 80.0,
+            slide_only: true,
+            nodes: slide_nodes,
+            output: "p".into(),
+        },
+        notes: vec![],
+    };
+    let mut sl = build_source(&slide_src, sr, 128, &bank).unwrap();
+    let mut sbuf = StereoBuffer::zeros(20_480, sr);
+    for pos in (0..20_480).step_by(128) {
+        let mut evs = Vec::new();
+        if pos == 0 {
+            evs.push(BlockNoteEvent {
+                sample_offset: 0,
+                kind: NoteEventKind::NoteOn {
+                    key: 48, // C3 ~ 130.81 Hz
+                    velocity: 0.9,
+                    channel: 0,
+                    duration_frames: 1024,
+                    pitch_offset_cents: 0.0,
+                    pan: 0.0,
+                    slide: false,
+                },
+            });
+        } else if pos == 1024 {
+            // Non-slide note: must snap IMMEDIATELY to C4 (~261.63 Hz) despite slide_only=true & glide_ms=80
+            evs.push(BlockNoteEvent {
+                sample_offset: 0,
+                kind: NoteEventKind::NoteOff {
+                    key: 48,
+                    channel: 0,
+                },
+            });
+            evs.push(BlockNoteEvent {
+                sample_offset: 0,
+                kind: NoteEventKind::NoteOn {
+                    key: 60,
+                    velocity: 0.9,
+                    channel: 0,
+                    duration_frames: 1024,
+                    pitch_offset_cents: 0.0,
+                    pan: 0.0,
+                    slide: false,
+                },
+            });
+        } else if pos == 2048 {
+            // Slide note: must glide smoothly from C4 (~261.63 Hz) up to C5 (~523.25 Hz)
+            evs.push(BlockNoteEvent {
+                sample_offset: 0,
+                kind: NoteEventKind::NoteOff {
+                    key: 60,
+                    channel: 0,
+                },
+            });
+            evs.push(BlockNoteEvent {
+                sample_offset: 0,
+                kind: NoteEventKind::NoteOn {
+                    key: 72,
+                    velocity: 0.9,
+                    channel: 0,
+                    duration_frames: 18_000,
+                    pitch_offset_cents: 0.0,
+                    pan: 0.0,
+                    slide: true,
+                },
+            });
+        }
+        let ctx = ProcessContext {
+            sample_rate: sr,
+            musical_start_frame: pos as i64,
+            block_len: 128,
+            tempo_map: &tm,
+            sidechain: None,
+        };
+        sl.render_block(&mut sbuf.slice_mut(pos, pos + 128), &evs, &ctx);
+    }
+    let hz_c4 = 261.625_565_3;
+    let hz_c5 = 523.251_130_6;
+    assert!(
+        (sbuf.left[1024] - hz_c4).abs() < 0.2,
+        "non-slide note should snap immediately, got {}",
+        sbuf.left[1024]
+    );
+    assert!(
+        sbuf.left[2048] > hz_c4 + 2.0 && sbuf.left[2048] < hz_c5 - 100.0,
+        "slide note should glide gradually from C4, got {}",
+        sbuf.left[2048]
+    );
+    assert!(
+        (sbuf.left[19_000] - hz_c5).abs() < 5.0,
+        "slide note should converge to C5, got {}",
+        sbuf.left[19_000]
+    );
+
+    // 3) Hard Sync (Osc.sync_in) measurably resets slave waveform on master rising zero-crossings
+    let make_sync = |use_sync: bool| -> StereoBuffer {
+        let mut sn = BTreeMap::new();
+        sn.insert(
+            "master".into(),
+            ModularNodeSpec::Osc {
+                wave: OscWave::Saw,
+                freq: SignalOrParam::scalar(110.0),
+                phase: 0.0,
+                pulse_width: SignalOrParam::scalar(0.5),
+                retrigger: true,
+                sync_in: None,
+                detune_cents: 0.0,
+                voices: 1,
+                spread: 0.0,
+                seed: 1,
+            },
+        );
+        sn.insert(
+            "slave".into(),
+            ModularNodeSpec::Osc {
+                wave: OscWave::Saw,
+                freq: SignalOrParam::scalar(370.0),
+                phase: 0.0,
+                pulse_width: SignalOrParam::scalar(0.5),
+                retrigger: true,
+                sync_in: use_sync.then(|| "master".into()),
+                detune_cents: 0.0,
+                voices: 1,
+                spread: 0.0,
+                seed: 2,
+            },
+        );
+        let spec = CanonicalSource::Modular {
+            spec: ModularSpec {
+                polyphony: PolyphonyMode::Drone,
+                max_voices: 1,
+                glide_ms: 0.0,
+                slide_only: false,
+                nodes: sn,
+                output: "slave".into(),
+            },
+            notes: vec![],
+        };
+        let mut src = build_source(&spec, sr, 256, &bank).unwrap();
+        let mut out = StereoBuffer::zeros(4096, sr);
+        for pos in (0..4096).step_by(256) {
+            let ctx = ProcessContext {
+                sample_rate: sr,
+                musical_start_frame: pos as i64,
+                block_len: 256,
+                tempo_map: &tm,
+                sidechain: None,
+            };
+            src.render_block(&mut out.slice_mut(pos, pos + 256), &[], &ctx);
+        }
+        out
+    };
+    let unsynced = make_sync(false);
+    let synced = make_sync(true);
+    assert!(synced.is_all_finite());
+    let rms_diff = (unsynced
+        .left
+        .iter()
+        .zip(synced.left.iter())
+        .map(|(a, b)| (a - b) * (a - b))
+        .sum::<f64>()
+        / 4096.0)
+        .sqrt();
+    assert!(
+        rms_diff > 0.3,
+        "Hard sync should strongly reshape slave waveform, rms_diff={rms_diff}"
+    );
+}
+
+#[test]
+fn drum_rack_multi_pad_choke_and_pdc_work() {
+    use crate::inst::{AssetBank, build_source};
+    use std::collections::BTreeMap;
+    use stemdesk_schema::{
+        CanonicalDrumRack, CanonicalDrumRackPad, CanonicalSource, MathOp, ModularNodeSpec,
+        ModularSpec, OscWave, PolyphonyMode, SaturateMode, SignalOrParam,
+    };
+
+    let sr = 48_000;
+    let tm = TempoMap::constant(120.0, TimeSig::default()).unwrap();
+    let bank = AssetBank::default();
+
+    // Pad 0: Kick with 2x oversampled Saturate (15 samples latency)
+    let mut kick_nodes = BTreeMap::new();
+    kick_nodes.insert(
+        "o".into(),
+        ModularNodeSpec::Osc {
+            wave: OscWave::Sine,
+            freq: SignalOrParam::scalar(65.0),
+            phase: 0.0,
+            pulse_width: SignalOrParam::scalar(0.5),
+            retrigger: true,
+            sync_in: None,
+            detune_cents: 0.0,
+            voices: 1,
+            spread: 0.0,
+            seed: 1,
+        },
+    );
+    kick_nodes.insert(
+        "e".into(),
+        ModularNodeSpec::Adsr {
+            attack_ms: 1.0,
+            decay_ms: 80.0,
+            sustain: 0.0,
+            release_ms: 20.0,
+            curve: 1.0,
+        },
+    );
+    kick_nodes.insert(
+        "s".into(),
+        ModularNodeSpec::Saturate {
+            input: "o".into(),
+            drive_db: SignalOrParam::scalar(6.0),
+            trim_db: SignalOrParam::scalar(0.0),
+            mode: SaturateMode::Tanh,
+            oversample: 2,
+        },
+    );
+    kick_nodes.insert(
+        "out".into(),
+        ModularNodeSpec::Math {
+            op: MathOp::Mul,
+            a: SignalOrParam::NodeRef("s".into()),
+            b: Some(SignalOrParam::NodeRef("e".into())),
+            scale: 1.0,
+            offset: 0.0,
+            min: -1e6,
+            max: 1e6,
+        },
+    );
+
+    // Pad 1: Open Hat (0 latency, long sustain, choke_group="hats")
+    let mut oh_nodes = BTreeMap::new();
+    oh_nodes.insert(
+        "n".into(),
+        ModularNodeSpec::Osc {
+            wave: OscWave::WhiteNoise,
+            freq: SignalOrParam::scalar(1000.0),
+            phase: 0.0,
+            pulse_width: SignalOrParam::scalar(0.5),
+            retrigger: false,
+            sync_in: None,
+            detune_cents: 0.0,
+            voices: 1,
+            spread: 0.0,
+            seed: 11,
+        },
+    );
+    oh_nodes.insert(
+        "e".into(),
+        ModularNodeSpec::Adsr {
+            attack_ms: 1.0,
+            decay_ms: 800.0,
+            sustain: 0.8,
+            release_ms: 400.0,
+            curve: 1.0,
+        },
+    );
+    oh_nodes.insert(
+        "out".into(),
+        ModularNodeSpec::Math {
+            op: MathOp::Mul,
+            a: SignalOrParam::NodeRef("n".into()),
+            b: Some(SignalOrParam::NodeRef("e".into())),
+            scale: 1.0,
+            offset: 0.0,
+            min: -1e6,
+            max: 1e6,
+        },
+    );
+
+    // Pad 2: Closed Hat (0 latency, super short 6ms burst, choke_group="hats")
+    let mut ch_nodes = BTreeMap::new();
+    ch_nodes.insert(
+        "n".into(),
+        ModularNodeSpec::Osc {
+            wave: OscWave::WhiteNoise,
+            freq: SignalOrParam::scalar(1000.0),
+            phase: 0.0,
+            pulse_width: SignalOrParam::scalar(0.5),
+            retrigger: false,
+            sync_in: None,
+            detune_cents: 0.0,
+            voices: 1,
+            spread: 0.0,
+            seed: 22,
+        },
+    );
+    ch_nodes.insert(
+        "e".into(),
+        ModularNodeSpec::Adsr {
+            attack_ms: 0.5,
+            decay_ms: 6.0,
+            sustain: 0.0,
+            release_ms: 4.0,
+            curve: 1.0,
+        },
+    );
+    ch_nodes.insert(
+        "out".into(),
+        ModularNodeSpec::Math {
+            op: MathOp::Mul,
+            a: SignalOrParam::NodeRef("n".into()),
+            b: Some(SignalOrParam::NodeRef("e".into())),
+            scale: 1.0,
+            offset: 0.0,
+            min: -1e6,
+            max: 1e6,
+        },
+    );
+
+    let dr_src = CanonicalSource::DrumRack {
+        spec: CanonicalDrumRack {
+            pads: vec![
+                CanonicalDrumRackPad {
+                    name: Some("kick".into()),
+                    key_lo: 36,
+                    key_hi: 36,
+                    root_key: 36,
+                    vel_lo: 0.0,
+                    vel_hi: 1.0,
+                    choke_group: None,
+                    choke_fade_ms: 3.0,
+                    gain_db: 0.0,
+                    pan: 0.0,
+                    modular: ModularSpec {
+                        polyphony: PolyphonyMode::Mono,
+                        max_voices: 1,
+                        glide_ms: 0.0,
+                        slide_only: false,
+                        nodes: kick_nodes,
+                        output: "out".into(),
+                    },
+                },
+                CanonicalDrumRackPad {
+                    name: Some("open_hat".into()),
+                    key_lo: 46,
+                    key_hi: 46,
+                    root_key: 46,
+                    vel_lo: 0.0,
+                    vel_hi: 1.0,
+                    choke_group: Some("hats".into()),
+                    choke_fade_ms: 3.0,
+                    gain_db: 0.0,
+                    pan: 0.0,
+                    modular: ModularSpec {
+                        polyphony: PolyphonyMode::Poly,
+                        max_voices: 4,
+                        glide_ms: 0.0,
+                        slide_only: false,
+                        nodes: oh_nodes,
+                        output: "out".into(),
+                    },
+                },
+                CanonicalDrumRackPad {
+                    name: Some("closed_hat".into()),
+                    key_lo: 42,
+                    key_hi: 42,
+                    root_key: 42,
+                    vel_lo: 0.0,
+                    vel_hi: 1.0,
+                    choke_group: Some("hats".into()),
+                    choke_fade_ms: 3.0,
+                    gain_db: 0.0,
+                    pan: 0.0,
+                    modular: ModularSpec {
+                        polyphony: PolyphonyMode::Poly,
+                        max_voices: 4,
+                        glide_ms: 0.0,
+                        slide_only: false,
+                        nodes: ch_nodes,
+                        output: "out".into(),
+                    },
+                },
+            ],
+        },
+        notes: vec![],
+    };
+
+    let mut rack = build_source(&dr_src, sr, 128, &bank).unwrap();
+    assert_eq!(rack.latency_samples(), 15);
+
+    let mut out = StereoBuffer::zeros(12_032, sr);
+    for pos in (0..12_032).step_by(128) {
+        let mut evs = Vec::new();
+        if pos == 0 {
+            evs.push(BlockNoteEvent {
+                sample_offset: 0,
+                kind: NoteEventKind::NoteOn {
+                    key: 46, // open_hat
+                    velocity: 1.0,
+                    channel: 0,
+                    duration_frames: 8000,
+                    pitch_offset_cents: 0.0,
+                    pan: 0.0,
+                    slide: false,
+                },
+            });
+        } else if pos == 2048 {
+            evs.push(BlockNoteEvent {
+                sample_offset: 0,
+                kind: NoteEventKind::NoteOn {
+                    key: 42, // closed_hat chokes open_hat
+                    velocity: 1.0,
+                    channel: 0,
+                    duration_frames: 300,
+                    pitch_offset_cents: 0.0,
+                    pan: 0.0,
+                    slide: false,
+                },
+            });
+        } else if pos == 2432 {
+            evs.push(BlockNoteEvent {
+                sample_offset: 0,
+                kind: NoteEventKind::NoteOff {
+                    key: 42,
+                    channel: 0,
+                },
+            });
+        } else if pos == 8192 {
+            evs.push(BlockNoteEvent {
+                sample_offset: 0,
+                kind: NoteEventKind::NoteOn {
+                    key: 36, // kick unaffected
+                    velocity: 1.0,
+                    channel: 0,
+                    duration_frames: 2000,
+                    pitch_offset_cents: 0.0,
+                    pan: 0.0,
+                    slide: false,
+                },
+            });
+        }
+        let ctx = ProcessContext {
+            sample_rate: sr,
+            musical_start_frame: pos as i64,
+            block_len: 128,
+            tempo_map: &tm,
+            sidechain: None,
+        };
+        rack.render_block(&mut out.slice_mut(pos, pos + 128), &evs, &ctx);
+    }
+
+    assert!(out.is_all_finite());
+    let oh_ring = out.left[500..1800]
+        .iter()
+        .map(|v| v.abs())
+        .fold(0.0_f64, f64::max);
+    let after_choke = out.left[4000..7500]
+        .iter()
+        .map(|v| v.abs())
+        .fold(0.0_f64, f64::max);
+    let kick_hit = out.left[8300..9500]
+        .iter()
+        .map(|v| v.abs())
+        .fold(0.0_f64, f64::max);
+    assert!(oh_ring > 0.3, "open_hat should ring strongly: {oh_ring}");
+    assert!(
+        after_choke < 1e-4,
+        "closed_hat should completely choke open_hat: {after_choke}"
+    );
+    assert!(kick_hit > 0.3, "kick pad should hit cleanly: {kick_hit}");
 }

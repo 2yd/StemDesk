@@ -25,10 +25,16 @@ fn node_deps(spec: &ModularNodeSpec) -> Vec<String> {
             }
         }
         ModularNodeSpec::Osc {
-            freq, pulse_width, ..
+            freq,
+            pulse_width,
+            sync_in,
+            ..
         } => {
             push_sop(&mut deps, freq);
             push_sop(&mut deps, pulse_width);
+            if let Some(si) = sync_in {
+                deps.push(si.clone());
+            }
         }
         ModularNodeSpec::FmOsc {
             freq,
@@ -44,7 +50,10 @@ fn node_deps(spec: &ModularNodeSpec) -> Vec<String> {
         }
         ModularNodeSpec::Adsr { .. }
         | ModularNodeSpec::EnvCurve { .. }
-        | ModularNodeSpec::Lfo { .. } => {}
+        | ModularNodeSpec::Lfo { .. }
+        | ModularNodeSpec::Velocity { .. }
+        | ModularNodeSpec::KeyTrack { .. }
+        | ModularNodeSpec::Subgraph { .. } => {}
         ModularNodeSpec::Math { a, b, .. } => {
             push_sop(&mut deps, a);
             if let Some(bi) = b {
@@ -145,6 +154,11 @@ impl CompiledGraphPlan {
         }
 
         for (id, node) in &spec.nodes {
+            if let ModularNodeSpec::Subgraph { name, .. } = node {
+                return Err(DspError::Message(format!(
+                    "Unexpanded modular subgraph node `{id}` (`{name}`); compile via stemdesk-schema first"
+                )));
+            }
             let mut seen = std::collections::HashSet::new();
             for dep in node_deps(node) {
                 if !spec.nodes.contains_key(&dep) {
@@ -226,6 +240,7 @@ struct ModularVoice {
     pan: f64,
     curr_freq: f64,
     target_freq: f64,
+    has_last_freq: bool,
     note_age_samples: u64,
     release_tail_samples: u64,
     has_adsr: bool,
@@ -265,6 +280,7 @@ impl ModularVoice {
             pan: 0.0,
             curr_freq: 261.625_565,
             target_freq: 261.625_565,
+            has_last_freq: false,
             note_age_samples: 0,
             release_tail_samples: 0,
             has_adsr,
@@ -273,6 +289,7 @@ impl ModularVoice {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn trigger(
         &mut self,
         key: u8,
@@ -280,12 +297,14 @@ impl ModularVoice {
         velocity: f64,
         pitch_offset_cents: f64,
         pan: f64,
-        legato_glide: bool,
+        glide: bool,
+        retrigger_envelopes: bool,
     ) {
         let hz = 440.0 * 2.0_f64.powf((((key as f64) - 69.0) + pitch_offset_cents / 100.0) / 12.0);
-        if !legato_glide || !self.active {
+        if !glide || !self.has_last_freq {
             self.curr_freq = hz;
         }
+        self.has_last_freq = true;
         self.target_freq = hz;
         self.active = true;
         self.gate = true;
@@ -295,7 +314,7 @@ impl ModularVoice {
         self.pan = pan;
         self.note_age_samples = 0;
         self.release_tail_samples = 0;
-        if !legato_glide {
+        if retrigger_envelopes {
             for node in &mut self.nodes {
                 node.trigger_note();
             }
@@ -316,7 +335,8 @@ pub struct ModularSource {
     sr: u32,
     max_block_size: usize,
     voices: Vec<ModularVoice>,
-    held_mono: Vec<(u8, u8, f64, f64, f64)>,
+    held_mono: Vec<(u8, u8, f64, f64, f64, bool)>,
+    last_poly_freq: Option<f64>,
     scratch_a: Vec<f64>,
     scratch_b: Vec<f64>,
     scratch_c: Vec<f64>,
@@ -334,6 +354,7 @@ impl ModularSource {
             max_block_size,
             voices: Vec::new(),
             held_mono: Vec::new(),
+            last_poly_freq: None,
             scratch_a: vec![0.0; max_block_size],
             scratch_b: vec![0.0; max_block_size],
             scratch_c: vec![0.0; max_block_size],
@@ -342,6 +363,18 @@ impl ModularSource {
         };
         s.reset(sr, max_block_size);
         Ok(s)
+    }
+
+    pub fn has_active_voices(&self) -> bool {
+        self.voices.iter().any(|v| v.active)
+    }
+
+    pub fn silence(&mut self) {
+        self.held_mono.clear();
+        for v in &mut self.voices {
+            v.active = false;
+            v.gate = false;
+        }
     }
 
     fn render_slice(
@@ -384,6 +417,7 @@ impl ModularSource {
 
             let vinfo = VoiceStateInfo {
                 freq_hz: voice.curr_freq,
+                key: voice.key,
                 gate: voice.gate,
                 note_age_samples: voice.note_age_samples,
                 velocity: voice.velocity,
@@ -457,8 +491,9 @@ impl AudioSource for ModularSource {
             .map(|_| ModularVoice::new(&self.spec, &self.plan, sample_rate, self.max_block_size))
             .collect();
         self.held_mono.clear();
+        self.last_poly_freq = None;
         if self.spec.polyphony == PolyphonyMode::Drone {
-            self.voices[0].trigger(36, 0, 1.0, 0.0, 0.0, false);
+            self.voices[0].trigger(36, 0, 1.0, 0.0, 0.0, false, true);
         }
         self.scratch_a.resize(self.max_block_size, 0.0);
         self.scratch_b.resize(self.max_block_size, 0.0);
@@ -496,6 +531,7 @@ impl AudioSource for ModularSource {
                         channel,
                         pitch_offset_cents,
                         pan,
+                        slide,
                         ..
                     } => match self.spec.polyphony {
                         PolyphonyMode::Drone => {
@@ -505,20 +541,40 @@ impl AudioSource for ModularSource {
                                 velocity,
                                 pitch_offset_cents,
                                 pan,
-                                true,
+                                self.spec.glide_ms > 0.0,
+                                false,
                             );
                         }
                         PolyphonyMode::Mono => {
-                            let legato = !self.held_mono.is_empty() && self.spec.glide_ms > 0.0;
-                            self.held_mono
-                                .push((key, channel, velocity, pitch_offset_cents, pan));
+                            let overlapping = !self.held_mono.is_empty();
+                            let glide = self.spec.glide_ms > 0.0
+                                && self.voices[0].has_last_freq
+                                && if self.spec.slide_only {
+                                    slide
+                                } else {
+                                    slide || overlapping
+                                };
+                            let retrigger_envelopes = if self.spec.slide_only {
+                                !overlapping
+                            } else {
+                                !(overlapping && self.spec.glide_ms > 0.0)
+                            };
+                            self.held_mono.push((
+                                key,
+                                channel,
+                                velocity,
+                                pitch_offset_cents,
+                                pan,
+                                slide,
+                            ));
                             self.voices[0].trigger(
                                 key,
                                 channel,
                                 velocity,
                                 pitch_offset_cents,
                                 pan,
-                                legato,
+                                glide,
+                                retrigger_envelopes,
                             );
                         }
                         PolyphonyMode::Poly => {
@@ -542,29 +598,52 @@ impl AudioSource for ModularSource {
                                         .max_by_key(|(_, v)| v.note_age_samples)
                                         .map_or(0, |(i, _)| i)
                                 });
+                            let prev_freq = self.last_poly_freq;
+                            let hz = 440.0
+                                * 2.0_f64.powf(
+                                    (((key as f64) - 69.0) + pitch_offset_cents / 100.0) / 12.0,
+                                );
+                            self.last_poly_freq = Some(hz);
                             self.voices[slot] = ModularVoice::new(
                                 &self.spec,
                                 &self.plan,
                                 self.sr,
                                 self.max_block_size,
                             );
+                            let glide = slide && self.spec.glide_ms > 0.0 && prev_freq.is_some();
+                            if let Some(pf) = prev_freq
+                                && glide
+                            {
+                                self.voices[slot].curr_freq = pf;
+                                self.voices[slot].has_last_freq = true;
+                            }
                             self.voices[slot].trigger(
                                 key,
                                 channel,
                                 velocity,
                                 pitch_offset_cents,
                                 pan,
-                                false,
+                                glide,
+                                true,
                             );
                         }
                     },
                     NoteEventKind::NoteOff { key, channel } => match self.spec.polyphony {
                         PolyphonyMode::Drone => {}
                         PolyphonyMode::Mono => {
-                            self.held_mono
-                                .retain(|&(k, ch, _, _, _)| !(k == key && ch == channel));
-                            if let Some(&(nk, nch, nv, npc, np)) = self.held_mono.last() {
-                                self.voices[0].trigger(nk, nch, nv, npc, np, true);
+                            let mut departing_slide = false;
+                            self.held_mono.retain(|&(k, ch, _, _, _, sl)| {
+                                if k == key && ch == channel {
+                                    departing_slide = sl;
+                                    false
+                                } else {
+                                    true
+                                }
+                            });
+                            if let Some(&(nk, nch, nv, npc, np, nsl)) = self.held_mono.last() {
+                                let glide = self.spec.glide_ms > 0.0
+                                    && (!self.spec.slide_only || departing_slide || nsl);
+                                self.voices[0].trigger(nk, nch, nv, npc, np, glide, false);
                             } else {
                                 self.voices[0].release();
                             }

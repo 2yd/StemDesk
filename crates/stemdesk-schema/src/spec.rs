@@ -244,6 +244,12 @@ fn default_stack_drift() -> f64 {
 fn default_vel_range() -> [f64; 2] {
     [0.0, 1.0]
 }
+fn default_choke_fade_ms() -> f64 {
+    3.0
+}
+fn default_keytrack_root() -> f64 {
+    60.0
+}
 
 // Modular default helpers
 fn sop_zero() -> SignalOrParam {
@@ -622,6 +628,8 @@ pub struct ProjectV2 {
     pub sections: Option<Vec<SectionSpec>>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub patterns: BTreeMap<String, PatternSpec>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub subgraphs: BTreeMap<String, SubgraphSpec>,
     pub tracks: BTreeMap<String, TrackSpec>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub buses: BTreeMap<String, BusSpec>,
@@ -660,6 +668,8 @@ pub struct RichNoteSpec {
     pub probability: f64,
     #[serde(default)]
     pub channel: u8,
+    #[serde(default)]
+    pub slide: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -835,6 +845,8 @@ pub struct TrackSpec {
     pub sampler: Option<SamplerSpec>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub modular: Option<ModularSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drum_rack: Option<DrumRackSpec>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub clap: Option<ClapInstrumentSpec>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1143,6 +1155,47 @@ pub struct ModalModeSpec {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+pub struct DrumRackPadSpec {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<NoteKey>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_range: Option<[NoteKey; 2]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_key: Option<NoteKey>,
+    #[serde(default = "default_vel_range")]
+    pub vel_range: [f64; 2],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub choke_group: Option<String>,
+    #[serde(default = "default_choke_fade_ms")]
+    pub choke_fade_ms: f64,
+    #[serde(default)]
+    pub gain_db: f64,
+    #[serde(default)]
+    pub pan: f64,
+    pub modular: ModularSpec,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DrumRackSpec {
+    pub pads: Vec<DrumRackPadSpec>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SubgraphSpec {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub inputs: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub params: BTreeMap<String, Param>,
+    pub nodes: BTreeMap<String, ModularNodeSpec>,
+    pub output: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct ModularSpec {
     #[serde(default)]
     pub polyphony: PolyphonyMode,
@@ -1150,6 +1203,8 @@ pub struct ModularSpec {
     pub max_voices: u8,
     #[serde(default)]
     pub glide_ms: f64,
+    #[serde(default)]
+    pub slide_only: bool,
     pub nodes: BTreeMap<String, ModularNodeSpec>,
     pub output: String,
 }
@@ -1180,6 +1235,8 @@ pub enum ModularNodeSpec {
         pulse_width: SignalOrParam,
         #[serde(default)]
         retrigger: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sync_in: Option<String>,
         #[serde(default = "d_detune_12")]
         detune_cents: f64,
         #[serde(default = "d_voices_5")]
@@ -1338,6 +1395,29 @@ pub enum ModularNodeSpec {
         input: String,
         freq: SignalOrParam,
         modes: Vec<ModalModeSpec>,
+    },
+    Velocity {
+        #[serde(default = "default_one")]
+        curve: f64,
+        #[serde(default)]
+        min: f64,
+        #[serde(default = "default_one")]
+        max: f64,
+    },
+    KeyTrack {
+        #[serde(default = "default_keytrack_root")]
+        root_midi: f64,
+        #[serde(default = "default_one")]
+        scale: f64,
+        #[serde(default)]
+        offset: f64,
+    },
+    Subgraph {
+        name: String,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        inputs: BTreeMap<String, SignalOrParam>,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        params: BTreeMap<String, SignalOrParam>,
     },
 }
 

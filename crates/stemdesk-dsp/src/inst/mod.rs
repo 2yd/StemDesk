@@ -1,4 +1,5 @@
 pub mod clips;
+pub mod drum_rack;
 pub mod modular;
 pub mod modular_nodes;
 pub mod sampler;
@@ -12,6 +13,7 @@ use stemdesk_schema::{AudioSource, CanonicalSource, StereoBuffer};
 
 use crate::DspError;
 use crate::inst::clips::AudioClipSource;
+use crate::inst::drum_rack::DrumRackSource;
 use crate::inst::modular::ModularSource;
 use crate::inst::sampler::SamplerSource;
 use crate::inst::stack::StackSource;
@@ -80,6 +82,11 @@ pub fn build_source(
         }
         CanonicalSource::Modular { spec, .. } => Ok(Box::new(ModularSource::new(
             spec.clone(),
+            sample_rate,
+            max_block_size,
+        )?)),
+        CanonicalSource::DrumRack { spec, .. } => Ok(Box::new(DrumRackSource::new(
+            spec,
             sample_rate,
             max_block_size,
         )?)),

@@ -25,6 +25,7 @@ pub enum NoteEventKind {
         duration_frames: u64,
         pitch_offset_cents: f64,
         pan: f64,
+        slide: bool,
     },
     NoteOff {
         key: u8,
