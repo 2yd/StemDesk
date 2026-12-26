@@ -1,0 +1,22 @@
+{
+  "format": 2, "bpm": 172, "bars": 2, "tail": 0.25,
+  "tracks": {
+    "Bass": {
+      "gain": -10,
+      "notes": [[0, 1.5, 30, 0.85], [1.75, 0.5, 37, 0.7], [2.75, 1, 30, 0.8], [4, 2.25, 33, 0.85], [6.5, 1.25, 30, 0.8]],
+      "modular": {
+        "polyphony": "mono", "glide_ms": 18,
+        "nodes": {
+          "p": {"type": "pitch"},
+          "fm": {"type": "fm_osc", "freq": "p", "ratio": 2, "oversample": 2,
+            "index": {"lfo": {"shape": "sine", "rate": {"beats": 1.5}, "center": 1.7, "depth": 1.15}}},
+          "teeth": {"type": "comb", "input": "fm", "delay_ms": [[0, 1.1], [4, 3.8], [8, 1.5]], "depth": 0.42},
+          "env": {"type": "adsr", "attack_ms": 4, "decay_ms": 130, "sustain": 0.7, "release_ms": 65},
+          "amp": {"type": "math", "op": "mul", "a": "teeth", "b": "env"}
+        },
+        "output": "amp"
+      },
+      "fx": [{"id": "grit", "type": "saturate", "drive": 5, "trim": -4}, {"id": "cut", "type": "hp", "hz": 28}]
+    }
+  }
+}

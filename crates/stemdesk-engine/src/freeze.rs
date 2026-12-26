@@ -73,7 +73,7 @@ pub fn freeze_project(
         .cache_dir
         .clone()
         .unwrap_or_else(|| project_base.join(".stemdesk-cache"));
-    let cache = CacheStore::new(cache_root, opts.use_cache);
+    let cache = CacheStore::with_budget(cache_root, opts.use_cache, opts.cache_mib);
 
     // Preload audio/sampler assets for selected tracks
     let mut assets = AssetBank::new();
@@ -160,7 +160,11 @@ pub fn freeze_project(
                 let built = stemdesk_dsp::inst::build_source(src, sr, block_size, &assets)?;
                 let d_dry = built.latency_samples();
                 let key = compute_source_key(ir, block_size, 0, ir.total_frames, d_dry, src, None)?;
-                let cached = cache.load_layer_a(&key, total_frames + d_dry, sr);
+                let cached = if matches!(src, CanonicalSource::AudioClips { .. }) {
+                    None
+                } else {
+                    cache.load_layer_a(&key, total_frames + d_dry, sr)
+                };
                 tasks.push(FreezeTask {
                     id: id.clone(),
                     d_dry,
@@ -215,7 +219,9 @@ pub fn freeze_project(
                         &ir.tempo_map,
                     )?,
                 };
-                cache.store_layer_a(&t.cache_key, &buf, t.d_dry as u32);
+                if !matches!(track.source, CanonicalSource::AudioClips { .. }) {
+                    cache.store_layer_a(&t.cache_key, &buf, t.d_dry as u32);
+                }
                 buf
             };
             // Trim source latency [d_dry .. d_dry + total_frames]
@@ -227,6 +233,7 @@ pub fn freeze_project(
         })
         .collect();
 
+    let _ = cache.enforce_limit();
     let mut rendered_map: BTreeMap<String, StereoBuffer> = BTreeMap::new();
     let mut returned_claps: BTreeMap<String, stemdesk_clap::session::ClapAudioProcessor> =
         BTreeMap::new();

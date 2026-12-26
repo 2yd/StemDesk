@@ -143,9 +143,12 @@ pub fn render_project(
         .cache_dir
         .clone()
         .unwrap_or_else(|| project_base.join(".stemdesk-cache"));
-    let cache = CacheStore::new(cache_root, opts.use_cache);
+    let cache = CacheStore::with_budget(cache_root, opts.use_cache, opts.cache_mib);
 
-    let exec = execute_dag(ir, &dag, opts, &cache)?;
+    let exec = execute_dag(ir, &dag, opts, &cache);
+    let finish_start = std::time::Instant::now();
+    let maintenance = cache.enforce_limit();
+    let exec = exec?;
     let preroll = (exec.window.render_start - exec.window.sim_start) as usize;
     let out_len = exec.window.out_len;
     let bar_frames = ir.bar_frames as usize;
@@ -208,11 +211,21 @@ pub fn render_project(
         return Err(EngineError::Message("Silent master".into()));
     }
 
-    let safety_gain_lin = if let Some(ceil_db) = ir.master.safety_ceiling_dbtp {
+    let ceiling_gain = if let Some(ceil_db) = ir.master.safety_ceiling_dbtp {
         let ceil_lin = db_to_amp(ceil_db);
         (ceil_lin / peak_lin).min(1.0)
     } else {
         1.0
+    };
+    let safety_gain_lin = if let Some(db) = opts.safety_gain_db {
+        if !(-120.0..=0.0).contains(&db) {
+            return Err(EngineError::Message(
+                "Safety gain must be -120..0 dB".into(),
+            ));
+        }
+        db_to_amp(db).min(ceiling_gain)
+    } else {
+        ceiling_gain
     };
     if (safety_gain_lin - 1.0).abs() > 1e-12 {
         for i in 0..mix.len() {
@@ -227,6 +240,7 @@ pub fn render_project(
     };
 
     // 2. Write audio files into staging directory
+    let encode_start = std::time::Instant::now();
     let mix_stage_path = stage.path().join("mix.wav");
     match opts.output_format {
         OutputFormat::Pcm24 => {
@@ -252,6 +266,7 @@ pub fn render_project(
 
     // 3. Read back quantized mix.wav and run full psychoacoustic + masking analysis
     //    (trimmed track stems remain retained until analysis finishes even under --mix-only, #9 #1)
+    let analysis_start = std::time::Instant::now();
     let mix_readback = stemdesk_dsp::io::read_audio(&mix_stage_path, sr)?;
     let stem_refs: Vec<(&str, &StereoBuffer)> =
         track_stems.iter().map(|(k, v)| (k.as_str(), v)).collect();
@@ -265,6 +280,9 @@ pub fn render_project(
     )?;
 
     let mut warnings: Vec<String> = Vec::new();
+    if let Err(e) = maintenance {
+        warnings.push(format!("Cache maintenance: {e}"));
+    }
     let mut track_reports: BTreeMap<String, AudioAnalysis> = BTreeMap::new();
     for (id, stem) in &track_stems {
         let analysis = stemdesk_analyze::analyze_audio(
@@ -320,6 +338,27 @@ pub fn render_project(
         loop_render: opts.loop_render,
         sample_rate: sr,
         render_range: exec.window.to_report(),
+        timing_ms: BTreeMap::from([
+            ("asset_decode".into(), exec.asset_load_ms),
+            (
+                "graph_and_cache".into(),
+                exec.cache_report
+                    .elapsed_ms
+                    .saturating_sub(exec.asset_load_ms),
+            ),
+            (
+                "trim_peak_eviction".into(),
+                encode_start.duration_since(finish_start).as_millis() as u64,
+            ),
+            (
+                "encode".into(),
+                analysis_start.duration_since(encode_start).as_millis() as u64,
+            ),
+            (
+                "readback_analysis".into(),
+                analysis_start.elapsed().as_millis() as u64,
+            ),
+        ]),
         safety_gain_db,
         mix: mix_analysis,
         tracks: track_reports,

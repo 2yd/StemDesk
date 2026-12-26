@@ -1,11 +1,13 @@
 //! Two-layer sound BLAKE3 content-addressed incremental render cache.
 //!
-//! - Layer A (`SDCA`): Per-track dry `StereoBuffer` (`f64` planar, bit-identical to cold renders).
+//! - Layer A (`SDCA`): Instrument dry `StereoBuffer` (`f64` planar, bit-identical to cold renders).
 //! - Layer B (`SDCB`): Per-node post-fader + optional pre-fader `StereoBuffer` (`f64`) +
 //!   serialized `Vec<ProcessorTelemetry>`. If `need_prefader && cached.pre_fader.is_none()`,
 //!   treated as a miss and atomically upgraded in place (#9 #3).
 //! - Latency Meta (`SDCL`): Lightweight cached post-activate `clap.latency` + `clap.tail`
 //!   so warm cached renders skip even loading CLAP plugin binaries.
+
+pub mod maintenance;
 
 use std::fs::{self, File};
 use std::io::{BufReader, BufWriter, Read, Write};
@@ -34,6 +36,8 @@ static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 pub struct CacheStore {
     root: PathBuf,
     enabled: bool,
+    limit_mib: u64,
+    remaining: std::sync::Arc<AtomicU64>,
 }
 
 #[derive(Debug, Clone)]
@@ -376,7 +380,42 @@ pub fn compute_clap_latency_key(
 
 impl CacheStore {
     pub fn new(root: PathBuf, enabled: bool) -> Self {
-        Self { root, enabled }
+        Self::with_budget(root, enabled, None)
+    }
+
+    pub fn with_budget(root: PathBuf, enabled: bool, limit: Option<u64>) -> Self {
+        let limit_mib = limit.unwrap_or(maintenance::DEFAULT_CACHE_MIB);
+        Self {
+            root,
+            enabled: enabled && limit_mib != 0,
+            limit_mib,
+            remaining: std::sync::Arc::new(AtomicU64::new(limit_mib.saturating_mul(1 << 20))),
+        }
+    }
+
+    // Cap new writes even before post-render eviction. Workers share the
+    // allowance, so oversize entries never hit disk just to be deleted.
+    fn reserve(&self, bytes: u64) -> bool {
+        self.enabled
+            && self
+                .remaining
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |old| {
+                    old.checked_sub(bytes)
+                })
+                .is_ok()
+    }
+
+    pub fn enforce_limit(&self) -> std::io::Result<()> {
+        if self.enabled {
+            let plan = maintenance::prune(&self.root, self.limit_mib, true)?;
+            if plan.before_bytes - plan.selected.bytes > plan.target_bytes {
+                return Err(std::io::Error::other(format!(
+                    "{} changed or invalid entries skipped",
+                    plan.skipped
+                )));
+            }
+        }
+        Ok(())
     }
 
     pub fn is_enabled(&self) -> bool {
@@ -453,11 +492,15 @@ impl CacheStore {
         }
         let left = read_f64_vec(&mut r, frames)?;
         let right = read_f64_vec(&mut r, frames)?;
+        let _ = r.get_ref().set_modified(std::time::SystemTime::now());
         Some(StereoBuffer::from_vecs(left, right, sr))
     }
 
     pub fn store_layer_a(&self, key: &blake3::Hash, buf: &StereoBuffer, latency_samples: u32) {
         if !self.enabled {
+            return;
+        }
+        if !self.reserve(24 + 16 * buf.len() as u64) {
             return;
         }
         let path = self.shard_path("a", key);
@@ -521,6 +564,7 @@ impl CacheStore {
             None
         };
 
+        let _ = r.get_ref().set_modified(std::time::SystemTime::now());
         Some(LayerBEntry {
             post_fader,
             pre_fader,
@@ -538,6 +582,10 @@ impl CacheStore {
         let Ok(tele_len) = u32::try_from(tele_bytes.len()) else {
             return;
         };
+        let frames = entry.post_fader.len() + entry.pre_fader.as_ref().map_or(0, StereoBuffer::len);
+        if !self.reserve(28 + tele_len as u64 + 16 * frames as u64) {
+            return;
+        }
         let path = self.shard_path("b", key);
         self.write_atomic(&path, |w| {
             w.write_all(MAGIC_LAYER_B)?;
@@ -577,6 +625,7 @@ impl CacheStore {
         let latency_samples = read_u32(&mut r)?;
         let has_tail = read_u32(&mut r)?;
         let tail_val = read_u32(&mut r)?;
+        let _ = r.get_ref().set_modified(std::time::SystemTime::now());
         Some(ClapLatencyMeta {
             latency_samples,
             tail_samples: if has_tail != 0 { Some(tail_val) } else { None },
@@ -585,6 +634,9 @@ impl CacheStore {
 
     pub fn store_clap_latency(&self, key: &blake3::Hash, meta: ClapLatencyMeta) {
         if !self.enabled {
+            return;
+        }
+        if !self.reserve(20) {
             return;
         }
         let path = self.shard_path("lat", key);

@@ -283,3 +283,49 @@ fn test_e2e_real_surge_xt_and_surge_effects_project_with_cache() {
     );
     assert!(r3.mix.rms_dbfs < r1.mix.rms_dbfs);
 }
+
+#[test]
+fn clip_seeking_respects_reverse_fades_pitch_and_cache_invalidation() {
+    use stemdesk_dsp::io::write_wav_f32;
+    use stemdesk_engine::cache::maintenance::stats;
+    use stemdesk_schema::{OutputFormat, StereoBuffer};
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let file = root.join("project.json");
+    let wav = root.join("clip.wav");
+    let data: Vec<_> = (0..300000)
+        .map(|i| (i as f64 * 0.014).sin() * 0.25)
+        .collect();
+    let mut buf = StereoBuffer::from_vecs(data.clone(), data, 48000);
+    write_wav_f32(&wav, &buf).unwrap();
+    let raw = r#"{"format":2,"bpm":120,"bars":2,"tracks":{"A":{"clips":[
+        {"file":"clip.wav","reverse":true,"offset_sec":0.17,"pitch_semitones":2,"length_sec":3.8,"fade_out_ms":500}
+    ]}}}"#;
+    std::fs::write(&file, raw).unwrap();
+    let (doc, ir) = compile_and_validate(&file).unwrap();
+    let mut opts = RenderOptions::new(root.join("full"));
+    opts.output_format = OutputFormat::F32;
+    opts.preview = true;
+    render_project(&file, &doc, &ir, &opts).unwrap();
+    let full = read_audio(&opts.output_dir.join("mix.wav"), 48000).unwrap();
+    opts.output_dir = root.join("tail");
+    opts.bar_range = Some(BarRange {
+        start_bar: 2,
+        end_bar: 3,
+    });
+    let tail = render_project(&file, &doc, &ir, &opts).unwrap();
+    assert_eq!(tail.render_range.preroll_frames, 0);
+    let slice = read_audio(&opts.output_dir.join("mix.wav"), 48000).unwrap();
+    assert_eq!(slice.left, full.left[96000..]);
+    assert_eq!(stats(&root.join(".stemdesk-cache")).unwrap().dry.files, 0);
+    opts.output_dir = root.join("warm");
+    let warm = render_project(&file, &doc, &ir, &opts).unwrap();
+    assert_eq!(warm.cache.node_hits, 2);
+    buf.left.iter_mut().for_each(|v| *v *= 0.5);
+    write_wav_f32(&wav, &buf).unwrap();
+    opts.output_dir = root.join("changed");
+    let changed = render_project(&file, &doc, &ir, &opts).unwrap();
+    assert_eq!(changed.cache.node_hits, 0);
+    let new = read_audio(&opts.output_dir.join("mix.wav"), 48000).unwrap();
+    assert_ne!(new.left, slice.left);
+}

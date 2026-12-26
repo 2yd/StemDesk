@@ -39,6 +39,7 @@ pub struct ExecutionOutput {
     pub pdc: PdcPlan,
     pub window: RenderWindow,
     pub cache_report: CacheReport,
+    pub asset_load_ms: u64,
 }
 
 #[derive(Default)]
@@ -66,6 +67,14 @@ pub fn load_project_assets(
     ir: &CanonicalProject,
     dag: &AudioDag,
 ) -> Result<AssetBank, EngineError> {
+    preload(ir, dag, true)
+}
+
+fn preload(
+    ir: &CanonicalProject,
+    dag: &AudioDag,
+    include_clips: bool,
+) -> Result<AssetBank, EngineError> {
     let mut bank = AssetBank::new();
     let sr = ir.sample_rate;
 
@@ -74,7 +83,7 @@ pub fn load_project_assets(
             && let Some(track) = ir.tracks.get(id)
         {
             match &track.source {
-                CanonicalSource::AudioClips { clips } => {
+                CanonicalSource::AudioClips { clips } if include_clips => {
                     for clip in clips {
                         bank.load_or_get(&clip.file, sr)?;
                     }
@@ -137,7 +146,8 @@ pub fn execute_dag(
     let started_at = std::time::Instant::now();
     let sr = ir.sample_rate;
     let block_size = opts.block_size;
-    let assets = Arc::new(load_project_assets(ir, dag)?);
+    let mut assets = preload(ir, dag, false)?;
+    let mut asset_load = started_at.elapsed();
 
     let mut resolved_clap_sources: BTreeMap<NodeId, (PathBuf, String)> = BTreeMap::new();
     let mut resolved_clap_fx: BTreeMap<NodeId, Vec<(usize, PathBuf, String)>> = BTreeMap::new();
@@ -187,6 +197,11 @@ pub fn execute_dag(
                     if let Some(t) = meta.tail_samples {
                         clap_tails.insert(node.clone(), t);
                     }
+                }
+                // AudioClipSource uses absolute musical frames with zero latency.
+                // Defer decoding until the processed cache lookup misses.
+                CanonicalSource::AudioClips { .. } => {
+                    latencies.source_latency.insert(node.clone(), 0);
                 }
                 src => {
                     let built = stemdesk_dsp::inst::build_source(src, sr, block_size, &assets)?;
@@ -297,7 +312,13 @@ pub fn execute_dag(
                         clap_pair,
                     )?;
                     let expected_len = window.sim_len + node_pdc.dry_delay;
-                    let hit = cache.load_layer_a(&key, expected_len, sr).map(Arc::new);
+                    // The original audio files already back these seekable buffers.
+                    // Keep hashing their contents for downstream invalidation.
+                    let hit = if matches!(track.source, CanonicalSource::AudioClips { .. }) {
+                        None
+                    } else {
+                        cache.load_layer_a(&key, expected_len, sr).map(Arc::new)
+                    };
                     (Some(key), hit)
                 } else {
                     (None, None)
@@ -379,6 +400,16 @@ pub fn execute_dag(
                     && cached_dry.is_none()
                     && (dag.needs_dry(node) || (need_fx && cached_node.is_none()));
 
+                if need_dry_compute
+                    && let NodeId::Track(id) = node
+                    && let CanonicalSource::AudioClips { clips } = &ir.tracks[id].source
+                {
+                    let timer = std::time::Instant::now();
+                    for clip in clips {
+                        assets.load_or_get(&clip.file, sr)?;
+                    }
+                    asset_load += timer.elapsed();
+                }
                 let clap_source = if need_dry_compute
                     && let NodeId::Track(id) = node
                     && let CanonicalSource::Clap { spec, .. } = &ir.tracks[id].source
@@ -563,6 +594,7 @@ pub fn execute_dag(
         pdc,
         window,
         cache_report: counters.snapshot(elapsed_ms),
+        asset_load_ms: asset_load.as_millis() as u64,
     })
 }
 
@@ -630,7 +662,9 @@ fn execute_node_task(
                         "Track '{id}' source produced non-finite samples"
                     )));
                 }
-                if let Some(key) = task.layer_a_key {
+                if let Some(key) = task.layer_a_key
+                    && !matches!(track.source, CanonicalSource::AudioClips { .. })
+                {
                     cache.store_layer_a(&key, &rendered, node_pdc.dry_delay as u32);
                 }
                 Some(Arc::new(rendered))

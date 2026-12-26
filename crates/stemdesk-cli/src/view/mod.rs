@@ -32,7 +32,9 @@ pub fn export(
     file: PathBuf,
     out: Option<PathBuf>,
     no_cache: bool,
+    cache_mib: Option<u64>,
     clap_paths: Vec<PathBuf>,
+    only: Vec<String>,
 ) -> Result<Value> {
     let target = out.unwrap_or_else(|| file.with_extension("html"));
     ensure!(
@@ -56,6 +58,12 @@ pub fn export(
         );
     }
     let (doc, ir) = compile_and_validate(&path)?;
+    for id in &only {
+        ensure!(
+            id == "master" || ir.tracks.contains_key(id) || ir.buses.contains_key(id),
+            "Unknown audition channel {id}"
+        );
+    }
     let raw = fs::read_to_string(&path)?;
     let layout: Layout = serde_json::from_str(&raw)?;
     let mut order: Vec<_> = ir.tracks.keys().collect();
@@ -63,6 +71,7 @@ pub fn export(
     let temp = tempfile::tempdir()?;
     let mut opts = RenderOptions::new(temp.path().join("render"));
     opts.use_cache = !no_cache;
+    opts.cache_mib = cache_mib;
     opts.extra_clap_paths = clap_paths;
     let report = render_project(&path, &doc, &ir, &opts)?;
     let parent = target
@@ -116,8 +125,14 @@ pub fn export(
     add("master", opts.output_dir.join("mix.wav"), &report.mix)?;
     for (dir, reports) in [("tracks", &report.tracks), ("buses", &report.buses)] {
         for (id, a) in reports {
+            if !only.is_empty() && !only.contains(id) {
+                continue;
+            }
             add(id, opts.output_dir.join(dir).join(format!("{id}.wav")), a)?;
         }
+    }
+    for id in &only {
+        ensure!(channels.contains_key(id), "No audio rendered for {id}");
     }
     let mut data = json!({
         "title":file.file_stem().unwrap_or_default().to_string_lossy(),
@@ -126,6 +141,18 @@ pub fn export(
         "sections":ir.sections,"tracks":ir.tracks,"buses":ir.buses,"master":ir.master,
         "audio":channels,
     });
+    if !only.is_empty() {
+        for group in ["tracks", "buses"] {
+            data[group]
+                .as_object_mut()
+                .unwrap()
+                .retain(|id, _| only.contains(id));
+        }
+        data["order"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|id| only.iter().any(|s| id == s));
+    }
     strip_paths(&mut data);
     // JSON is in an HTML raw text element. A project string must never close it.
     let payload = serde_json::to_string(&data)?.replace('<', r"\u003c");
@@ -148,7 +175,7 @@ pub fn export(
         html.persist_noclobber(&target)?;
     }
     Ok(
-        json!({"path":target,"bytes":bytes,"tracks":ir.tracks.len(),"buses":ir.buses.len(),
+        json!({"path":target,"bytes":bytes,"tracks":data["tracks"].as_object().unwrap().len(),"buses":data["buses"].as_object().unwrap().len(),
         "seconds":report.mix.seconds,"warnings":report.warnings}),
     )
 }

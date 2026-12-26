@@ -1,8 +1,11 @@
 mod audio_cmd;
 mod diagnostic;
+mod guide;
 mod history;
+mod migrate;
 mod mutate;
 mod query;
+mod storage;
 mod view;
 
 use std::path::{Path, PathBuf};
@@ -68,6 +71,41 @@ impl From<CliDither> for DitherMode {
 
 #[derive(Debug, Subcommand)]
 enum Command {
+    /// Start here for a compact, offline workflow
+    Guide,
+    /// List valid names without expanding any definitions
+    List { group: guide::Group },
+    /// Compact format 2 parameters, defaults and automation (e.g. compress attack)
+    Describe { name: String, field: Option<String> },
+    /// List built-in projects, inspect one or save a new runnable JSON file
+    Examples {
+        name: Option<String>,
+        #[arg(short, long, requires = "name")]
+        out: Option<PathBuf>,
+    },
+    /// Validate a format 1 to 2 conversion. With -o, write a new sibling project
+    Migrate {
+        file: PathBuf,
+        #[arg(long, conflicts_with = "out")]
+        dry_run: bool,
+        #[arg(short, long)]
+        out: Option<PathBuf>,
+    },
+    /// Measure or trim disk cache (prune is read-only until --apply)
+    Cache {
+        #[command(subcommand)]
+        action: storage::Action,
+    },
+    /// Estimate full-render cache bytes and downstream invalidation without rendering
+    ExplainCache {
+        file: PathBuf,
+        /// Simulate changing gain or FX on this channel
+        #[arg(long)]
+        changed: Option<String>,
+        /// Include changes to the track source and its dry sidechains
+        #[arg(long, requires = "changed")]
+        source: bool,
+    },
     /// Emit Draft 2020-12 JSON Schema for StemDesk project files
     Schema {
         /// One schema definition or FX type (e.g. TrackSpec, duck)
@@ -83,11 +121,19 @@ enum Command {
     /// Render an offline, interactive HTML view of a project and its stems
     View {
         file: PathBuf,
+        /// Embed only these comma-separated audition channels plus the full master
+        #[arg(long, value_delimiter = ',')]
+        only: Vec<String>,
         /// Defaults to the project path with an .html extension
         #[arg(short, long)]
         out: Option<PathBuf>,
+        /// Skip cache reads, writes and eviction
         #[arg(long)]
         no_cache: bool,
+        /// Post-render cache budget in MiB (default 1024, 0 disables caching)
+        #[arg(long, conflicts_with = "no_cache")]
+        cache_mib: Option<u64>,
+        /// Add a trusted plugin search path (repeatable)
         #[arg(long = "clap-path")]
         clap_paths: Vec<PathBuf>,
     },
@@ -102,6 +148,9 @@ enum Command {
     /// Inspect a saved render summary or one channel / effect
     Report {
         file: PathBuf,
+        /// Return just stage timings, range and cache counters
+        #[arg(long, conflicts_with = "track")]
+        timing: bool,
         #[arg(long, alias = "bus")]
         track: Option<String>,
         #[arg(long, requires = "track")]
@@ -120,6 +169,7 @@ enum Command {
         /// Read a JSON object from a file or "-" for stdin
         #[arg(long = "file")]
         ops_file: Option<PathBuf>,
+        /// Require the exact revision from get
         #[arg(long)]
         if_rev: Option<String>,
     },
@@ -141,6 +191,7 @@ enum Command {
         key: String,
         #[arg(allow_hyphen_values = true)]
         value: String,
+        /// Require the exact revision from get
         #[arg(long)]
         if_rev: Option<String>,
     },
@@ -154,6 +205,7 @@ enum Command {
         patch_file: Option<PathBuf>,
         #[arg(long)]
         merge: bool,
+        /// Require the exact revision from get
         #[arg(long)]
         if_rev: Option<String>,
     },
@@ -163,31 +215,52 @@ enum Command {
         file: PathBuf,
         #[arg(short, long)]
         out: PathBuf,
+        /// Comma-separated track IDs. Required sidechain inputs stay active
         #[arg(long)]
         solo: Option<String>,
+        /// Fold the tail into the start. Full project only
         #[arg(long = "loop")]
         loop_render: bool,
+        /// Keep full analysis but omit stem WAVs
         #[arg(long)]
         mix_only: bool,
         /// Render the same mix without stem export, stem analysis, masking or per-bar metrics
         #[arg(long, conflicts_with = "verbose_report")]
         preview: bool,
+        /// One-based bars, e.g. 3..5 selects bars 3 and 4
         #[arg(long)]
         bars: Option<String>,
+        /// Named section instead of --bars (see check)
         #[arg(long)]
         section: Option<String>,
+        /// Override FX warmup for a range. 0 can truncate tails. Overlapping notes still warm up
         #[arg(long)]
         preroll_bars: Option<u32>,
+        /// Seek through clips using estimated FX warmup. May change stateful tails
+        #[arg(long, conflicts_with = "preroll_bars")]
+        fast_range: bool,
+        /// Reuse a full mix attenuation in dB (-120..0). Ceiling still takes priority
+        #[arg(long, allow_negative_numbers = true)]
+        safety_gain_db: Option<f64>,
+        /// Skip cache reads, writes and eviction
         #[arg(long)]
         no_cache: bool,
+        /// Post-render cache budget in MiB (default 1024, 0 disables caching)
+        #[arg(long, conflicts_with = "no_cache")]
+        cache_mib: Option<u64>,
+        /// Override the shared .stemdesk-cache next to the project
         #[arg(long)]
         cache_dir: Option<PathBuf>,
+        /// DSP block length in frames. Changing it invalidates cache keys
         #[arg(long, default_value_t = DEFAULT_BLOCK_SIZE)]
         block_size: usize,
+        /// Master WAV encoding
         #[arg(long, value_enum, default_value_t = CliFormat::Pcm24)]
         format: CliFormat,
+        /// PCM24 quantization dither
         #[arg(long, value_enum, default_value_t = CliDither::Tpdf)]
         dither: CliDither,
+        /// Include per-channel bar statistics in report.json
         #[arg(long)]
         verbose_report: bool,
         /// Print the complete report instead of the summary
@@ -196,6 +269,7 @@ enum Command {
         /// Include FX metrics for one track, bus or master in the summary
         #[arg(long, conflicts_with = "full")]
         focus: Option<String>,
+        /// Add a trusted plugin search path (repeatable)
         #[arg(long = "clap-path")]
         clap_paths: Vec<PathBuf>,
     },
@@ -205,6 +279,7 @@ enum Command {
         file: PathBuf,
         #[arg(long)]
         bpm: Option<f64>,
+        /// One-based bars, e.g. 3..5 selects bars 3 and 4
         #[arg(long)]
         bars: Option<String>,
         #[arg(long)]
@@ -230,14 +305,22 @@ enum Command {
         file: PathBuf,
         #[arg(short, long)]
         out: PathBuf,
+        /// Comma-separated track IDs (default all)
         #[arg(long)]
         tracks: Option<String>,
+        /// Skip cache reads, writes and eviction
         #[arg(long)]
         no_cache: bool,
+        /// Post-render cache budget in MiB (default 1024, 0 disables caching)
+        #[arg(long, conflicts_with = "no_cache")]
+        cache_mib: Option<u64>,
+        /// Override the shared .stemdesk-cache next to the project
         #[arg(long)]
         cache_dir: Option<PathBuf>,
+        /// DSP block length in frames. Changing it invalidates cache keys
         #[arg(long, default_value_t = DEFAULT_BLOCK_SIZE)]
         block_size: usize,
+        /// Add a trusted plugin search path (repeatable)
         #[arg(long = "clap-path")]
         clap_paths: Vec<PathBuf>,
     },
@@ -268,6 +351,7 @@ enum Command {
     Restore {
         file: PathBuf,
         revision: String,
+        /// Require the exact revision from get
         #[arg(long)]
         if_rev: Option<String>,
     },
@@ -348,10 +432,24 @@ fn read_ops(file: &Path) -> Result<String> {
 
 fn dispatch(cli: Cli) -> Result<Value> {
     match cli.command {
+        Command::Guide => Ok(guide::guide()),
+        Command::List { group } => guide::list(group),
+        Command::Describe { name, field } => guide::describe(&name, field.as_deref()),
+        Command::Examples { name, out } => guide::examples(name.as_deref(), out.as_deref()),
+        Command::Migrate { file, out, .. } => migrate::run(&file, out.as_deref()),
+        Command::Cache { action } => storage::run(action),
+        Command::ExplainCache {
+            file,
+            changed,
+            source,
+        } => storage::explain(&file, changed.as_deref(), source),
         Command::Get { file, keys } => query::read(&file, &keys),
-        Command::Report { file, track, fx } => {
-            query::report(&file, track.as_deref(), fx.as_deref())
-        }
+        Command::Report {
+            file,
+            track,
+            fx,
+            timing,
+        } => query::report(&file, track.as_deref(), fx.as_deref(), timing),
         Command::Edit {
             file,
             ops,
@@ -384,10 +482,12 @@ fn dispatch(cli: Cli) -> Result<Value> {
 
         Command::View {
             file,
+            only,
             out,
             no_cache,
+            cache_mib,
             clap_paths,
-        } => view::export(file, out, no_cache, clap_paths),
+        } => view::export(file, out, no_cache, cache_mib, clap_paths, only),
         Command::Check { file } => {
             let path = fs::canonicalize(&file).unwrap_or(file);
             let (doc, ir) = compile_and_validate(&path)?;
@@ -486,7 +586,10 @@ fn dispatch(cli: Cli) -> Result<Value> {
             bars,
             section,
             preroll_bars,
+            fast_range,
+            safety_gain_db,
             no_cache,
+            cache_mib,
             cache_dir,
             block_size,
             format,
@@ -546,9 +649,15 @@ fn dispatch(cli: Cli) -> Result<Value> {
             opts.preview = preview;
             opts.export_stems = !mix_only && !preview;
             opts.bar_range = bar_range;
+            if (fast_range || preroll_bars.is_some()) && bar_range.is_none() {
+                bail!("Specify --bars or --section for range warmup");
+            }
             opts.preroll_bars = preroll_bars;
+            opts.fast_range = fast_range;
+            opts.safety_gain_db = safety_gain_db;
             opts.use_cache = !no_cache;
             opts.cache_dir = cache_dir;
+            opts.cache_mib = cache_mib;
             opts.block_size = block_size;
             opts.output_format = format.into();
             opts.dither = dither.into();
@@ -586,6 +695,7 @@ fn dispatch(cli: Cli) -> Result<Value> {
             out,
             tracks,
             no_cache,
+            cache_mib,
             cache_dir,
             block_size,
             clap_paths,
@@ -601,6 +711,7 @@ fn dispatch(cli: Cli) -> Result<Value> {
             let opts = FreezeOptions {
                 tracks: split_csv(tracks),
                 use_cache: !no_cache,
+                cache_mib,
                 cache_dir,
                 block_size,
                 extra_clap_paths: clap_paths,

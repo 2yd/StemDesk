@@ -80,13 +80,18 @@ pub fn summary(report: &RenderReport, focus: Option<&str>) -> Value {
     result
 }
 
-pub fn report(path: &Path, owner: Option<&str>, fx: Option<&str>) -> Result<Value> {
+pub fn report(path: &Path, owner: Option<&str>, fx: Option<&str>, timing: bool) -> Result<Value> {
     let file = if path.is_dir() {
         path.join("report.json")
     } else {
         path.to_owned()
     };
     let report: RenderReport = serde_json::from_str(&fs::read_to_string(file)?)?;
+    if timing {
+        return Ok(
+            json!({"timing_ms":report.timing_ms,"range":report.render_range,"cache":report.cache}),
+        );
+    }
     let Some(name) = owner else {
         return Ok(summary(&report, None));
     };

@@ -382,3 +382,48 @@ fn test_clap_bridge_live_surge_instrument_and_effects() {
     // Suppress unused import warning on CanonicalSource
     let _ = std::mem::size_of::<CanonicalSource>();
 }
+
+#[test]
+fn budget_limits_writes_and_retains_recent_hits() {
+    use stemdesk_engine::cache::maintenance::{prune, stats};
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let store = CacheStore::with_budget(root.into(), true, Some(2));
+    let buf = StereoBuffer::zeros(42000, 48000);
+    let keys = ["first", "second", "third", "overflow"].map(|s| blake3::hash(s.as_bytes()));
+    for key in &keys {
+        store.store_layer_a(key, &buf, 0)
+    }
+    assert_eq!(stats(root).unwrap().total.files, 3);
+    let hex = keys[0].to_hex();
+    let path = root
+        .join("v1/a")
+        .join(&hex[..2])
+        .join(format!("{hex}.sdcache"));
+    std::fs::File::open(path)
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH)
+        .unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(25));
+    assert!(store.load_layer_a(&keys[0], 42000, 48000).is_some());
+    assert_eq!(prune(root, 1, true).unwrap().selected.files, 2);
+    assert!(store.load_layer_a(&keys[0], 42000, 48000).is_some());
+    assert!(store.load_layer_a(&keys[2], 42000, 48000).is_none());
+}
+
+#[cfg(unix)]
+#[test]
+fn pruning_ignores_links_to_another_cache() {
+    use stemdesk_engine::cache::maintenance::{prune, stats};
+    let outside = tempfile::tempdir().unwrap();
+    let store = CacheStore::new(outside.path().into(), true);
+    store.store_layer_a(
+        &blake3::hash(b"linked"),
+        &StereoBuffer::zeros(128, 48000),
+        0,
+    );
+    let root = tempfile::tempdir().unwrap();
+    std::os::unix::fs::symlink(outside.path().join("v1"), root.path().join("v1")).unwrap();
+    assert_eq!(prune(root.path(), 0, true).unwrap().selected.files, 0);
+    assert_eq!(stats(outside.path()).unwrap().total.files, 1);
+}

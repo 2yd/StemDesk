@@ -414,3 +414,159 @@ fn partial_freeze_keeps_unfrozen_assets_relative() {
     assert_eq!(frozen["tracks"]["Bass"]["file"], "audio/Bass.wav");
     run(dir, &["check", "print/frozen.json"]);
 }
+
+#[test]
+fn guide_is_bounded_and_every_recipe_renders_without_the_repository() {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path();
+    assert!(run(d, &["guide"]).to_string().len() < 1024);
+    let names = run(d, &["list", "examples"]);
+    for name in names.as_array().unwrap() {
+        let id = name.as_str().unwrap();
+        let file = format!("{id}.json");
+        run(d, &["examples", id, "-o", &file]);
+        let expected = fs::read(d.join(&file)).unwrap();
+        invoke(d, &["examples", id, "-o", &file], "", 1);
+        assert_eq!(fs::read(d.join(&file)).unwrap(), expected);
+        run(d, &["check", &file]);
+        run(d, &["render", &file, "--preview", "--no-cache", "-o", id]);
+        let t = run(d, &["report", id, "--timing"]);
+        assert!(t["timing_ms"]["asset_decode"].is_number());
+        assert!(t["range"]["sim_frames"].as_u64().unwrap() > 0);
+    }
+    assert!(!d.join(".stemdesk-cache").exists());
+}
+
+#[test]
+fn compact_descriptions_cover_schema_and_resolve_collisions() {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path();
+    for (group, prefix) in [
+        ("nodes", "node"),
+        ("instruments", "instrument"),
+        ("fx", "fx"),
+    ] {
+        let list = run(d, &["list", group]);
+        assert!(!list.as_array().unwrap().is_empty());
+        for id in list.as_array().unwrap() {
+            let name = format!("{prefix}.{}", id.as_str().unwrap());
+            let info = run(d, &["describe", &name]);
+            assert!(info["fields"].is_object(), "{name}");
+            assert_eq!(info["kind"], prefix);
+            assert!(info.to_string().len() < 1200, "{name}");
+            if prefix == "fx"
+                && let Some(fx) = info.get("example")
+            {
+                let mut p: Value = serde_json::from_str(SAMPLE).unwrap();
+                p["tracks"]["Bass"]["fx"] = json!([fx]);
+                if id == "duck" {
+                    p["tracks"]["Kick"] = json!({"notes":[[0,1,36,1]],"stack":{"voices":[[0,0.2,0]],"harmonics":[1]}});
+                }
+                fs::write(d.join("demo.json"), p.to_string()).unwrap();
+                run(d, &["check", "demo.json"]);
+            }
+        }
+    }
+    let single = run(d, &["describe", "compressor", "attack"]);
+    assert_eq!(single["default"], 5.0);
+    assert_eq!(single["automatable"], true);
+    assert!(single.to_string().len() < 300);
+    assert_eq!(run(d, &["describe", "room", "wet"])["default"], 0.18);
+    assert_eq!(
+        invoke(d, &["describe", "room", "bogus"], "", 1)["code"],
+        "UNKNOWN_FIELD"
+    );
+}
+
+#[test]
+fn cache_budget_dry_run_and_non_cache_files() {
+    let tmp = project();
+    let d = tmp.path();
+    run(
+        d,
+        &[
+            "render",
+            "p.json",
+            "-o",
+            "off",
+            "--preview",
+            "--cache-mib",
+            "0",
+        ],
+    );
+    assert!(!d.join(".stemdesk-cache").exists());
+    run(
+        d,
+        &[
+            "render",
+            "p.json",
+            "-o",
+            "cold",
+            "--preview",
+            "--cache-mib",
+            "2",
+        ],
+    );
+    let usage = run(d, &["cache", "stats", "p.json"]);
+    let size = usage["total"]["bytes"].as_u64().unwrap();
+    assert!(size > 0 && size <= 2 << 20);
+    let dir = d.join(".stemdesk-cache/v1/a/ab");
+    fs::create_dir_all(&dir).unwrap();
+    let fake = dir.join(format!("ab{}.sdcache", "0".repeat(62)));
+    fs::write(&fake, b"this is unrelated").unwrap();
+    let keep = dir.join("song.wav");
+    fs::write(&keep, b"audio").unwrap();
+    let args = ["cache", "prune", "p.json", "--max-mib", "0"];
+    let plan = run(d, &args);
+    assert_eq!(plan["selected"]["bytes"], size);
+    assert_eq!(plan["skipped"], 1);
+    assert_eq!(run(d, &args), plan);
+    let actual = run(
+        d,
+        &["cache", "prune", "p.json", "--max-mib", "0", "--apply"],
+    );
+    assert_eq!(plan["selected"], actual["selected"]);
+    assert_eq!(run(d, &args)["selected"]["bytes"], 0);
+    assert!(fake.exists() && keep.exists());
+    assert_eq!(
+        fs::read(d.join("off/mix.wav")).unwrap(),
+        fs::read(d.join("cold/mix.wav")).unwrap()
+    );
+}
+
+#[test]
+fn migrate_checks_equivalence_and_view_filters_audition_channels() {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path();
+    let raw = include_str!("../../../examples/tone.json");
+    fs::write(d.join("tone.json"), raw).unwrap();
+    let plan = run(d, &["migrate", "tone.json", "--dry-run"]);
+    assert_eq!(plan["room_conv"], 1);
+    assert_eq!(fs::read_dir(d).unwrap().count(), 1);
+    run(d, &["migrate", "tone.json", "-o", "v2.json"]);
+    let v2: Value = serde_json::from_slice(&fs::read(d.join("v2.json")).unwrap()).unwrap();
+    assert_eq!(v2["buses"]["Room"]["fx"][0]["mode"], "conv");
+    invoke(d, &["migrate", "tone.json", "-o", "tone.json"], "", 1);
+    assert_eq!(fs::read_to_string(d.join("tone.json")).unwrap(), raw);
+    let subset = run(d, &["view", "v2.json", "--only", "Tone"]);
+    assert_eq!(subset["buses"], 0);
+    let html = fs::read_to_string(d.join("v2.html")).unwrap();
+    assert_eq!(html.matches("type=\"audio/flac\"").count(), 1);
+    assert_eq!(html.matches("type=\"audio/wav\"").count(), 1);
+    invoke(d, &["view", "v2.json", "--only", "absent"], "", 1);
+}
+
+#[test]
+fn explain_distinguishes_dry_sidechains_from_post_fx() {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path();
+    run(d, &["examples", "sidechain", "-o", "p.json"]);
+    let args = ["explain-cache", "p.json", "--changed", "Pulse"];
+    assert_eq!(run(d, &args)["affected"], json!(["Pulse", "master"]));
+    let mut source = args.to_vec();
+    source.push("--source");
+    assert_eq!(
+        run(d, &source)["affected"],
+        json!(["Air", "Pad", "Pulse", "master"])
+    );
+}

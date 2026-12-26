@@ -37,7 +37,7 @@ impl RenderWindow {
 ///
 /// Rules (`#9`, Sec 7.4):
 /// - `--bars` / `--section` cannot be combined with `--loop`.
-/// - `preroll_notes` ALWAYS honors the earliest overlapping note onset or audio clip start
+/// - `preroll_notes` ALWAYS honors the earliest overlapping note onset
 ///   crossing `render_start`, even when `--preroll-bars` is explicitly passed.
 /// - `preroll_fx` estimates upstream FX/CLAP warmup (capped at `min(4 bars, 8.0s)`), or
 ///   uses exact `preroll_bars` when specified.
@@ -88,7 +88,15 @@ pub fn compute_render_window(
     let preroll_frames = if render_start == 0 {
         0
     } else {
-        let preroll_notes = estimate_note_and_clip_preroll(ir, dag, render_start);
+        // Preserve the historical warmup for stateful chains unless the caller
+        // explicitly requests a faster approximation. Dry clips are seekable.
+        let keep_history = !opts.fast_range
+            && opts.preroll_bars.is_none()
+            && dag
+                .topo_order
+                .iter()
+                .any(|n| ir.node_fx(n).iter().any(|f| !f.bypass));
+        let preroll_notes = estimate_note_and_clip_preroll(ir, dag, render_start, keep_history);
         let preroll_fx = if let Some(pb) = opts.preroll_bars {
             let from_bar = bar_range.start_bar.saturating_sub(pb).max(1);
             let from_frame = ir.tempo_map.bar_to_frame(from_bar, sr);
@@ -122,7 +130,12 @@ pub fn compute_render_window(
     })
 }
 
-fn estimate_note_and_clip_preroll(ir: &CanonicalProject, dag: &AudioDag, render_start: u64) -> u64 {
+fn estimate_note_and_clip_preroll(
+    ir: &CanonicalProject,
+    dag: &AudioDag,
+    render_start: u64,
+    keep_history: bool,
+) -> u64 {
     let sr = ir.sample_rate;
     let mut max_lookback = 0u64;
 
@@ -134,6 +147,9 @@ fn estimate_note_and_clip_preroll(ir: &CanonicalProject, dag: &AudioDag, render_
             continue;
         };
         match &track.source {
+            // AudioClipSource computes offsets, pitch, fades and reverse playback
+            // from absolute frame numbers. Only downstream FX require warmup.
+            CanonicalSource::AudioClips { .. } if !keep_history => {}
             CanonicalSource::AudioClips { clips } => {
                 for clip in clips {
                     let s = ir.tempo_map.beat_to_frame(clip.start_beat, sr);

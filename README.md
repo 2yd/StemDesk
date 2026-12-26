@@ -16,11 +16,32 @@
 
 `./setup` 运行 Release 构建，`./desk` 通过 Cargo 运行 Rust CLI。频繁调用时建议直接使用编译出的二进制，默认在 `target/release/desk`。Windows 可直接用 `cargo build --locked --release -p stemdesk-cli` 和 `target\release\desk.exe`。每次渲染指定一个新目录。旧 Python 原型不参与构建。
 
+## 只用二进制上手
+
+下文的 `desk` 指编译出的可执行文件。Agent 可先读 [AGENTS.md](AGENTS.md) 或运行 `desk guide`。只查需要的字段，避免把完整 Schema、工程或试听页读进上下文。
+
+```sh
+desk guide
+desk list fx
+desk list instruments
+desk list nodes
+desk describe compress attack
+desk describe node.fm_osc
+desk examples
+desk examples neuro-bass -o bass.json
+desk render bass.json --preview --focus Bass -o takes/bass
+desk report takes/bass --timing
+```
+
+`describe NAME [FIELD]` 读取 format 2 的字段、类型和默认值。Param 可自动化，SignalOrParam 还接受模块节点 ID。遇到同名对象用 `fx.width`、`node.width`、`instrument.clap` 等前缀。参数单位、常用范围、用途与示例由提示表补充，跨字段约束以 check 为准。用 `list types` 找到嵌套类型，再按需 `describe LfoSpec` 或 `schema --type LfoSpec`。
+
+[三个可运行的音色与混音练习](docs/cookbook.md) 包括 FM Bass、并行失真、侧链与自动化。示例内置，无需源码或插件。
+
 ## 查看工程
 
 `./desk view song.json` 渲染并生成同目录的 `song.html`。用浏览器打开即可离线播放、独听轨道和总线、切换音符与波形、查看音源、效果器和路由。空格播放或暂停，L 循环，Esc 返回总混。
 
-用 `-o views/song.html` 指定位置。再次运行会更新已有的 StemDesk 页面，保留其他 HTML 文件。支持 `--no-cache` 和 `--clap-path`。生成时需要工程素材和插件，查看时无需安装 StemDesk。文件内含完整的 24 位总混 WAV 和 16 位 FLAC 试听分轨，大型工程文件会较大。独听如需降低峰值，轨道详情会标出衰减量。
+可用 `desk view song.json --only Lead,Room` 只嵌入指定轨道或总线和完整总混，`--only master` 只保留总混。工程仍按完整路由渲染。用 `-o views/song.html` 指定位置。再次运行会更新已有的 StemDesk 页面，保留其他 HTML 文件。支持 `--no-cache` 和 `--clap-path`。生成时需要工程素材和插件，查看时无需安装 StemDesk。文件内含完整的 24 位总混 WAV 和 16 位 FLAC 试听分轨，大型工程文件会较大。独听如需降低峰值，轨道详情会标出衰减量。
 
 ## Agent 工作流
 
@@ -80,6 +101,13 @@ cp examples/showcase-v2.json song.json
 
 用 `report DIR` 读取已保存的摘要。用 `report DIR --track ID` 查看单轨分析，或加 `--fx ID` 获取单个效果器的遥测。预览中未计算的轨道分析需要重新执行普通渲染。用 `analyze FILE --full` 查看包括频段数据的独立音频分析。
 
+### 缓存和迁移
+
+- `desk cache stats song.json` 查看占用。默认同目录共享 1024 MiB 预算，按最近使用清理。用 `--cache-mib N` 调整本次预算。音频片段跳过干声缓存，乐器音源与处理节点仍保留 f64 精度。
+- `desk cache prune song.json --max-mib 512` 先估算，追加 `--apply` 执行。使用 `desk explain-cache song.json --changed Lead` 预测处理链受影响的节点，改动音源时加 `--source`。
+- `--fast-range` 加快片段试听，可能改变有状态效果器的声音。用 `--safety-gain-db` 复用整段衰减，安全上限优先。详见[缓存、计时和区间比较](docs/cache.md)。
+- `desk migrate old.json --dry-run` 检查 format 1 到 2 的迁移，`desk migrate old.json -o new.json` 在同目录写入新文件。补齐效果器 ID，保留旧 room 的 conv 模式与 delay 的最长延时。仅当两份工程在当前引擎上编译结果一致才写入。不会覆盖已有文件，也不保证与早期 Python 引擎逐样本相同。
+
 ### 程序接口
 
 成功退出码为 0，stdout 包含 `{"ok":true,"result":...}`。全局 `--pretty` 启用缩进。失败时 stderr 返回带 `code` 和 `error` 的 JSON，命令行解析失败退出码为 2，执行失败为 1。`--help` 和 `--version` 返回人类可读文本。
@@ -91,9 +119,8 @@ cp examples/showcase-v2.json song.json
 ## 开发
 
 ```sh
-cargo fmt --all --check
-cargo clippy --workspace --locked --all-targets -- -D warnings
-cargo test --workspace --locked
+./scripts/verify         # 格式和 Agent CLI 回归
+./scripts/verify --full  # 格式、严格 Clippy 和工作区测试
 ```
 
 当前命令参数以 `./desk --help` 与各子命令的帮助为准。

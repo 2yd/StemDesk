@@ -98,7 +98,7 @@ for (const name of p.order) {
 const names = [...groups.values()].flat();
 const allNames = names.concat(outputs);
 const tracksByBus = [...groups.keys()];
-const color = (n) => channels.get(n).color;
+const color = (n) => channels.get(n)?.color ?? "#8292ac";
 for (const [i, name] of allNames.entries()) {
   const ch = channels.get(name),
     idx = tracksByBus.indexOf(ch.source ? destination(ch) : name);
@@ -428,7 +428,7 @@ function params(obj) {
     })
     .join("");
 }
-const link = (n) => '<button data-pick="' + n + '">' + label(n) + "</button>";
+const link = (n) => !channels.has(n) ? escapeText(label(n)) : '<button data-pick="' + n + '">' + label(n) + "</button>";
 function info(n) {
   chosen = n;
   const ch = channels.get(n),
@@ -442,7 +442,7 @@ function info(n) {
       ? "MASTER"
       : "BUS";
   const path = [];
-  for (let t = ch; t.output; t = channels.get(destination(t))) path.push(link(destination(t)));
+  for (let t = ch; t?.output; t = channels.get(destination(t))) path.push(link(destination(t)));
   const origin = src ? src.kind : ch.output ? "总线" : "Master";
   const sends = Object.entries(ch.sends || {}).map(
     ([id, s]) => " · " + link(id) + " " + compact(s.gain) + (typeof s.gain === "number" ? " dB" : ""),
@@ -557,6 +557,7 @@ function details() {
   } else {
     html = params({ mute: ch.mute, pan: ch.pan, gain: ch.gain });
     function route(id, k) {
+      if (!channels.has(id)) return kv(k, escapeText(label(id)));
       return (
         '<button class="route" data-pick="' +
         id +
