@@ -1,0 +1,336 @@
+use crate::diagnostic::{EditPath, failure};
+use crate::history::{lock_project, replace_project, save_snapshot};
+use anyhow::{Context, Result, bail};
+use serde_json::{Value, json, value::RawValue};
+use std::{collections::BTreeMap, fs, path::Path};
+use stemdesk_engine::DefaultAssetValidator;
+use stemdesk_schema::{compile_project, parse_project};
+
+pub fn revision(text: &str) -> String {
+    blake3::hash(text.as_bytes()).to_hex()[..24].to_owned()
+}
+
+fn missing(path: &str, segment: &str) -> anyhow::Error {
+    failure(
+        "PATH_NOT_FOUND",
+        json!({"path":path,"segment":segment}),
+        format!("No such segment {segment:?} in {path:?}"),
+    )
+}
+
+// Both reads and writes use the same resolver. Synthesized FX names follow the IR's
+// type_index convention. Never infer FX names for unrelated arrays.
+fn index(arr: &[Value], seg: &str, fx: bool, path: &str) -> Result<usize> {
+    if let Ok(i) = seg.parse::<usize>() {
+        return (i < arr.len())
+            .then_some(i)
+            .ok_or_else(|| missing(path, seg));
+    }
+    let mut hits = arr.iter().enumerate().filter(|(i, el)| {
+        if let Some(id) = el.get("id").and_then(Value::as_str) {
+            id == seg
+        } else if fx {
+            el.get("type")
+                .and_then(Value::as_str)
+                .is_some_and(|t| format!("{t}_{i}") == seg)
+        } else {
+            false
+        }
+    });
+    let (idx, _) = hits.next().ok_or_else(|| missing(path, seg))?;
+    if hits.next().is_some() {
+        bail!(failure(
+            "AMBIGUOUS_PATH",
+            json!({"path":path}),
+            "Duplicate object ID"
+        ))
+    }
+    Ok(idx)
+}
+
+// Resolve assignments before changing anything so aliases, renames and batches
+// are interpreted against the same revision. A final object key may be new.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum Segment {
+    Field(String),
+    Index(usize),
+}
+#[derive(Default)]
+struct Target {
+    parts: Vec<Segment>,
+    pin: Option<(usize, String)>,
+}
+
+fn resolve(mut cur: &Value, path: &str, write: bool) -> Result<Target> {
+    let v2 = cur.get("format").and_then(Value::as_u64) == Some(2);
+    let mut target = Target::default();
+    let mut parts = path.split('.').peekable();
+    while let Some(seg) = parts.next() {
+        if seg.is_empty() {
+            return Err(missing(path, seg));
+        }
+        let last = parts.peek().is_none();
+        match cur {
+            Value::Array(arr) => {
+                let fx = matches!(target.parts.last(),Some(Segment::Field(s)) if s=="fx");
+                let i = index(arr, seg, fx, path)?;
+                cur = &arr[i];
+                target.parts.push(Segment::Index(i));
+                if write
+                    && v2
+                    && fx
+                    && !last
+                    && seg.parse::<usize>().is_err()
+                    && cur["id"].is_null()
+                {
+                    target.pin = Some((target.parts.len(), seg.to_owned()));
+                }
+            }
+            Value::Object(map) => {
+                target.parts.push(Segment::Field(seg.to_owned()));
+                if !(write && last) {
+                    cur = map.get(seg).ok_or_else(|| missing(path, seg))?;
+                }
+            }
+            _ => return Err(missing(path, seg)),
+        }
+    }
+    Ok(target)
+}
+
+pub fn get<'a>(root: &'a Value, path: &str) -> Result<&'a Value> {
+    let target = resolve(root, path, false)?;
+    Ok(target.parts.iter().fold(root, |v, seg| match seg {
+        Segment::Index(i) => &v[*i],
+        Segment::Field(k) => &v[k],
+    }))
+}
+
+impl Target {
+    fn assign(self, mut cur: &mut Value, value: Value) {
+        for (i, seg) in self.parts.iter().enumerate() {
+            cur = match seg {
+                Segment::Index(index) => &mut cur[*index],
+                Segment::Field(key) => &mut cur[key],
+            };
+            if let Some((depth, id)) = &self.pin
+                && *depth == i + 1
+                && cur["id"].is_null()
+            {
+                cur["id"] = json!(id);
+            }
+        }
+        *cur = value;
+    }
+}
+
+pub fn apply_dot_set(root: &mut Value, path: &str, new_val: Value) -> Result<()> {
+    resolve(root, path, true)?.assign(root, new_val);
+    Ok(())
+}
+
+// Rewrite only changed subtrees. RawValue slices borrow the original string, so
+// untouched whitespace, number spellings and field order survive round trips.
+fn splice(
+    raw: &RawValue,
+    before: &Value,
+    after: &Value,
+    text: &str,
+    edits: &mut Vec<(usize, usize, String)>,
+) -> Result<()> {
+    if before == after {
+        return Ok(());
+    }
+    match (before, after) {
+        (Value::Object(a), Value::Object(b)) if a.keys().all(|k| b.contains_key(k)) => {
+            let fields: BTreeMap<String, &RawValue> = serde_json::from_str(raw.get())?;
+            // Insert new fields without reformatting existing clips or parameter curves.
+            if b.len() > a.len() {
+                let added: BTreeMap<_, _> = b.iter().filter(|(k, _)| !a.contains_key(*k)).collect();
+                let json = serde_json::to_string(&added)?;
+                let offset = raw.get().as_ptr() as usize - text.as_ptr() as usize + 1;
+                let comma = if a.is_empty() { "" } else { "," };
+                edits.push((
+                    offset,
+                    offset,
+                    format!("{}{comma}", &json[1..json.len() - 1]),
+                ));
+            }
+            for (k, v) in a {
+                if v != &b[k] {
+                    splice(fields[k], v, &b[k], text, edits)?;
+                }
+            }
+        }
+        (Value::Array(a), Value::Array(b)) if a.len() == b.len() => {
+            let values: Vec<&RawValue> = serde_json::from_str(raw.get())?;
+            for (i, v) in a.iter().enumerate() {
+                if v != &b[i] {
+                    splice(values[i], v, &b[i], text, edits)?;
+                }
+            }
+        }
+        _ => {
+            let start = raw.get().as_ptr() as usize - text.as_ptr() as usize;
+            edits.push((
+                start,
+                start + raw.get().len(),
+                serde_json::to_string(after)?,
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn rewrite(text: &str, before: &Value, after: &Value) -> Result<String> {
+    let mut edits = Vec::new();
+    splice(serde_json::from_str(text)?, before, after, text, &mut edits)?;
+    edits.sort_unstable_by_key(|e| e.0);
+    let mut result = String::with_capacity(text.len());
+    let mut offset = 0;
+    for (start, end, replacement) in edits {
+        result.push_str(&text[offset..start]);
+        result.push_str(&replacement);
+        offset = end;
+    }
+    result.push_str(&text[offset..]);
+    Ok(result)
+}
+
+pub fn transact(
+    path: &Path,
+    expected: Option<&str>,
+    tag: &str,
+    change: impl FnOnce(&str) -> Result<(String, Value)>,
+) -> Result<Value> {
+    transact_checked(path, expected, tag, change, |_, _, _, _| Ok(()))
+}
+
+pub fn transact_checked(
+    path: &Path,
+    expected: Option<&str>,
+    tag: &str,
+    change: impl FnOnce(&str) -> Result<(String, Value)>,
+    before_commit: impl FnOnce(
+        &str,
+        &stemdesk_schema::ProjectDocument,
+        &stemdesk_schema::CanonicalProject,
+        &mut Value,
+    ) -> Result<()>,
+) -> Result<Value> {
+    let _lock = lock_project(path)?;
+    let old = fs::read_to_string(path)?;
+    let rev = revision(&old);
+    if let Some(want) = expected
+        && want != rev
+    {
+        bail!(failure(
+            "REV_CONFLICT",
+            json!({"expected":want,"actual":rev}),
+            "Project changed; read it again"
+        ))
+    }
+    let (next, mut result) = change(&old)?;
+    let doc = parse_project(&next)?;
+    let ir = compile_project(
+        &doc,
+        path.parent().unwrap_or(Path::new(".")),
+        Some(&DefaultAssetValidator),
+    )?;
+    before_commit(&old, &doc, &ir, &mut result)?;
+    if next != old {
+        if fs::read_to_string(path)? != old {
+            bail!(failure(
+                "REV_CONFLICT",
+                json!({"expected":rev}),
+                "Project changed during the operation"
+            ))
+        }
+        let backup = save_snapshot(path, &old, tag)?;
+        replace_project(path, &next)?;
+        result["backup"] = json!(backup);
+    }
+    result["rev"] = json!(revision(&next));
+    Ok(result)
+}
+
+fn edit(
+    path: &Path,
+    expected: Option<&str>,
+    tag: &str,
+    mutate: impl FnOnce(&mut Value) -> Result<Value>,
+) -> Result<Value> {
+    transact(path, expected, tag, |text| {
+        let original: Value = serde_json::from_str(text)?;
+        let mut root = original.clone();
+        let result = mutate(&mut root)?;
+        Ok((rewrite(text, &original, &root)?, result))
+    })
+}
+
+pub fn run_set(path: &Path, key: &str, value: &str, expected: Option<&str>) -> Result<Value> {
+    edit(path, expected, "before_edit", |root| {
+        let parsed: Value = serde_json::from_str(value)?;
+        apply_dot_set(root, key, parsed.clone())?;
+        Ok(json!({"updated":key,"value":parsed}))
+    })
+    .context(EditPath(key.to_owned()))
+}
+
+pub fn run_edit(path: &Path, ops: &str, expected: Option<&str>) -> Result<Value> {
+    let values = serde_json::from_str(ops)?;
+    transact(path, expected, "before_edit", |text| {
+        Ok((
+            edited_text(text, &values)?,
+            json!({"operations":values.len()}),
+        ))
+    })
+}
+
+pub type Assignments = BTreeMap<String, Value>;
+
+pub fn edited_text(text: &str, values: &Assignments) -> Result<String> {
+    if values.is_empty() {
+        bail!("Expected at least one dot-path assignment")
+    }
+    let original: Value = serde_json::from_str(text)?;
+    let mut root = original.clone();
+    let mut plan = Vec::with_capacity(values.len());
+    for (key, value) in values {
+        plan.push((resolve(&root, key, true)?, key, value));
+    }
+    plan.sort_by(|a, b| a.0.parts.cmp(&b.0.parts));
+    for pair in plan.windows(2) {
+        if pair[1].0.parts.starts_with(&pair[0].0.parts) {
+            bail!(failure(
+                "OVERLAPPING_PATHS",
+                json!({"path":pair[1].1,"other":pair[0].1}),
+                "Conflicting assignments"
+            ))
+        }
+    }
+    for (target, _, value) in plan {
+        target.assign(&mut root, value.clone());
+    }
+    rewrite(text, &original, &root)
+}
+
+pub fn run_patch(path: &Path, ops: &str, merge: bool, expected: Option<&str>) -> Result<Value> {
+    edit(path, expected, "before_patch", |root| {
+        let (count, mode) = if merge {
+            json_patch::merge(root, &serde_json::from_str(ops)?);
+            (1, "merge_patch")
+        } else {
+            let patch: json_patch::Patch = serde_json::from_str(ops)?;
+            json_patch::patch(root, &patch).map_err(|e| {
+                failure(
+                    "PATCH_FAILED",
+                    json!({"operation":e.operation,"path":e.path.to_string()}),
+                    e.to_string(),
+                )
+            })?;
+            (patch.0.len(), "json_patch")
+        };
+        Ok(json!({"operations":count,"mode":mode}))
+    })
+}

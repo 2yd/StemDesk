@@ -1,0 +1,19 @@
+{
+  "format": 2, "bpm": 128, "bars": 1, "tail": 0.5,
+  "tracks": {
+    "Pulse": {
+      "stack": {"voices": [[0, 0.48, 0]], "harmonics": [1, 0.26], "attack": 1, "decay": 85, "sustain": 0, "release": 40},
+      "notes": [[0, 0.3, 36, 1], [1, 0.3, 36, 1], [2, 0.3, 36, 1], [3, 0.3, 36, 1]]
+    },
+    "Pad": {
+      "stack": {"voices": [[-4, 0.12, -0.6], [4, 0.12, 0.6]], "harmonics": [1, 0.6, 0.3, 0.15], "release": 240},
+      "notes": [[0, 3.9, 55, 0.8], [0, 3.9, 62, 0.8]],
+      "fx": [
+        {"type": "lp", "id": "open", "hz": [[0, 280], [3.8, 2300]]},
+        {"type": "duck", "id": "pump", "key": "Pulse", "threshold": -28, "attack": 2, "release": 165, "depth": 8}
+      ],
+      "sends": {"Air": -12}
+    }
+  },
+  "buses": {"Air": {"fx": [{"id": "space", "type": "room", "mode": "fdn", "seconds": 0.46, "wet": 1}]}}
+}

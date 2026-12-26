@@ -1,0 +1,56 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/stemdesk-schema",
+    "crates/stemdesk-dsp",
+    "crates/stemdesk-analyze",
+    "crates/stemdesk-clap",
+    "crates/stemdesk-engine",
+    "crates/stemdesk-cli",
+]
+
+[workspace.package]
+edition = "2024"
+version = "0.3.0"
+license = "MIT"
+
+[workspace.dependencies]
+# Internal crates
+stemdesk-schema = { path = "crates/stemdesk-schema" }
+stemdesk-dsp = { path = "crates/stemdesk-dsp" }
+stemdesk-analyze = { path = "crates/stemdesk-analyze" }
+stemdesk-clap = { path = "crates/stemdesk-clap" }
+stemdesk-engine = { path = "crates/stemdesk-engine" }
+
+# Core schema & CLI
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+schemars = "1.2.3"
+thiserror = "2.0.24"
+anyhow = "1.0.105"
+clap = { version = "4.6.10", features = ["derive"] }
+json-patch = "6.0.0"
+similar = "3.3.0"
+chrono = { version = "0.4.46", default-features = false, features = ["clock", "std"] }
+tempfile = "3.27.0"
+
+# DSP & Analysis (#6)
+symphonia = { version = "0.6.1", default-features = false, features = ["wav", "flac", "pcm", "mp3", "ogg", "vorbis"] }
+hound = "3.5.1"
+rubato = "5.1.1"
+audioadapter = "5.0.0"
+audioadapter-buffers = "5.2.0"
+realfft = "3.5.1"
+rustfft = "6.4.1"
+midly = { version = "0.5.3", default-features = false, features = ["std"] }
+rand = "0.10.5"
+rand_chacha = "0.10.1"
+ebur128 = "0.1.11"
+
+# CLAP Host & Engine (#7)
+clack-host = "0.2.0"
+clack-extensions = { version = "0.2.0", features = ["clack-host", "audio-ports", "note-ports", "params", "state", "latency", "tail", "render", "log", "thread-check"] }
+clack-common = "0.2.0"
+quick-xml = "0.43.0"
+blake3 = "1.8.9"
+rayon = "1.12.0"

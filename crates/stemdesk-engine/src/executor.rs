@@ -1,0 +1,988 @@
+//! Level-parallel (`rayon`) streaming DAG executor with two-layer BLAKE3 caching,
+//! main-thread CLAP preparation, and consumer-refcounted buffer release.
+
+use std::collections::{BTreeMap, HashMap};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use rayon::prelude::*;
+use stemdesk_clap::session::{ClapAudioProcessor, ClapMainHandle};
+use stemdesk_dsp::inst::AssetBank;
+use stemdesk_schema::{
+    CacheReport, CanonicalFx, CanonicalFxKind, CanonicalProject, CanonicalSource, NodeId, Param,
+    ProcessorTelemetry, RenderOptions, StereoBuffer, TapKind,
+};
+
+use crate::EngineError;
+use crate::cache::{
+    CacheStore, ClapLatencyMeta, LayerBEntry, SidechainKeyInput, UpstreamEdgeKey,
+    compute_clap_latency_key, compute_node_key, compute_source_key,
+};
+use crate::clap_bridge::{
+    ActivatedClap, AutomatedClapParam, open_and_activate_clap, process_clap_fx,
+    render_clap_instrument, resolve_clap_spec,
+};
+use crate::dag::AudioDag;
+use crate::pdc::{NodeLatencies, PdcPlan, solve_pdc_with_sr};
+use crate::range::{RenderWindow, compute_render_window};
+use crate::strip::{
+    NodeOutputs, apply_gain_pan, delay_buffer_in_place, make_delayed_copy, render_builtin_source,
+    run_builtin_fx_slot, sum_incoming_edges,
+};
+
+pub struct ExecutionOutput {
+    pub master_raw: StereoBuffer,
+    pub track_stems_raw: BTreeMap<String, StereoBuffer>,
+    pub bus_stems_raw: BTreeMap<String, StereoBuffer>,
+    pub fx_telemetry: BTreeMap<String, Vec<ProcessorTelemetry>>,
+    pub pdc: PdcPlan,
+    pub window: RenderWindow,
+    pub cache_report: CacheReport,
+    pub asset_load_ms: u64,
+}
+
+#[derive(Default)]
+struct CacheCounters {
+    source_hits: AtomicUsize,
+    source_misses: AtomicUsize,
+    node_hits: AtomicUsize,
+    node_misses: AtomicUsize,
+}
+
+impl CacheCounters {
+    fn snapshot(&self, elapsed_ms: u64) -> CacheReport {
+        CacheReport {
+            source_hits: self.source_hits.load(Ordering::Relaxed),
+            source_misses: self.source_misses.load(Ordering::Relaxed),
+            node_hits: self.node_hits.load(Ordering::Relaxed),
+            node_misses: self.node_misses.load(Ordering::Relaxed),
+            elapsed_ms,
+        }
+    }
+}
+
+/// Pre-loads all external WAV/FLAC audio & IR assets referenced by active DAG nodes into `AssetBank`.
+pub fn load_project_assets(
+    ir: &CanonicalProject,
+    dag: &AudioDag,
+) -> Result<AssetBank, EngineError> {
+    preload(ir, dag, true)
+}
+
+fn preload(
+    ir: &CanonicalProject,
+    dag: &AudioDag,
+    include_clips: bool,
+) -> Result<AssetBank, EngineError> {
+    let mut bank = AssetBank::new();
+    let sr = ir.sample_rate;
+
+    for node in &dag.topo_order {
+        if let NodeId::Track(id) = node
+            && let Some(track) = ir.tracks.get(id)
+        {
+            match &track.source {
+                CanonicalSource::AudioClips { clips } if include_clips => {
+                    for clip in clips {
+                        bank.load_or_get(&clip.file, sr)?;
+                    }
+                }
+                CanonicalSource::Sampler { spec, .. } => {
+                    for zone in &spec.zones {
+                        bank.load_or_get(&zone.file, sr)?;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if dag.needs_fx_chain(node) {
+            for fx in ir.node_fx(node) {
+                if !fx.bypass
+                    && let CanonicalFxKind::Room {
+                        ir_file: Some(path),
+                        ..
+                    } = &fx.kind
+                {
+                    bank.load_or_get(path, sr)?;
+                }
+            }
+        }
+    }
+
+    Ok(bank)
+}
+
+/// Retain only shared, immutable post-FX buffers within one batch. Reuse the
+/// same content keys and pre-fader checks as disk, without copying PCM.
+#[derive(Clone)]
+struct SharedNode {
+    post: Arc<StereoBuffer>,
+    pre: Option<Arc<StereoBuffer>>,
+    telemetry: Vec<ProcessorTelemetry>,
+}
+impl From<LayerBEntry> for SharedNode {
+    fn from(entry: LayerBEntry) -> Self {
+        Self {
+            post: Arc::new(entry.post_fader),
+            pre: entry.pre_fader.map(Arc::new),
+            telemetry: entry.telemetry,
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct BatchReuse {
+    nodes: HashMap<blake3::Hash, SharedNode>,
+    remaining: usize,
+}
+
+impl BatchReuse {
+    pub fn new(bytes: usize) -> Self {
+        Self {
+            remaining: bytes,
+            ..Self::default()
+        }
+    }
+
+    fn remember(&mut self, out: &NodeOutputs) {
+        let (Some(key), Some(post)) = (out.node_key, &out.post_fader) else {
+            return;
+        };
+        let bytes = (post.len() + out.pre_fader.as_ref().map_or(0, |p| p.len())).saturating_mul(16);
+        if bytes <= self.remaining && !self.nodes.contains_key(&key) {
+            self.remaining -= bytes;
+            self.nodes.insert(
+                key,
+                SharedNode {
+                    post: post.clone(),
+                    pre: out.pre_fader.clone(),
+                    telemetry: out.telemetry.clone(),
+                },
+            );
+        }
+    }
+}
+
+struct LevelTask {
+    node: NodeId,
+    layer_a_key: Option<blake3::Hash>,
+    cached_dry: Option<Arc<StereoBuffer>>,
+    layer_b_key: Option<blake3::Hash>,
+    cached_node: Option<SharedNode>,
+    need_fx: bool,
+    need_prefader: bool,
+    clap_source: Option<(ClapAudioProcessor, Vec<AutomatedClapParam>)>,
+    clap_fx: HashMap<usize, (ClapAudioProcessor, Vec<AutomatedClapParam>)>,
+}
+
+type LevelWorkerResult = Result<
+    (
+        NodeId,
+        NodeOutputs,
+        Option<ClapAudioProcessor>,
+        Vec<(usize, ClapAudioProcessor)>,
+    ),
+    EngineError,
+>;
+
+/// Executes the full audio/control DAG for `ir` and returns untrimmed PDC-aligned buffers
+/// plus exact `PdcPlan`, `RenderWindow`, telemetry, and cache stats.
+pub fn execute_dag(
+    ir: &CanonicalProject,
+    dag: &AudioDag,
+    opts: &RenderOptions,
+    cache: &CacheStore,
+) -> Result<ExecutionOutput, EngineError> {
+    execute_with_reuse(ir, dag, opts, cache, &mut BatchReuse::default())
+}
+
+pub(crate) fn execute_with_reuse(
+    ir: &CanonicalProject,
+    dag: &AudioDag,
+    opts: &RenderOptions,
+    cache: &CacheStore,
+    reuse: &mut BatchReuse,
+) -> Result<ExecutionOutput, EngineError> {
+    let started_at = std::time::Instant::now();
+    let sr = ir.sample_rate;
+    let block_size = opts.block_size;
+    let mut assets = preload(ir, dag, false)?;
+    let mut asset_load = started_at.elapsed();
+
+    let mut resolved_clap_sources: BTreeMap<NodeId, (PathBuf, String)> = BTreeMap::new();
+    let mut resolved_clap_fx: BTreeMap<NodeId, Vec<(usize, PathBuf, String)>> = BTreeMap::new();
+    let mut latencies = NodeLatencies::default();
+    let mut clap_tails: BTreeMap<NodeId, u32> = BTreeMap::new();
+
+    let mut preopened_clap_sources: HashMap<NodeId, ActivatedClap> = HashMap::new();
+    let mut preopened_clap_fx: HashMap<(NodeId, usize), ActivatedClap> = HashMap::new();
+
+    for node in &dag.topo_order {
+        if let NodeId::Track(id) = node
+            && let Some(track) = ir.tracks.get(id)
+        {
+            match &track.source {
+                CanonicalSource::Clap { spec, .. } => {
+                    let (bundle, pid) = resolve_clap_spec(
+                        &spec.plugin,
+                        spec.plugin_path.as_deref(),
+                        &opts.extra_clap_paths,
+                    )?;
+                    resolved_clap_sources.insert(node.clone(), (bundle.clone(), pid.clone()));
+
+                    let lat_key =
+                        compute_clap_latency_key(&bundle, &pid, &spec.preset, sr, block_size)?;
+                    let meta = if let Some(cached) = cache.load_clap_latency(&lat_key) {
+                        cached
+                    } else {
+                        let act = open_and_activate_clap(
+                            &bundle,
+                            &pid,
+                            &spec.preset,
+                            &spec.params,
+                            sr,
+                            block_size,
+                        )?;
+                        let meta = ClapLatencyMeta {
+                            latency_samples: act.latency_samples as u32,
+                            tail_samples: act.tail_samples,
+                        };
+                        cache.store_clap_latency(&lat_key, meta);
+                        preopened_clap_sources.insert(node.clone(), act);
+                        meta
+                    };
+                    latencies
+                        .source_latency
+                        .insert(node.clone(), meta.latency_samples as usize);
+                    if let Some(t) = meta.tail_samples {
+                        clap_tails.insert(node.clone(), t);
+                    }
+                }
+                // AudioClipSource uses absolute musical frames with zero latency.
+                // Defer decoding until the processed cache lookup misses.
+                CanonicalSource::AudioClips { .. } => {
+                    latencies.source_latency.insert(node.clone(), 0);
+                }
+                src => {
+                    let built = stemdesk_dsp::inst::build_source(src, sr, block_size, &assets)?;
+                    latencies
+                        .source_latency
+                        .insert(node.clone(), built.latency_samples());
+                }
+            }
+        }
+
+        if dag.needs_fx_chain(node) {
+            let fx_list = ir.node_fx(node);
+            let mut node_fx_lats = Vec::with_capacity(fx_list.len());
+            let mut clap_fx_entries = Vec::new();
+            for (k, fx) in fx_list.iter().enumerate() {
+                if fx.bypass {
+                    node_fx_lats.push(0);
+                    continue;
+                }
+                match &fx.kind {
+                    CanonicalFxKind::Clap {
+                        plugin,
+                        plugin_path,
+                        preset,
+                        params,
+                    } => {
+                        let (bundle, pid) = resolve_clap_spec(
+                            plugin,
+                            plugin_path.as_deref(),
+                            &opts.extra_clap_paths,
+                        )?;
+                        clap_fx_entries.push((k, bundle.clone(), pid.clone()));
+                        let lat_key =
+                            compute_clap_latency_key(&bundle, &pid, preset, sr, block_size)?;
+                        let meta = if let Some(cached) = cache.load_clap_latency(&lat_key) {
+                            cached
+                        } else {
+                            let act = open_and_activate_clap(
+                                &bundle, &pid, preset, params, sr, block_size,
+                            )?;
+                            let meta = ClapLatencyMeta {
+                                latency_samples: act.latency_samples as u32,
+                                tail_samples: act.tail_samples,
+                            };
+                            cache.store_clap_latency(&lat_key, meta);
+                            preopened_clap_fx.insert((node.clone(), k), act);
+                            meta
+                        };
+                        node_fx_lats.push(meta.latency_samples as usize);
+                    }
+                    _ => {
+                        let proc = stemdesk_dsp::fx::build_processor(fx, sr, block_size, &assets)?;
+                        node_fx_lats.push(proc.latency_samples());
+                    }
+                }
+            }
+            if !clap_fx_entries.is_empty() {
+                resolved_clap_fx.insert(node.clone(), clap_fx_entries);
+            }
+            latencies.fx_latencies.insert(node.clone(), node_fx_lats);
+        }
+    }
+
+    let pdc = solve_pdc_with_sr(dag, &latencies, sr);
+    let window = compute_render_window(ir, dag, opts, &clap_tails)?;
+
+    // Hash distinct track assets concurrently. CLAP initialization remains
+    // on the main thread. Collect in topological order for stable errors.
+    let keys: Vec<Result<_, EngineError>> = dag
+        .topo_order
+        .par_iter()
+        .filter_map(|node| {
+            let NodeId::Track(id) = node else { return None };
+            let clap_pair = resolved_clap_sources
+                .get(node)
+                .map(|(p, pid)| (p.as_path(), pid.as_str()));
+            Some(
+                compute_source_key(
+                    ir,
+                    block_size,
+                    window.sim_start,
+                    window.render_end,
+                    pdc.node_plan(node).dry_delay,
+                    &ir.tracks[id].source,
+                    clap_pair,
+                )
+                .map(|key| (node.clone(), key)),
+            )
+        })
+        .collect();
+    let source_keys = keys.into_iter().collect::<Result<HashMap<_, _>, _>>()?;
+
+    let mut consumer_refs: HashMap<(NodeId, TapKind), usize> = HashMap::new();
+    for e in &dag.audio_edges {
+        *consumer_refs
+            .entry((e.from.clone(), e.from_tap))
+            .or_default() += 1;
+    }
+    for sc in &dag.sidechain_edges {
+        *consumer_refs
+            .entry((sc.from.clone(), sc.from_tap))
+            .or_default() += 1;
+    }
+
+    let counters = CacheCounters::default();
+    let mut node_outputs: HashMap<NodeId, NodeOutputs> = HashMap::new();
+    let mut track_stems_raw: BTreeMap<String, StereoBuffer> = BTreeMap::new();
+    let mut bus_stems_raw: BTreeMap<String, StereoBuffer> = BTreeMap::new();
+    let mut fx_telemetry: BTreeMap<String, Vec<ProcessorTelemetry>> = BTreeMap::new();
+
+    let exec_result = (|| -> Result<(), EngineError> {
+        for level in &dag.levels {
+            let mut main_handles_source: Vec<(NodeId, ClapMainHandle)> = Vec::new();
+            let mut main_handles_fx: Vec<((NodeId, usize), ClapMainHandle)> = Vec::new();
+            let mut tasks: Vec<LevelTask> = Vec::with_capacity(level.len());
+
+            for node in level {
+                let node_pdc = pdc.node_plan(node);
+                let need_fx = dag.needs_fx_chain(node);
+                let need_prefader = dag.needs_prefader(node);
+
+                let layer_a_key = source_keys.get(node).copied();
+
+                let (layer_b_key, cached_node) = if need_fx {
+                    let mut upstream_keys = Vec::new();
+                    for (edge_idx, edge) in dag.incoming_audio_edges(node) {
+                        let up_out = &node_outputs[&edge.from];
+                        let up_key = match edge.from_tap {
+                            TapKind::Dry => {
+                                up_out.dry_key.or(up_out.node_key).unwrap_or_else(|| {
+                                    blake3::hash(edge.from.display_name().as_bytes())
+                                })
+                            }
+                            TapKind::PreFader | TapKind::PostFader => {
+                                up_out.node_key.unwrap_or_else(|| {
+                                    blake3::hash(edge.from.display_name().as_bytes())
+                                })
+                            }
+                        };
+                        upstream_keys.push(UpstreamEdgeKey {
+                            edge,
+                            upstream_key: up_key,
+                            edge_pdc_delay: pdc.audio_edge_delays[edge_idx],
+                        });
+                    }
+
+                    let mut sc_keys = Vec::new();
+                    for sc in dag.incoming_sidechain_edges(node) {
+                        let up_out = &node_outputs[&sc.from];
+                        let sc_key = match sc.from_tap {
+                            TapKind::Dry => up_out
+                                .dry_key
+                                .or(up_out.node_key)
+                                .unwrap_or_else(|| blake3::hash(sc.from.display_name().as_bytes())),
+                            TapKind::PreFader | TapKind::PostFader => up_out
+                                .node_key
+                                .unwrap_or_else(|| blake3::hash(sc.from.display_name().as_bytes())),
+                        };
+                        let slot = node_pdc.slots.get(sc.fx_index).copied().unwrap_or_default();
+                        sc_keys.push(SidechainKeyInput {
+                            fx_index: sc.fx_index,
+                            tap: sc.from_tap,
+                            source_key: sc_key,
+                            pre_slot_delay: slot.pre_slot_delay,
+                            sidechain_delay: slot.sidechain_delay,
+                        });
+                    }
+                    sc_keys.sort_by_key(|s| s.fx_index);
+
+                    let (fx_list, gain, pan) = node_strip_spec(ir, node);
+                    let clap_fx_list = resolved_clap_fx.get(node).map(Vec::as_slice).unwrap_or(&[]);
+
+                    let key = compute_node_key(
+                        ir,
+                        block_size,
+                        window.sim_start,
+                        window.render_start,
+                        window.render_end,
+                        node,
+                        node_pdc,
+                        layer_a_key,
+                        &upstream_keys,
+                        &sc_keys,
+                        fx_list,
+                        gain,
+                        pan,
+                        clap_fx_list,
+                    )?;
+                    let expected_len = window.sim_len + node_pdc.postfader_delay;
+                    let hit = if cache.is_enabled() {
+                        reuse
+                            .nodes
+                            .get(&key)
+                            .filter(|n| {
+                                n.post.len() == expected_len
+                                    && n.post.sample_rate == sr
+                                    && (!need_prefader || n.pre.is_some())
+                            })
+                            .cloned()
+                            .or_else(|| {
+                                cache
+                                    .load_layer_b(&key, expected_len, sr, need_prefader)
+                                    .map(SharedNode::from)
+                            })
+                    } else {
+                        None
+                    };
+                    (Some(key), hit)
+                } else {
+                    (None, None)
+                };
+
+                let needs_source = matches!(node, NodeId::Track(_))
+                    && (dag.needs_dry(node) || (need_fx && cached_node.is_none()));
+                let cached_dry = if needs_source
+                    && let (NodeId::Track(id), Some(key)) = (node, layer_a_key)
+                    && !matches!(ir.tracks[id].source, CanonicalSource::AudioClips { .. })
+                {
+                    cache
+                        .load_layer_a(&key, window.sim_len + node_pdc.dry_delay, sr)
+                        .map(Arc::new)
+                } else {
+                    None
+                };
+                let need_dry_compute = needs_source && cached_dry.is_none();
+
+                if need_dry_compute
+                    && let NodeId::Track(id) = node
+                    && let CanonicalSource::AudioClips { clips } = &ir.tracks[id].source
+                {
+                    let timer = std::time::Instant::now();
+                    for clip in clips {
+                        assets.load_or_get(&clip.file, sr)?;
+                    }
+                    asset_load += timer.elapsed();
+                }
+                let clap_source = if need_dry_compute
+                    && let NodeId::Track(id) = node
+                    && let CanonicalSource::Clap { spec, .. } = &ir.tracks[id].source
+                {
+                    let act = if let Some(pre) = preopened_clap_sources.remove(node) {
+                        pre
+                    } else {
+                        let (bundle, pid) = &resolved_clap_sources[node];
+                        open_and_activate_clap(
+                            bundle,
+                            pid,
+                            &spec.preset,
+                            &spec.params,
+                            sr,
+                            block_size,
+                        )?
+                    };
+                    main_handles_source.push((node.clone(), act.main_handle));
+                    Some((act.processor, act.automated_params))
+                } else {
+                    None
+                };
+
+                let mut clap_fx = HashMap::new();
+                if need_fx && cached_node.is_none() {
+                    for (k, fx) in ir.node_fx(node).iter().enumerate() {
+                        if fx.bypass {
+                            continue;
+                        }
+                        if let CanonicalFxKind::Clap { preset, params, .. } = &fx.kind {
+                            let act = if let Some(pre) =
+                                preopened_clap_fx.remove(&(node.clone(), k))
+                            {
+                                pre
+                            } else {
+                                let (_, bundle, pid) = resolved_clap_fx[node]
+                                    .iter()
+                                    .find(|(idx, _, _)| *idx == k)
+                                    .expect("resolved CLAP FX entry");
+                                open_and_activate_clap(bundle, pid, preset, params, sr, block_size)?
+                            };
+                            main_handles_fx.push(((node.clone(), k), act.main_handle));
+                            clap_fx.insert(k, (act.processor, act.automated_params));
+                        }
+                    }
+                }
+
+                tasks.push(LevelTask {
+                    node: node.clone(),
+                    layer_a_key,
+                    cached_dry,
+                    layer_b_key,
+                    cached_node,
+                    need_fx,
+                    need_prefader,
+                    clap_source,
+                    clap_fx,
+                });
+            }
+
+            let level_results: Vec<LevelWorkerResult> = tasks
+                .into_par_iter()
+                .map(|task| {
+                    execute_node_task(
+                        task,
+                        ir,
+                        dag,
+                        &pdc,
+                        &window,
+                        &assets,
+                        cache,
+                        &counters,
+                        &node_outputs,
+                        block_size,
+                    )
+                })
+                .collect();
+
+            let mut returned_src_map = HashMap::new();
+            let mut returned_fx_map = HashMap::new();
+            let mut first_err: Option<EngineError> = None;
+            let mut ok_entries = Vec::with_capacity(level_results.len());
+
+            for item in level_results {
+                match item {
+                    Ok((node, out, src_p, fx_ps)) => {
+                        if let Some(p) = src_p {
+                            returned_src_map.insert(node.clone(), p);
+                        }
+                        for (k, p) in fx_ps {
+                            returned_fx_map.insert((node.clone(), k), p);
+                        }
+                        ok_entries.push((node, out));
+                    }
+                    Err(e) => {
+                        if first_err.is_none() {
+                            first_err = Some(e);
+                        }
+                    }
+                }
+            }
+
+            for (node, handle) in main_handles_source {
+                if let Some(proc) = returned_src_map.remove(&node) {
+                    handle.deactivate(proc);
+                }
+            }
+            for (key, handle) in main_handles_fx {
+                if let Some(proc) = returned_fx_map.remove(&key) {
+                    handle.deactivate(proc);
+                }
+            }
+
+            if let Some(err) = first_err {
+                return Err(err);
+            }
+
+            for (node, out) in ok_entries {
+                if cache.is_enabled() && reuse.remaining > 0 {
+                    reuse.remember(&out);
+                }
+                if opts.preview || !out.telemetry.is_empty() {
+                    fx_telemetry.insert(node.display_name().to_owned(), out.telemetry.clone());
+                }
+                if !opts.preview && dag.audible_nodes.contains(&node) {
+                    match &node {
+                        NodeId::Track(id) => {
+                            if let Some(pf) = &out.post_fader {
+                                track_stems_raw.insert(id.clone(), (**pf).clone());
+                            }
+                        }
+                        NodeId::Bus(id) => {
+                            if let Some(pf) = &out.post_fader {
+                                bus_stems_raw.insert(id.clone(), (**pf).clone());
+                            }
+                        }
+                        NodeId::Master => {}
+                    }
+                }
+
+                for (_, edge) in dag.incoming_audio_edges(&node) {
+                    release_tap_if_unused(
+                        &mut consumer_refs,
+                        &mut node_outputs,
+                        &edge.from,
+                        edge.from_tap,
+                    );
+                }
+                for sc in dag.incoming_sidechain_edges(&node) {
+                    release_tap_if_unused(
+                        &mut consumer_refs,
+                        &mut node_outputs,
+                        &sc.from,
+                        sc.from_tap,
+                    );
+                }
+
+                node_outputs.insert(node, out);
+            }
+        }
+        Ok(())
+    })();
+
+    for (_, act) in preopened_clap_sources {
+        act.main_handle.deactivate(act.processor);
+    }
+    for (_, act) in preopened_clap_fx {
+        act.main_handle.deactivate(act.processor);
+    }
+
+    exec_result?;
+
+    let master_raw = node_outputs
+        .remove(&NodeId::Master)
+        .and_then(|o| o.post_fader)
+        .map(|arc| (*arc).clone())
+        .ok_or_else(|| EngineError::Message("Master output missing after DAG execution".into()))?;
+
+    let elapsed_ms = started_at.elapsed().as_millis() as u64;
+    Ok(ExecutionOutput {
+        master_raw,
+        track_stems_raw,
+        bus_stems_raw,
+        fx_telemetry,
+        pdc,
+        window,
+        cache_report: counters.snapshot(elapsed_ms),
+        asset_load_ms: asset_load.as_millis() as u64,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_node_task(
+    mut task: LevelTask,
+    ir: &CanonicalProject,
+    dag: &AudioDag,
+    pdc: &PdcPlan,
+    window: &RenderWindow,
+    assets: &AssetBank,
+    cache: &CacheStore,
+    counters: &CacheCounters,
+    node_outputs: &HashMap<NodeId, NodeOutputs>,
+    block_size: usize,
+) -> LevelWorkerResult {
+    let sr = ir.sample_rate;
+    let node = task.node.clone();
+    let node_pdc = pdc.node_plan(&node);
+    let mut returned_src_clap = None;
+    let mut returned_fx_clap = Vec::new();
+
+    let dry_buf: Option<Arc<StereoBuffer>> = match &node {
+        NodeId::Track(id) => {
+            let need_dry_buf = dag.needs_dry(&node) || (task.need_fx && task.cached_node.is_none());
+            if !need_dry_buf {
+                None
+            } else if let Some(hit) = task.cached_dry.take() {
+                counters.source_hits.fetch_add(1, Ordering::Relaxed);
+                Some(hit)
+            } else {
+                counters.source_misses.fetch_add(1, Ordering::Relaxed);
+                let track = &ir.tracks[id];
+                let dry_len = window.sim_len + node_pdc.dry_delay;
+                let rendered = match &track.source {
+                    CanonicalSource::Clap { notes, .. } => {
+                        let (mut proc, mut auto) = task
+                            .clap_source
+                            .take()
+                            .expect("CLAP source prepared on main thread");
+                        let res = render_clap_instrument(
+                            &mut proc,
+                            &mut auto,
+                            notes,
+                            window.sim_start,
+                            dry_len,
+                            sr,
+                            &ir.tempo_map,
+                        );
+                        returned_src_clap = Some(proc);
+                        res?
+                    }
+                    src => render_builtin_source(
+                        src,
+                        assets,
+                        window.sim_start,
+                        dry_len,
+                        sr,
+                        block_size,
+                        &ir.tempo_map,
+                    )?,
+                };
+                if !rendered.is_all_finite() {
+                    return Err(EngineError::Message(format!(
+                        "Track '{id}' source produced non-finite samples"
+                    )));
+                }
+                if let Some(key) = task.layer_a_key
+                    && !matches!(track.source, CanonicalSource::AudioClips { .. })
+                {
+                    cache.store_layer_a(&key, &rendered, node_pdc.dry_delay as u32);
+                }
+                Some(Arc::new(rendered))
+            }
+        }
+        NodeId::Bus(_) | NodeId::Master => {
+            let need_sum = dag.needs_dry(&node) || (task.need_fx && task.cached_node.is_none());
+            if need_sum {
+                let sum = sum_incoming_edges(
+                    dag,
+                    pdc,
+                    &node,
+                    node_outputs,
+                    window.sim_start,
+                    window.sim_len + node_pdc.dry_delay,
+                    sr,
+                    &ir.tempo_map,
+                );
+                Some(Arc::new(sum))
+            } else {
+                None
+            }
+        }
+    };
+
+    let (pre_fader, post_fader, telemetry) = if !task.need_fx {
+        (None, None, Vec::new())
+    } else if let Some(hit) = task.cached_node.take() {
+        counters.node_hits.fetch_add(1, Ordering::Relaxed);
+        (hit.pre, Some(hit.post), hit.telemetry)
+    } else {
+        counters.node_misses.fetch_add(1, Ordering::Relaxed);
+        let (fx_list, gain, pan) = node_strip_spec(ir, &node);
+        let target_len = window.sim_len + node_pdc.postfader_delay;
+        let mut buf = StereoBuffer::zeros(target_len, sr);
+        if let Some(dry) = &dry_buf {
+            let copy_n = dry.len().min(target_len);
+            buf.left[..copy_n].copy_from_slice(&dry.left[..copy_n]);
+            buf.right[..copy_n].copy_from_slice(&dry.right[..copy_n]);
+        }
+
+        let mut tele_list = Vec::with_capacity(fx_list.len());
+        let preroll = (window.render_start - window.sim_start) as usize;
+
+        for (k, fx) in fx_list.iter().enumerate() {
+            if fx.bypass {
+                tele_list.push(ProcessorTelemetry {
+                    fx_id: fx.id.clone(),
+                    fx_type: fx.fx_type.clone(),
+                    bypassed: true,
+                    latency_samples: 0,
+                    ..ProcessorTelemetry::default()
+                });
+                continue;
+            }
+
+            let slot_plan = node_pdc.slots.get(k).copied().unwrap_or_default();
+            if slot_plan.pre_slot_delay > 0 {
+                delay_buffer_in_place(&mut buf, slot_plan.pre_slot_delay);
+            }
+
+            let sc_aligned: Option<StereoBuffer> = dag
+                .incoming_sidechain_edges(&node)
+                .find(|e| e.fx_index == k)
+                .and_then(|sc_edge| {
+                    let up = node_outputs.get(&sc_edge.from)?;
+                    let src_buf = match sc_edge.from_tap {
+                        TapKind::Dry => up.dry.as_ref()?,
+                        TapKind::PreFader => up.pre_fader.as_ref()?,
+                        TapKind::PostFader => up.post_fader.as_ref()?,
+                    };
+                    Some(make_delayed_copy(
+                        src_buf,
+                        slot_plan.sidechain_delay,
+                        target_len,
+                    ))
+                });
+
+            let win_start = preroll + slot_plan.input_cumulative_delay + slot_plan.fx_latency;
+            let win_end = win_start + window.out_len;
+
+            let tele = match &fx.kind {
+                CanonicalFxKind::Clap { .. } => {
+                    let (mut proc, mut auto) = task
+                        .clap_fx
+                        .remove(&k)
+                        .expect("CLAP FX prepared on main thread");
+                    let res = process_clap_fx(
+                        &mut proc,
+                        &mut auto,
+                        &fx.id,
+                        &fx.wet,
+                        &mut buf,
+                        sc_aligned.as_ref(),
+                        window.sim_start,
+                        slot_plan.input_cumulative_delay,
+                        win_start,
+                        win_end,
+                        sr,
+                        &ir.tempo_map,
+                    );
+                    returned_fx_clap.push((k, proc));
+                    res?
+                }
+                _ => {
+                    let mut proc = stemdesk_dsp::fx::build_processor(fx, sr, block_size, assets)?;
+                    run_builtin_fx_slot(
+                        proc.as_mut(),
+                        fx,
+                        &mut buf,
+                        sc_aligned.as_ref(),
+                        window.sim_start,
+                        slot_plan.input_cumulative_delay,
+                        win_start,
+                        win_end,
+                        sr,
+                        block_size,
+                        &ir.tempo_map,
+                    )?
+                }
+            };
+
+            if !buf.is_all_finite() {
+                return Err(EngineError::Message(format!(
+                    "FX '{}' on '{}' produced non-finite audio",
+                    fx.id,
+                    node.display_name()
+                )));
+            }
+            tele_list.push(tele);
+        }
+
+        let pre_fader_buf = if task.need_prefader {
+            Some(buf.clone())
+        } else {
+            None
+        };
+
+        apply_gain_pan(
+            &mut buf,
+            gain,
+            pan,
+            window.sim_start,
+            node_pdc.postfader_delay,
+            sr,
+            &ir.tempo_map,
+        );
+
+        if !buf.is_all_finite() {
+            return Err(EngineError::Message(format!(
+                "Node '{}' produced non-finite audio after fader/pan",
+                node.display_name()
+            )));
+        }
+
+        if let Some(key) = task.layer_b_key {
+            cache.store_layer_b(
+                &key,
+                &LayerBEntry {
+                    post_fader: buf.clone(),
+                    pre_fader: pre_fader_buf.clone(),
+                    telemetry: tele_list.clone(),
+                },
+            );
+        }
+
+        (pre_fader_buf.map(Arc::new), Some(Arc::new(buf)), tele_list)
+    };
+
+    if let Some((p, _)) = task.clap_source.take() {
+        returned_src_clap = Some(p);
+    }
+    for (k, (p, _)) in task.clap_fx.drain() {
+        returned_fx_clap.push((k, p));
+    }
+
+    let out = NodeOutputs {
+        dry: if dag.needs_dry(&node) { dry_buf } else { None },
+        dry_key: task.layer_a_key,
+        pre_fader,
+        post_fader,
+        node_key: task.layer_b_key,
+        telemetry,
+    };
+
+    Ok((node, out, returned_src_clap, returned_fx_clap))
+}
+
+fn release_tap_if_unused(
+    consumer_refs: &mut HashMap<(NodeId, TapKind), usize>,
+    outputs: &mut HashMap<NodeId, NodeOutputs>,
+    from: &NodeId,
+    tap: TapKind,
+) {
+    let key = (from.clone(), tap);
+    if let Some(count) = consumer_refs.get_mut(&key) {
+        *count = count.saturating_sub(1);
+        if *count == 0
+            && let Some(out) = outputs.get_mut(from)
+        {
+            match tap {
+                TapKind::Dry => out.dry = None,
+                TapKind::PreFader => out.pre_fader = None,
+                TapKind::PostFader => {
+                    if *from != NodeId::Master {
+                        out.post_fader = None;
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn node_strip_spec<'a>(
+    ir: &'a CanonicalProject,
+    node: &NodeId,
+) -> (&'a [CanonicalFx], &'a Param, &'a Param) {
+    match node {
+        NodeId::Track(id) => {
+            let t = &ir.tracks[id];
+            (&t.fx, &t.gain, &t.pan)
+        }
+        NodeId::Bus(id) => {
+            let b = &ir.buses[id];
+            (&b.fx, &b.gain, &b.pan)
+        }
+        NodeId::Master => (&ir.master.fx, &ir.master.gain, &ir.master.pan),
+    }
+}

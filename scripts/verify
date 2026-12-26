@@ -1,0 +1,16 @@
+#!/bin/sh
+# Fast feedback for the CLI, or the full release gates for engine changes.
+set -eu
+cd "$(dirname "$0")/.."
+case "${1:-}" in
+  "") scope=agent ;;
+  --full) scope=workspace ;;
+  *) echo "Usage: scripts/verify [--full]" >&2; exit 2 ;;
+esac
+cargo fmt --all --check
+if [ "$scope" = agent ]; then
+  cargo test --quiet --locked --release --workspace --test agent
+else
+  cargo clippy --quiet --locked --release --workspace --all-targets -- -D warnings
+  cargo test --quiet --locked --release --workspace
+fi

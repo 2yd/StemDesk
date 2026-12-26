@@ -1,0 +1,51 @@
+pub mod audio;
+pub mod error;
+pub mod ir;
+pub mod param;
+pub mod report;
+pub mod runtime;
+pub mod spec;
+pub mod tempo;
+pub mod validate;
+
+pub use audio::{
+    ALLOWED_BLOCK_SIZES, ALLOWED_SAMPLE_RATES, AMP_FLOOR, BarRange, DB_FLOOR, DEFAULT_BLOCK_SIZE,
+    DEFAULT_SAMPLE_RATE, DitherMode, OutputFormat, StereoBlockMut, StereoBlockRef, StereoBuffer,
+    TPDF_DITHER_SEED, amp_to_db, canonical_f64, db_to_amp,
+};
+pub use error::SchemaError;
+pub use ir::{
+    AudioEdge, AudioEdgeKind, CanonicalAudioClip, CanonicalBus, CanonicalClapInstrument,
+    CanonicalFx, CanonicalFxKind, CanonicalMaster, CanonicalNoteEvent, CanonicalPreset,
+    CanonicalProject, CanonicalSampler, CanonicalSamplerZone, CanonicalSection, CanonicalSend,
+    CanonicalSidechain, CanonicalSource, CanonicalStack, CanonicalTrack, DagTopology, NodeId,
+    SidechainEdge, TapKind,
+};
+pub use param::{
+    AutomationCurve, Breakpoint, CurveKind, LfoOnlySpec, LfoRate, LfoShape, LfoSpec, Param,
+    SignalOrParam, eval_breakpoints, interpolate_segment,
+};
+pub use report::{
+    AudioAnalysis, BandDelta, BandMetrics, BandsProfile, BarMetrics, CacheReport, FreezeOptions,
+    MaskingClash, PdcEdgeReport, PdcReport, PeakLocation, ProcessorTelemetry, RefDiffReport,
+    RenderOptions, RenderRangeReport, RenderReport, TrackPeakContribution,
+};
+pub use runtime::{AudioProcessor, AudioSource, BlockNoteEvent, NoteEventKind, ProcessContext};
+pub use spec::{
+    AudioClipSpec, BandshapePoint, BusSpec, BusV1, ClapFxSpec, ClapInstrumentSpec,
+    DetailedSendSpec, DetectorMode, EnvCurveMode, EqBandSpec, FormantBand, FormantMode, FxSpec,
+    FxV1, HumanizeSpec, ImagePhase, MasterSpec, MasterV1, MathOp, MidiClipSpec, MixInput,
+    ModularNodeSpec, ModularSpec, NoteInput, NoteKey, OscWave, PatternSpec, PolyphonyMode,
+    PresetRef, ProjectDocument, ProjectV1, ProjectV2, RichNoteSpec, RoomMode, SamplerSpec,
+    SamplerZoneSpec, SaturateMode, SectionSpec, SendSpec, SendTap, SidechainSpec, SidechainTap,
+    StackFilterSpec, StackSpec, StepGridSpec, StretchMode, SvfMode, TrackClipSpec, TrackSpec,
+    TrackV1, ZoneAdsrSpec, ZoneFilterSpec, ZoneMode, ZonePitchEnvSpec,
+};
+pub use tempo::{
+    BarBeat, TempoCurve, TempoMap, TempoPoint, TempoSegment, TimeSig, parse_bar_range,
+};
+pub use validate::{
+    AssetValidator, AudioFileMeta, RawMidiNote, SURGE_XT_CLAP_ID, compile_project,
+    is_filesystem_plugin_path, json_schema, load_and_compile, parse_note_key, parse_project,
+    posix_relative_path, rewrite_project_paths,
+};

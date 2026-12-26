@@ -1,6 +1,4 @@
 #!/bin/sh
 set -eu
-cd "$(dirname "$0")"
-if [ ! -x .venv/bin/python ]; then uv venv --python 3.11 .venv; fi
-uv pip install --python .venv/bin/python -r requirements.txt
-./desk doctor
+root="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+exec cargo build --locked --release --manifest-path "$root/Cargo.toml" -p stemdesk-cli
