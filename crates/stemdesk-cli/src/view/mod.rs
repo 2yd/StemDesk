@@ -1,5 +1,8 @@
-//! Standalone viewer: render once with the normal engine, then package one
-//! channel at a time. No runtime server, browser automation or external codec.
+//! Standalone interactive arrangement & stem viewer exporter.
+//! Default mode writes a lightweight directory bundle (`<stem>-view/index.html`
+//! and lazy-loaded `audio/<n>.js` FLAC payloads) that opens directly via `file://`
+//! without any runtime server. Passing `--single-file` or `-o foo.html` writes a
+//! single self-contained HTML file.
 use std::{
     fs::{self, File},
     io::{BufWriter, Read, Write},
@@ -11,14 +14,27 @@ use base64::{Engine, engine::general_purpose::STANDARD, write::EncoderWriter};
 use flacenc::{
     bitsink::ByteSink, component::BitRepr, config::Encoder, error::Verify, source::MemSource,
 };
+use rayon::prelude::*;
 use serde::Deserialize;
-use serde_json::value::RawValue;
-use serde_json::{Value, json};
+use serde_json::{Value, json, value::RawValue};
 use stemdesk_engine::{compile_and_validate, render_project};
-use stemdesk_schema::{AudioAnalysis, RenderOptions, StereoBuffer, db_to_amp};
+use stemdesk_schema::{RenderOptions, StereoBuffer, db_to_amp};
 use tempfile::NamedTempFile;
 
 const MARKER: &str = "<!doctype html><!-- StemDesk view -->";
+const SILENCE_THRESHOLD: f64 = 1e-5; // -100 dBFS
+const PEAK_BINS: usize = 16384;
+
+pub struct ExportOptions {
+    pub file: PathBuf,
+    pub out: Option<PathBuf>,
+    pub no_cache: bool,
+    pub cache_mib: Option<u64>,
+    pub clap_paths: Vec<PathBuf>,
+    pub only: Vec<String>,
+    pub mix_only: bool,
+    pub single_file: bool,
+}
 
 // Canonical maps are sorted by ID. Retain the author's lane order within
 // each output group without changing serialization for the rest of the CLI.
@@ -28,37 +44,65 @@ struct Layout<'a> {
     tracks: std::collections::BTreeMap<String, &'a RawValue>,
 }
 
-pub fn export(
-    file: PathBuf,
-    out: Option<PathBuf>,
-    no_cache: bool,
-    cache_mib: Option<u64>,
-    clap_paths: Vec<PathBuf>,
-    only: Vec<String>,
-) -> Result<Value> {
-    let target = out.unwrap_or_else(|| file.with_extension("html"));
-    ensure!(
-        target
-            .extension()
-            .is_some_and(|s| s.eq_ignore_ascii_case("html")),
-        "View output must end in .html"
-    );
-    let path = fs::canonicalize(&file)?;
-    let replace = target.try_exists()?;
-    if replace {
-        let mut header = [0; MARKER.len()];
-        ensure!(
-            target.is_file()
-                && !target.is_symlink()
-                && fs::canonicalize(&target)? != path
-                && File::open(&target)?.read_exact(&mut header).is_ok()
-                && header == MARKER.as_bytes(),
-            "Refusing to overwrite {}. Choose another HTML path with -o",
-            target.display()
-        );
+fn has_view_marker(path: &Path) -> Result<bool> {
+    if !path.is_file() || path.is_symlink() {
+        return Ok(false);
     }
+    let mut header = [0u8; MARKER.len()];
+    Ok(File::open(path)?.read_exact(&mut header).is_ok() && header == MARKER.as_bytes())
+}
+
+fn default_bundle_dir(file: &Path) -> PathBuf {
+    let stem = file
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("project");
+    file.with_file_name(format!("{stem}-view"))
+}
+
+pub fn export(cfg: ExportOptions) -> Result<Value> {
+    let single_file = cfg.single_file
+        || cfg
+            .out
+            .as_ref()
+            .and_then(|p| p.extension())
+            .is_some_and(|e| e.eq_ignore_ascii_case("html"));
+
+    let path = fs::canonicalize(&cfg.file)?;
+    let (target_html, bundle_dir, replace_html) = if single_file {
+        let target = cfg.out.unwrap_or_else(|| cfg.file.with_extension("html"));
+        ensure!(
+            target
+                .extension()
+                .is_some_and(|s| s.eq_ignore_ascii_case("html")),
+            "Single-file view output must end in .html"
+        );
+        let replace = target.try_exists()?;
+        if replace {
+            ensure!(
+                has_view_marker(&target)? && fs::canonicalize(&target)? != path,
+                "Refusing to overwrite {}. Choose another HTML path with -o",
+                target.display()
+            );
+        }
+        (target, None, replace)
+    } else {
+        let dir = cfg.out.unwrap_or_else(|| default_bundle_dir(&cfg.file));
+        let index = dir.join("index.html");
+        if dir.try_exists()? {
+            ensure!(
+                dir.is_dir() && !dir.is_symlink() && has_view_marker(&index)?,
+                "Refusing to overwrite {}. Choose another output directory with -o",
+                dir.display()
+            );
+        }
+        let replace = index.try_exists()?;
+        (index, Some(dir), replace)
+    };
+
     let (doc, ir) = compile_and_validate(&path)?;
-    for id in &only {
+    for id in &cfg.only {
         ensure!(
             id == "master" || ir.tracks.contains_key(id) || ir.buses.contains_key(id),
             "Unknown audition channel {id}"
@@ -68,90 +112,226 @@ pub fn export(
     let layout: Layout = serde_json::from_str(&raw)?;
     let mut order: Vec<_> = ir.tracks.keys().collect();
     order.sort_by_key(|&id| layout.tracks.get(id).map(|v| v.get().as_ptr()));
+
     let temp = tempfile::tempdir()?;
     let mut opts = RenderOptions::new(temp.path().join("render"));
-    opts.use_cache = !no_cache;
-    opts.cache_mib = cache_mib;
-    opts.extra_clap_paths = clap_paths;
+    opts.use_cache = !cfg.no_cache;
+    opts.cache_mib = cfg.cache_mib;
+    opts.extra_clap_paths = cfg.clap_paths;
     let report = render_project(&path, &doc, &ir, &opts)?;
-    let parent = target
+
+    let parent = target_html
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
     fs::create_dir_all(parent)?;
+
+    let audio_dir = bundle_dir.as_ref().map(|d| d.join("audio"));
+    if let Some(ref adir) = audio_dir {
+        if adir.exists() {
+            fs::remove_dir_all(adir)?;
+        }
+        fs::create_dir_all(adir)?;
+    }
+
+    let title = cfg
+        .file
+        .file_stem()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned();
+    let title_html = escape_html(&title);
+
     let mut html = NamedTempFile::new_in(parent)?;
     let mut writer = BufWriter::new(html.as_file_mut());
+    let csp = if single_file {
+        "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'"
+    } else {
+        "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline' 'self' file:"
+    };
     writeln!(
         writer,
         r#"{MARKER}
 <html lang="zh-CN"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
-<title>StemDesk</title><style>{}</style></head><body>
+<meta http-equiv="Content-Security-Policy" content="{csp}">
+<title>{title_html}</title><style>{}</style></head><body>
 {}"#,
         include_str!("style.css"),
         include_str!("index.html")
     )?;
 
-    let mut channels = serde_json::Map::new();
-    let mut add = |id: &str, wav: PathBuf, analysis: &AudioAnalysis| -> Result<()> {
-        let buf = stemdesk_dsp::io::read_audio(&wav, ir.sample_rate)?;
-        let trim = -(analysis.true_peak_dbtp + 0.1).max(0.0);
-        let trim = if id == "master" { 0.0 } else { trim };
-        let peaks = peaks(&buf);
-        // Keep large payloads out of JSON.parse. Only decode the auditioned stem.
-        let index = channels.len();
-        let format = if id == "master" { "wav" } else { "flac" };
-        write!(
-            writer,
-            r#"<script type="audio/{format}" id="audio-{index}">"#
-        )?;
-        {
-            let mut b64 = EncoderWriter::new(&mut writer, &STANDARD);
-            if id == "master" {
-                std::io::copy(&mut File::open(wav)?, &mut b64)?;
-            } else {
-                let flac =
-                    encode(&buf, db_to_amp(trim)).with_context(|| format!("Encoding {id}"))?;
-                b64.write_all(flac.as_slice())?;
-            }
-            b64.finish()?;
-        }
-        writeln!(writer, "</script>")?;
-        channels.insert(id.to_string(),json!({"index":index,"wave":STANDARD.encode(peaks),
-            "lufs":analysis.lufs_i,"peak":analysis.true_peak_dbtp,"rms":analysis.rms_dbfs,"trim":trim}));
-        Ok(())
-    };
-    add("master", opts.output_dir.join("mix.wav"), &report.mix)?;
+    struct ChannelTask {
+        index: usize,
+        id: String,
+        wav: PathBuf,
+        lufs: Option<f64>,
+        peak: f64,
+        rms: f64,
+        include_audio: bool,
+    }
+    let mut tasks = vec![ChannelTask {
+        index: 0,
+        id: "master".to_string(),
+        wav: opts.output_dir.join("mix.wav"),
+        lufs: report.mix.lufs_i,
+        peak: report.mix.true_peak_dbtp,
+        rms: report.mix.rms_dbfs,
+        include_audio: true,
+    }];
     for (dir, reports) in [("tracks", &report.tracks), ("buses", &report.buses)] {
         for (id, a) in reports {
-            if !only.is_empty() && !only.contains(id) {
+            if !cfg.only.is_empty() && !cfg.only.contains(id) {
                 continue;
             }
-            add(id, opts.output_dir.join(dir).join(format!("{id}.wav")), a)?;
+            tasks.push(ChannelTask {
+                index: tasks.len(),
+                id: id.clone(),
+                wav: opts.output_dir.join(dir).join(format!("{id}.wav")),
+                lufs: a.lufs_i,
+                peak: a.true_peak_dbtp,
+                rms: a.rms_dbfs,
+                include_audio: !cfg.mix_only,
+            });
         }
     }
-    for id in &only {
+
+    struct EncodedChannel {
+        index: usize,
+        id: String,
+        wave: Vec<u8>,
+        lufs: Option<f64>,
+        peak: f64,
+        rms: f64,
+        trim: f64,
+        flac: Option<Vec<u8>>,
+        offset_sec: f64,
+        active_sec: f64,
+    }
+    let sample_rate = ir.sample_rate;
+    let encoded: Vec<EncodedChannel> = tasks
+        .into_par_iter()
+        .map(|t| -> Result<EncodedChannel> {
+            let buf = stemdesk_dsp::io::read_audio(&t.wav, sample_rate)?;
+            let trim = if t.id == "master" {
+                0.0
+            } else {
+                -(t.peak + 0.1).max(0.0)
+            };
+            let wave = peaks(&buf);
+            let mut flac_bytes = None;
+            let mut offset_sec = 0.0;
+            let mut active_sec = 0.0;
+            if t.include_audio {
+                let (start_frame, end_frame) = if t.id == "master" {
+                    (0, buf.len())
+                } else {
+                    active_bounds(&buf)
+                };
+                if end_frame > start_frame {
+                    offset_sec = start_frame as f64 / sample_rate as f64;
+                    active_sec = (end_frame - start_frame) as f64 / sample_rate as f64;
+                    let flac = encode_slice(&buf, start_frame, end_frame, db_to_amp(trim))
+                        .with_context(|| format!("Encoding {}", t.id))?;
+                    flac_bytes = Some(flac.as_slice().to_vec());
+                }
+            }
+            Ok(EncodedChannel {
+                index: t.index,
+                id: t.id,
+                wave,
+                lufs: t.lufs,
+                peak: t.peak,
+                rms: t.rms,
+                trim,
+                flac: flac_bytes,
+                offset_sec,
+                active_sec,
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+
+    let mut channels = serde_json::Map::new();
+    let mut audio_bytes_total: u64 = 0;
+    let mut audio_files_written: usize = 0;
+
+    for ch in encoded {
+        let mut meta = serde_json::Map::new();
+        meta.insert("index".into(), json!(ch.index));
+        meta.insert("wave".into(), json!(STANDARD.encode(&ch.wave)));
+        meta.insert("lufs".into(), json!(ch.lufs));
+        meta.insert("peak".into(), json!(ch.peak));
+        meta.insert("rms".into(), json!(ch.rms));
+        meta.insert("trim".into(), json!(ch.trim));
+
+        if let Some(ref flac_slice) = ch.flac {
+            if let Some(ref adir) = audio_dir {
+                let rel = format!("audio/{}.js", ch.index);
+                let file_path = adir.join(format!("{}.js", ch.index));
+                let mut af = BufWriter::new(File::create(&file_path)?);
+                write!(af, r#"window.__sdAudio({},"audio/flac",""#, ch.index)?;
+                {
+                    let mut b64 = EncoderWriter::new(&mut af, &STANDARD);
+                    b64.write_all(flac_slice)?;
+                    b64.finish()?;
+                }
+                writeln!(af, r#"");"#)?;
+                af.flush()?;
+                drop(af);
+                audio_bytes_total += file_path.metadata()?.len();
+                meta.insert("src".into(), json!(rel));
+            } else {
+                write!(
+                    writer,
+                    r#"<script type="audio/flac" id="audio-{}">"#,
+                    ch.index
+                )?;
+                {
+                    let mut b64 = EncoderWriter::new(&mut writer, &STANDARD);
+                    b64.write_all(flac_slice)?;
+                    b64.finish()?;
+                }
+                writeln!(writer, "</script>")?;
+            }
+            audio_files_written += 1;
+            meta.insert("playable".into(), json!(true));
+            if ch.offset_sec > 0.0 {
+                meta.insert("offset".into(), json!(ch.offset_sec));
+            }
+            meta.insert("activeDuration".into(), json!(ch.active_sec));
+        } else {
+            meta.insert("playable".into(), json!(false));
+        }
+        channels.insert(ch.id, Value::Object(meta));
+    }
+    for id in &cfg.only {
         ensure!(channels.contains_key(id), "No audio rendered for {id}");
     }
+
     let mut data = json!({
-        "title":file.file_stem().unwrap_or_default().to_string_lossy(),
-        "duration":report.mix.frames as f64 / ir.sample_rate as f64,
-        "bars":ir.total_bars, "sampleRate":ir.sample_rate, "tempo":ir.tempo_map, "order":order,
-        "sections":ir.sections,"tracks":ir.tracks,"buses":ir.buses,"master":ir.master,
-        "audio":channels,
+        "title": title,
+        "duration": report.mix.frames as f64 / ir.sample_rate as f64,
+        "bars": ir.total_bars,
+        "sampleRate": ir.sample_rate,
+        "tempo": ir.tempo_map,
+        "order": order,
+        "sections": ir.sections,
+        "tracks": ir.tracks,
+        "buses": ir.buses,
+        "master": ir.master,
+        "audio": channels,
     });
-    if !only.is_empty() {
+    if !cfg.only.is_empty() {
         for group in ["tracks", "buses"] {
             data[group]
                 .as_object_mut()
                 .unwrap()
-                .retain(|id, _| only.contains(id));
+                .retain(|id, _| cfg.only.contains(id));
         }
         data["order"]
             .as_array_mut()
             .unwrap()
-            .retain(|id| only.iter().any(|s| id == s));
+            .retain(|id| cfg.only.iter().any(|s| id == s));
     }
     strip_paths(&mut data);
     // JSON is in an HTML raw text element. A project string must never close it.
@@ -168,16 +348,38 @@ pub fn export(
     )?;
     writer.flush()?;
     drop(writer);
-    let bytes = html.as_file().metadata()?.len();
-    if replace {
-        html.persist(&target)?;
+
+    let html_bytes = html.as_file().metadata()?.len();
+    if replace_html {
+        html.persist(&target_html)?;
     } else {
-        html.persist_noclobber(&target)?;
+        html.persist_noclobber(&target_html)?;
     }
-    Ok(
-        json!({"path":target,"bytes":bytes,"tracks":data["tracks"].as_object().unwrap().len(),"buses":data["buses"].as_object().unwrap().len(),
-        "seconds":report.mix.seconds,"warnings":report.warnings}),
-    )
+    let total_bytes = html_bytes + audio_bytes_total;
+
+    let mut out_json = json!({
+        "path": target_html,
+        "mode": if single_file { "single_file" } else { "bundle" },
+        "bytes": total_bytes,
+        "html_bytes": html_bytes,
+        "audio_bytes": audio_bytes_total,
+        "audio_channels": audio_files_written,
+        "tracks": data["tracks"].as_object().unwrap().len(),
+        "buses": data["buses"].as_object().unwrap().len(),
+        "seconds": report.mix.seconds,
+        "warnings": report.warnings,
+    });
+    if let Some(dir) = bundle_dir {
+        out_json["bundle_dir"] = json!(dir);
+    }
+    Ok(out_json)
+}
+
+fn escape_html(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
 }
 
 // The compiler resolves assets to absolute paths. Display only the file names.
@@ -202,7 +404,10 @@ fn strip_paths(value: &mut Value) {
 }
 
 fn peaks(buf: &StereoBuffer) -> Vec<u8> {
-    let bins = buf.len().min(8192);
+    if buf.is_empty() {
+        return Vec::new();
+    }
+    let bins = buf.len().min(PEAK_BINS);
     let mut p = vec![0.0_f64; bins];
     for (i, (l, r)) in buf.left.iter().zip(&buf.right).enumerate() {
         let b = i * bins / buf.len();
@@ -214,19 +419,57 @@ fn peaks(buf: &StereoBuffer) -> Vec<u8> {
         .collect()
 }
 
-fn encode(buf: &StereoBuffer, gain: f64) -> Result<ByteSink> {
-    let mut config = Encoder::default();
-    // Fixed prediction is fast and handles long silent regions efficiently.
-    config.subframe_coding.use_lpc = false;
-    let config = config.into_verified().map_err(|(_, err)| err)?;
-    let pcm: Vec<_> = buf
-        .left
+fn active_bounds(buf: &StereoBuffer) -> (usize, usize) {
+    let n = buf.len();
+    if n == 0 {
+        return (0, 0);
+    }
+    let first = (0..n)
+        .find(|&i| buf.left[i].abs() > SILENCE_THRESHOLD || buf.right[i].abs() > SILENCE_THRESHOLD);
+    let Some(first) = first else {
+        return (0, 0);
+    };
+    let last = (first..n)
+        .rev()
+        .find(|&i| buf.left[i].abs() > SILENCE_THRESHOLD || buf.right[i].abs() > SILENCE_THRESHOLD)
+        .unwrap_or(first);
+    let pad_pre = (buf.sample_rate as usize / 60).min(first);
+    let pad_post = buf.sample_rate as usize / 20;
+    let start = first.saturating_sub(pad_pre);
+    let end = (last + 1 + pad_post).min(n);
+    (start, end)
+}
+
+fn is_mono_slice(buf: &StereoBuffer, start: usize, end: usize) -> bool {
+    buf.left[start..end]
         .iter()
-        .zip(&buf.right)
-        .flat_map(|(&l, &r)| [l, r])
-        .map(|x| (x * gain * 32768.0).round().clamp(-32768., 32767.) as i32)
-        .collect();
-    let source = MemSource::from_samples(&pcm, 2, 16, buf.sample_rate as usize);
+        .zip(&buf.right[start..end])
+        .all(|(&l, &r)| (l - r).abs() <= 1e-6)
+}
+
+fn encode_slice(buf: &StereoBuffer, start: usize, end: usize, gain: f64) -> Result<ByteSink> {
+    let mut config = Encoder::default();
+    // LPC gives much smaller FLAC payloads on trimmed active regions while remaining fast in release builds.
+    config.subframe_coding.use_lpc = true;
+    let config = config.into_verified().map_err(|(_, err)| err)?;
+
+    let mono = is_mono_slice(buf, start, end);
+    let channels = if mono { 1 } else { 2 };
+    let pcm: Vec<i32> = if mono {
+        buf.left[start..end]
+            .iter()
+            .map(|&l| (l * gain * 32768.0).round().clamp(-32768.0, 32767.0) as i32)
+            .collect()
+    } else {
+        buf.left[start..end]
+            .iter()
+            .zip(&buf.right[start..end])
+            .flat_map(|(&l, &r)| [l, r])
+            .map(|x| (x * gain * 32768.0).round().clamp(-32768.0, 32767.0) as i32)
+            .collect()
+    };
+
+    let source = MemSource::from_samples(&pcm, channels, 16, buf.sample_rate as usize);
     drop(pcm);
     let mut stream = flacenc::encode_with_fixed_block_size(&config, source, config.block_size)
         .map_err(|e| anyhow::anyhow!(e.to_string()))?;

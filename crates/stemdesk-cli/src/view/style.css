@@ -12,6 +12,7 @@
   --label: clamp(179px, 14vw, 246px);
   --mono: "Cascadia Mono", Consolas, monospace;
   --c: #78efc6;
+  --rowh: 42px;
 }
 body {
   margin: 0;
@@ -65,8 +66,9 @@ time {
 header,
 .flex,
 .tools,
+.tool-right,
+.zoom,
 .controls,
-.brand,
 .tab,
 .h,
 .metrics {
@@ -77,41 +79,24 @@ header,
   justify-content: space-between;
 }
 header {
-  height: 70px;
-  padding: 0 22px;
-  gap: 22px;
+  height: 64px;
+  padding: 0 20px;
+  gap: 18px;
   flex-shrink: 0;
   background: #171a20;
   border-bottom: 1px solid #30333b;
 }
-.brand {
-  font-size: 19px;
-  font-weight: 650;
-  letter-spacing: -0.6px;
-  gap: 10px;
-}
-.mark {
-  color: var(--a);
-  display: flex;
-  align-items: center;
-  gap: 3px;
-}
-.mark i {
-  width: 4px;
-  border-radius: 2px;
-  background: currentColor;
-  transform: skew(-9deg);
-}
 .title {
   min-width: 0;
+  max-width: 26vw;
   overflow: hidden;
   white-space: nowrap;
   text-overflow: ellipsis;
-  border-left: 1px solid #393d45;
-  padding-left: 21px;
   font-size: 17px;
-  line-height: 20px;
-  font-weight: 600;
+  line-height: 22px;
+  font-weight: 650;
+  letter-spacing: -0.2px;
+  color: var(--fg);
 }
 .controls {
   gap: 6px;
@@ -168,8 +153,6 @@ time {
   display: flex;
   align-items: center;
   gap: 6px;
-}
-#ear {
   color: var(--a);
   font-size: 12px;
   padding: 7px 9px;
@@ -187,24 +170,48 @@ main {
   min-width: 0;
 }
 .tools {
-  height: 54px;
-  padding: 0 17px;
+  height: 50px;
+  padding: 0 16px;
   flex-shrink: 0;
-  gap: 16px;
+  gap: 12px;
   border-bottom: 1px solid var(--line);
   background: #14171d;
 }
 .tools b {
   font-size: 15px;
   font-weight: 600;
+  white-space: nowrap;
 }
 .tools small {
-  margin-left: 9px;
+  margin-left: 8px;
   font-size: 12px;
   font-weight: 400;
 }
-.tabs {
+.tool-right {
   margin-left: auto;
+  gap: 8px;
+  min-width: 0;
+}
+.zoom {
+  background: #0b0d11;
+  padding: 3px;
+  border-radius: 7px;
+  gap: 2px;
+}
+.zoom button {
+  font-size: 12px;
+  color: var(--mut);
+  padding: 4px 8px;
+  min-width: 26px;
+  height: 26px;
+  white-space: nowrap;
+}
+.zoom #zfit,
+.zoom #vzreset {
+  min-width: 48px;
+  color: #d6dce8;
+}
+.tabs {
   display: flex;
   gap: 2px;
   background: #0b0d11;
@@ -212,19 +219,29 @@ main {
   border-radius: 7px;
 }
 .tabs button,
-#expand {
+#expand,
+#follow {
   font-size: 12px;
   color: var(--mut);
-  padding: 5px 10px;
+  padding: 5px 9px;
   white-space: nowrap;
 }
-.tabs .on {
+.height-tabs button {
+  padding: 4px 8px;
+  min-width: 28px;
+}
+.tabs .on,
+#follow.on {
   background: #2d333e;
   color: #fff;
   box-shadow: 0 1px 4px #0003;
 }
+#follow.on {
+  color: var(--a);
+  background: #1a2d2b;
+}
 #expand {
-  padding-right: 3px;
+  padding-right: 4px;
 }
 #timeline {
   position: relative;
@@ -233,6 +250,14 @@ main {
   flex: 1;
   flex-direction: column;
   --pos: 0%;
+  --mpos: 0%;
+}
+#zoomed {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  flex: 1;
 }
 .row {
   display: grid;
@@ -267,7 +292,7 @@ main {
   display: flex;
 }
 #master {
-  height: 78px;
+  height: 74px;
 }
 #master .name {
   background: #191d24;
@@ -278,6 +303,63 @@ main {
 }
 #master .lane {
   background: #12161c;
+  overflow: hidden;
+}
+#viewport {
+  position: absolute;
+  top: 2px;
+  bottom: 2px;
+  left: 0;
+  width: 100%;
+  background: #78efc618;
+  border: 1px solid #78efc688;
+  border-radius: 3px;
+  cursor: grab;
+  z-index: 2;
+  box-shadow: 0 0 0 9999px #06080c88;
+}
+#viewport.full {
+  background: transparent;
+  border-color: transparent;
+  box-shadow: none;
+  pointer-events: none;
+}
+#viewport:active {
+  cursor: grabbing;
+}
+#viewport .handle {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 8px;
+  cursor: ew-resize;
+}
+#viewport .handle.l {
+  left: -4px;
+}
+#viewport .handle.r {
+  right: -4px;
+}
+#viewport .handle:after {
+  content: "";
+  position: absolute;
+  top: 26%;
+  bottom: 26%;
+  left: 3px;
+  width: 2px;
+  border-radius: 1px;
+  background: #78efc6cc;
+}
+#mhead {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: var(--mpos);
+  width: 1px;
+  background: #e9fff8;
+  box-shadow: 0 0 5px #000a;
+  pointer-events: none;
+  z-index: 3;
 }
 #scale {
   height: 44px;
@@ -288,6 +370,7 @@ main {
   position: relative;
   flex-direction: column;
   cursor: crosshair;
+  overflow: hidden;
 }
 .marks,
 .numbers {
@@ -304,28 +387,41 @@ main {
   align-items: center;
   color: #b5cbd7;
   font-size: 11px;
-  padding-left: 8px;
+  padding-left: 7px;
   background: #25313c;
   border-left: 2px solid #829bae;
   overflow: hidden;
   white-space: nowrap;
+  text-overflow: ellipsis;
+  cursor: pointer;
+  user-select: none;
 }
-.marks span:nth-child(2) {
-  background: #2d2b40;
+.marks span:hover {
+  filter: brightness(1.18);
+}
+.marks span:nth-child(even) {
+  background: #2b2a3e;
   color: #c9c4ee;
   border-color: #9084c0;
 }
-.marks span:last-child {
+.marks span.tail-sec {
   background: #252831;
   color: #b3b6c2;
   border-color: #6c727f;
 }
 .numbers span {
   position: absolute;
-  padding: 4px 0 0 7px;
+  padding: 4px 0 0 6px;
   border-left: 1px solid #414753;
   font: 11px var(--mono);
   color: #bdc4d0;
+  white-space: nowrap;
+  pointer-events: none;
+}
+.numbers span.sub {
+  color: #7c8597;
+  border-left-color: #2f3440;
+  font-size: 10px;
 }
 #rows {
   flex: 1;
@@ -346,8 +442,8 @@ main {
   background: color-mix(in srgb, var(--c) 3%, var(--bg));
 }
 .group.open {
-  min-height: 38px;
-  height: 38px;
+  min-height: 34px;
+  height: 34px;
   flex: none;
 }
 .open .name small {
@@ -357,9 +453,37 @@ main {
   transform: rotate(90deg);
 }
 .tr {
-  min-height: 36px;
-  max-height: 115px;
-  flex: 1 0 36px;
+  position: relative;
+  height: var(--h, var(--rowh));
+  min-height: var(--h, var(--rowh));
+  flex: none;
+}
+.tr .resize-handle {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: -3px;
+  height: 6px;
+  cursor: ns-resize;
+  z-index: 3;
+}
+.tr .resize-handle:hover {
+  background: color-mix(in srgb, var(--c) 45%, transparent);
+}
+.tr .focus-btn {
+  color: #7d8595;
+  min-width: 21px;
+  height: 22px;
+  font-size: 12px;
+  opacity: 0.65;
+}
+.tr:hover .focus-btn,
+.tr.focused .focus-btn {
+  opacity: 1;
+}
+.tr.focused .focus-btn {
+  color: var(--c);
+  background: color-mix(in srgb, var(--c) 16%, transparent);
 }
 .tr .name {
   padding: 0 10px 0 16px;
@@ -412,7 +536,8 @@ main {
   position: absolute;
   inset: 0 0 0 var(--label);
   pointer-events: none;
-  z-index: 2;
+  z-index: 4;
+  overflow: hidden;
 }
 #head i {
   position: absolute;
@@ -431,11 +556,14 @@ main {
   border-left: 5.5px solid transparent;
   border-right: 5.5px solid transparent;
 }
+#head.off i {
+  display: none;
+}
 #bus {
   display: flex;
   overflow-x: auto;
   scrollbar-width: thin;
-  height: 50px;
+  height: 48px;
   border-top: 1px solid #323640;
   background: #15181e;
   align-items: center;
@@ -474,7 +602,7 @@ aside {
 }
 .asideTop {
   padding: 0 18px;
-  height: 54px;
+  height: 50px;
   flex-shrink: 0;
   border-bottom: 1px solid var(--line);
   font-size: 13px;
@@ -538,29 +666,6 @@ aside {
 #route button {
   color: #ebedf3;
   font-weight: 550;
-}
-#hit {
-  height: 80px;
-  position: relative;
-  background: #101217;
-  border-radius: 6px;
-  overflow: hidden;
-}
-#hit canvas {
-  position: absolute;
-  inset: 0;
-  width: 100%;
-  height: 100%;
-}
-#hit small {
-  position: absolute;
-  top: 5px;
-  left: 9px;
-  font-size: 10px;
-}
-#hit .mono {
-  left: auto;
-  right: 9px;
 }
 .metrics {
   padding: 13px 0 15px;
@@ -685,10 +790,14 @@ summary:hover {
 .note:hover {
   background: #ffffff09;
 }
-.note.live {
-  background: #ffffff12;
+.note-more {
+  width: 100%;
+  margin-top: 8px;
+  padding: 7px 10px;
+  font-size: 12px;
+  color: var(--mut);
+  background: #1d222c;
 }
-
 #tip {
   pointer-events: none;
   position: fixed;
@@ -706,12 +815,12 @@ summary:hover {
 }
 @media (max-width: 1150px) {
   header {
-    gap: 13px;
+    gap: 12px;
     padding: 0 14px;
   }
-  .brand b,
   .tempo span:nth-child(2),
-  #bus small {
+  #bus small,
+  .vzoom {
     display: none;
   }
   .tools {
@@ -733,20 +842,17 @@ summary:hover {
 }
 @media (max-height: 790px) {
   header {
-    height: 57px;
+    height: 54px;
   }
   .tools,
   .asideTop {
-    height: 45px;
+    height: 44px;
   }
   #master {
-    height: 61px;
+    height: 60px;
   }
   #bus {
     height: 41px;
-  }
-  #hit {
-    height: 66px;
   }
   #summary {
     padding-top: 12px;
@@ -785,7 +891,8 @@ summary:hover {
     z-index: 10;
   }
   .tempo,
-  .tools small {
+  .tools small,
+  #follow {
     display: none;
   }
   .controls {
@@ -793,7 +900,6 @@ summary:hover {
   }
   .title {
     font-size: 15px;
-    padding-left: 10px;
   }
   #position {
     min-width: auto;
@@ -809,7 +915,7 @@ summary:hover {
   }
   .tab {
     position: sticky;
-    top: 70px;
+    top: 64px;
     z-index: 3;
   }
 }
@@ -821,16 +927,14 @@ summary:hover {
     gap: 6px;
     padding: 0 9px;
   }
-  .brand,
   .tools b,
   .tr .name small,
   #bus svg {
     display: none;
   }
   .title {
-    border: 0;
-    padding-left: 0;
     font-size: 13px;
+    max-width: 24vw;
   }
   .controls {
     gap: 2px;
@@ -840,9 +944,6 @@ summary:hover {
   }
   #position {
     margin-left: 3px;
-  }
-  .tabs {
-    margin: 0;
   }
   .tools {
     justify-content: space-between;
@@ -877,25 +978,22 @@ summary:hover {
   #bus button {
     font-size: 11px;
   }
-}
-@media (max-width: 590px) {
-  .group .name small {
-    font-size: 9px;
-    white-space: nowrap;
+  .status {
+    display: flex;
   }
-  .group .name {
-    padding-left: 7px;
-    gap: 0;
+  #ear {
+    padding: 5px;
   }
-  .group .car svg {
-    width: 11px;
+  #ear span {
+    display: none;
   }
-  .group .name {
-    padding-right: 3px;
+  .controls #play {
+    width: 32px;
+    height: 32px;
   }
-}
-
-@media (max-width: 1240px) {
+  .controls button {
+    width: 25px;
+  }
 }
 @media (min-width: 901px) {
   #rows {
@@ -911,7 +1009,6 @@ summary:hover {
     border-radius: 6px;
   }
 }
-
 [hidden] {
   display: none !important;
 }
@@ -955,9 +1052,10 @@ summary {
   background: #522;
   color: white;
   z-index: 12;
+  border-radius: 6px;
 }
 #message:not(:empty) {
-  padding: 8px;
+  padding: 8px 14px;
 }
 .route {
   width: 100%;
@@ -966,29 +1064,4 @@ summary {
   padding: 7px 0;
   overflow-wrap: anywhere;
   text-align: left;
-}
-@media (max-width: 590px) {
-  .status {
-    display: flex;
-  }
-  .title {
-    max-width: 25vw;
-  }
-  #ear {
-    padding: 5px;
-  }
-  #ear span {
-    display: none;
-  }
-  .controls #play {
-    width: 32px;
-    height: 32px;
-  }
-  .controls button {
-    width: 25px;
-  }
-  .tr {
-    height: 44px;
-    flex: none;
-  }
 }

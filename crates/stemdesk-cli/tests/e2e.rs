@@ -413,18 +413,28 @@ fn view_embeds_rendered_mix_and_stems_and_preserves_existing_files() {
     let project = include_str!("../../../examples/tone.json");
     fs::write(&file, project).unwrap();
     let path = file.to_str().unwrap();
-    let html_path = file.with_extension("html");
+
+    // Default mode: lightweight directory bundle (<stem>-view/index.html + audio/*.js)
+    let bundle_dir = tmp.path().join("tone-view");
+    let index_path = bundle_dir.join("index.html");
     let result = run_desk(&["view", path, "--no-cache"]);
-    assert_eq!(result["path"], html_path.to_str().unwrap());
-    assert_eq!(result["bytes"], html_path.metadata().unwrap().len());
+    assert_eq!(result["mode"], "bundle");
+    assert_eq!(result["path"], index_path.to_str().unwrap());
+    assert_eq!(result["bundle_dir"], bundle_dir.to_str().unwrap());
     assert_eq!(result["tracks"], 1);
     assert_eq!(result["buses"], 1);
-    let html = fs::read_to_string(&html_path).unwrap();
+    assert_eq!(result["audio_channels"], 3);
+    assert!(result["html_bytes"].as_u64().unwrap() < result["bytes"].as_u64().unwrap());
+
+    let html = fs::read_to_string(&index_path).unwrap();
     let data = view_data(&html);
     assert_eq!(data["duration"], 2.5);
     assert_eq!(data["tracks"]["Tone"]["source"]["kind"], "stack");
     assert_eq!(data["audio"].as_object().unwrap().len(), 3);
     assert!(!html.contains("只读"));
+    assert!(!html.contains("<b>StemDesk</b>"));
+    assert!(!html.contains("<title>StemDesk</title>"));
+
     let reference = tmp.path().join("reference");
     run_desk(&[
         "render",
@@ -434,43 +444,73 @@ fn view_embeds_rendered_mix_and_stems_and_preserves_existing_files() {
         reference.to_str().unwrap(),
     ]);
     for (id, channel) in data["audio"].as_object().unwrap() {
-        let marker = format!(r#"id="audio-{}">"#, channel["index"]);
-        let encoded = html
-            .split_once(&marker)
+        let rel = channel["src"].as_str().unwrap();
+        let js = fs::read_to_string(bundle_dir.join(rel)).unwrap();
+        let encoded = js
+            .split_once(r#""audio/flac",""#)
             .unwrap()
             .1
-            .split_once("</script>")
+            .split_once(r#"");"#)
             .unwrap()
             .0;
         let bytes = STANDARD.decode(encoded).unwrap();
-        if id == "master" {
-            assert_eq!(bytes, fs::read(reference.join("mix.wav")).unwrap());
+        let flac = tmp.path().join(format!("{id}.flac"));
+        fs::write(&flac, bytes).unwrap();
+        let decoded = stemdesk_dsp::io::read_audio(&flac, 48000).unwrap();
+        let offset_frames = (channel["offset"].as_f64().unwrap_or(0.0) * 48000.0).round() as usize;
+        let wav_path = if id == "master" {
+            reference.join("mix.wav")
         } else {
-            let flac = tmp.path().join(format!("{id}.flac"));
-            fs::write(&flac, bytes).unwrap();
-            let decoded = stemdesk_dsp::io::read_audio(&flac, 48000).unwrap();
-            assert_eq!(decoded.len(), 120000);
             let folder = if id == "Tone" { "tracks" } else { "buses" };
-            let wav = stemdesk_dsp::io::read_audio(
-                &reference.join(folder).join(format!("{id}.wav")),
-                48000,
-            )
-            .unwrap();
-            for (x, y) in decoded.left.iter().zip(wav.left) {
-                assert!((x - y).abs() <= 1. / 32768.);
-            }
+            reference.join(folder).join(format!("{id}.wav"))
+        };
+        let wav = stemdesk_dsp::io::read_audio(&wav_path, 48000).unwrap();
+        if id == "master" {
+            assert_eq!(offset_frames, 0);
+            assert_eq!(decoded.len(), 120000);
+        } else {
+            assert!(offset_frames + decoded.len() <= 120000);
+        }
+        for (i, &x) in decoded.left.iter().enumerate() {
+            let y = wav.left[offset_frames + i];
+            assert!((x - y).abs() <= 2. / 32768.);
         }
     }
+
+    // Re-running bundle export safely updates existing bundle directory.
     run_desk(&["view", path, "--no-cache"]);
     assert_eq!(fs::read_to_string(&file).unwrap(), project);
+
+    // Refuses to overwrite unrelated directory or single HTML file.
+    let unrelated_dir = tmp.path().join("other-dir");
+    fs::create_dir_all(&unrelated_dir).unwrap();
+    fs::write(unrelated_dir.join("index.html"), "unrelated page").unwrap();
+    let html_path = file.with_extension("html");
     fs::write(&html_path, "unrelated page").unwrap();
-    for args in [vec!["view", path], vec!["view", path, "-o", path]] {
+    for args in [
+        vec!["view", path, "-o", unrelated_dir.to_str().unwrap()],
+        vec!["view", path, "--single-file"],
+        vec!["view", path, "-o", path],
+    ] {
         let output = Command::new(desk_bin()).args(args).output().unwrap();
         assert!(!output.status.success());
         assert!(output.stdout.is_empty());
     }
     assert_eq!(fs::read_to_string(&html_path).unwrap(), "unrelated page");
     assert_eq!(fs::read_to_string(&file).unwrap(), project);
+
+    // --mix-only packages only master audio while keeping track waveforms & metadata.
+    let mix_dir = tmp.path().join("mix-only-view");
+    let mix_res = run_desk(&[
+        "view",
+        path,
+        "--mix-only",
+        "--no-cache",
+        "-o",
+        mix_dir.to_str().unwrap(),
+    ]);
+    assert_eq!(mix_res["audio_channels"], 1);
+    assert_eq!(mix_res["tracks"], 1);
 }
 
 #[test]

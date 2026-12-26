@@ -548,11 +548,11 @@ fn migrate_checks_equivalence_and_view_filters_audition_channels() {
     assert_eq!(v2["buses"]["Room"]["fx"][0]["mode"], "conv");
     invoke(d, &["migrate", "tone.json", "-o", "tone.json"], "", 1);
     assert_eq!(fs::read_to_string(d.join("tone.json")).unwrap(), raw);
-    let subset = run(d, &["view", "v2.json", "--only", "Tone"]);
+    let subset = run(d, &["view", "v2.json", "--only", "Tone", "--single-file"]);
     assert_eq!(subset["buses"], 0);
+    assert_eq!(subset["audio_channels"], 2);
     let html = fs::read_to_string(d.join("v2.html")).unwrap();
-    assert_eq!(html.matches("type=\"audio/flac\"").count(), 1);
-    assert_eq!(html.matches("type=\"audio/wav\"").count(), 1);
+    assert_eq!(html.matches("type=\"audio/flac\"").count(), 2);
     invoke(d, &["view", "v2.json", "--only", "absent"], "", 1);
 }
 

@@ -127,10 +127,16 @@ enum Command {
     /// Render an offline, interactive HTML view of a project and its stems
     View {
         file: PathBuf,
-        /// Embed only these comma-separated audition channels plus the full master
+        /// Embed/package only these comma-separated audition channels plus the full master
         #[arg(long, value_delimiter = ',')]
         only: Vec<String>,
-        /// Defaults to the project path with an .html extension
+        /// Package only the master mix audio (still shows full arrangement & waveforms)
+        #[arg(long, conflicts_with = "only")]
+        mix_only: bool,
+        /// Write a single self-contained .html file instead of a lightweight directory bundle
+        #[arg(long)]
+        single_file: bool,
+        /// Output directory (default: <stem>-view) or .html path (implies --single-file)
         #[arg(short, long)]
         out: Option<PathBuf>,
         /// Skip cache reads, writes and eviction
@@ -543,11 +549,22 @@ fn dispatch(cli: Cli) -> Result<Value> {
         Command::View {
             file,
             only,
+            mix_only,
+            single_file,
             out,
             no_cache,
             cache_mib,
             clap_paths,
-        } => view::export(file, out, no_cache, cache_mib, clap_paths, only),
+        } => view::export(view::ExportOptions {
+            file,
+            out,
+            no_cache,
+            cache_mib,
+            clap_paths,
+            only,
+            mix_only,
+            single_file,
+        }),
         Command::Check { file } => {
             let path = fs::canonicalize(&file).unwrap_or(file);
             let (doc, ir) = compile_and_validate(&path)?;

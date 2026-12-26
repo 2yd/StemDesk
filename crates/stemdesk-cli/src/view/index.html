@@ -1,11 +1,4 @@
 <header>
-  <div class="brand">
-    <div class="mark">
-      <i style="height: 12px"></i><i style="height: 24px"></i><i style="height: 17px"></i
-      ><i style="height: 28px"></i><i style="height: 10px"></i>
-    </div>
-    <b>StemDesk</b>
-  </div>
   <div class="title"></div>
   <div class="controls">
     <button id="home" title="回到开头 (Home)"></button
@@ -23,20 +16,35 @@
   <section class="arrange">
     <div class="tools">
       <b>编排 <small></small></b>
-      <div class="tabs"><button id="notes">音符</button><button id="waves">波形</button></div>
-      <button id="expand"></button>
+      <div class="tool-right">
+        <div class="zoom" title="横向时间缩放 (Ctrl+滚轮 / - / + / 0)">
+          <button id="zout" title="时间缩小 (-)">−</button
+          ><button id="zfit" class="mono" title="适应全曲 (0)">100%</button
+          ><button id="zin" title="时间放大 (+)">+</button>
+        </div>
+        <div class="zoom vzoom" title="竖向轨高缩放 (Alt+滚轮 / [ / ])，也可拖轨底边或双击轨名单独放大">
+          <button id="vzout" title="降低轨高 ([)">↕−</button
+          ><button id="vzreset" class="mono" title="重置所有轨高">42px</button
+          ><button id="vzin" title="增高轨高 (])">↕+</button>
+        </div>
+        <button id="follow" class="on" title="播放时自动跟随视口 (F)">跟随</button>
+        <div class="tabs"><button id="notes">音符</button><button id="waves">波形</button></div>
+        <button id="expand"></button>
+      </div>
     </div>
     <div id="timeline">
       <div id="master" class="row"></div>
-      <div id="scale" class="row">
-        <div class="name"><small>小节</small></div>
-        <div class="ruler">
-          <div class="marks"></div>
-          <div class="numbers"></div>
+      <div id="zoomed">
+        <div id="scale" class="row">
+          <div class="name"><small>小节</small></div>
+          <div class="ruler">
+            <div class="marks"></div>
+            <div class="numbers"></div>
+          </div>
         </div>
+        <div id="rows"></div>
+        <div id="head"><i></i></div>
       </div>
-      <div id="rows"></div>
-      <div id="head"><i></i></div>
     </div>
     <div id="bus"><div class="name">输出</div></div>
   </section>
