@@ -203,6 +203,21 @@ pub fn transact(
     tag: &str,
     change: impl FnOnce(&str) -> Result<(String, Value)>,
 ) -> Result<Value> {
+    transact_checked(path, expected, tag, change, |_, _, _, _| Ok(()))
+}
+
+pub fn transact_checked(
+    path: &Path,
+    expected: Option<&str>,
+    tag: &str,
+    change: impl FnOnce(&str) -> Result<(String, Value)>,
+    before_commit: impl FnOnce(
+        &str,
+        &stemdesk_schema::ProjectDocument,
+        &stemdesk_schema::CanonicalProject,
+        &mut Value,
+    ) -> Result<()>,
+) -> Result<Value> {
     let _lock = lock_project(path)?;
     let old = fs::read_to_string(path)?;
     let rev = revision(&old);
@@ -217,12 +232,20 @@ pub fn transact(
     }
     let (next, mut result) = change(&old)?;
     let doc = parse_project(&next)?;
-    compile_project(
+    let ir = compile_project(
         &doc,
         path.parent().unwrap_or(Path::new(".")),
         Some(&DefaultAssetValidator),
     )?;
+    before_commit(&old, &doc, &ir, &mut result)?;
     if next != old {
+        if fs::read_to_string(path)? != old {
+            bail!(failure(
+                "REV_CONFLICT",
+                json!({"expected":rev}),
+                "Project changed during the operation"
+            ))
+        }
         let backup = save_snapshot(path, &old, tag)?;
         replace_project(path, &next)?;
         result["backup"] = json!(backup);
@@ -255,30 +278,41 @@ pub fn run_set(path: &Path, key: &str, value: &str, expected: Option<&str>) -> R
 }
 
 pub fn run_edit(path: &Path, ops: &str, expected: Option<&str>) -> Result<Value> {
-    let values: BTreeMap<String, Value> = serde_json::from_str(ops)?;
+    let values = serde_json::from_str(ops)?;
+    transact(path, expected, "before_edit", |text| {
+        Ok((
+            edited_text(text, &values)?,
+            json!({"operations":values.len()}),
+        ))
+    })
+}
+
+pub type Assignments = BTreeMap<String, Value>;
+
+pub fn edited_text(text: &str, values: &Assignments) -> Result<String> {
     if values.is_empty() {
         bail!("Expected at least one dot-path assignment")
     }
-    edit(path, expected, "before_edit", |root| {
-        let mut plan = Vec::with_capacity(values.len());
-        for (key, value) in &values {
-            plan.push((resolve(root, key, true)?, key, value));
+    let original: Value = serde_json::from_str(text)?;
+    let mut root = original.clone();
+    let mut plan = Vec::with_capacity(values.len());
+    for (key, value) in values {
+        plan.push((resolve(&root, key, true)?, key, value));
+    }
+    plan.sort_by(|a, b| a.0.parts.cmp(&b.0.parts));
+    for pair in plan.windows(2) {
+        if pair[1].0.parts.starts_with(&pair[0].0.parts) {
+            bail!(failure(
+                "OVERLAPPING_PATHS",
+                json!({"path":pair[1].1,"other":pair[0].1}),
+                "Conflicting assignments"
+            ))
         }
-        plan.sort_by(|a, b| a.0.parts.cmp(&b.0.parts));
-        for pair in plan.windows(2) {
-            if pair[1].0.parts.starts_with(&pair[0].0.parts) {
-                bail!(failure(
-                    "OVERLAPPING_PATHS",
-                    json!({"path":pair[1].1,"other":pair[0].1}),
-                    "Conflicting assignments"
-                ))
-            }
-        }
-        for (target, _, value) in plan {
-            target.assign(root, value.clone());
-        }
-        Ok(json!({"operations":values.len()}))
-    })
+    }
+    for (target, _, value) in plan {
+        target.assign(&mut root, value.clone());
+    }
+    rewrite(text, &original, &root)
 }
 
 pub fn run_patch(path: &Path, ops: &str, merge: bool, expected: Option<&str>) -> Result<Value> {

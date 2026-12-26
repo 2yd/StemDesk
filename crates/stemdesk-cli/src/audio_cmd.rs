@@ -233,75 +233,92 @@ pub fn run_ref_diff(mix_path: &Path, ref_path: &Path) -> Result<Value> {
 }
 
 pub fn run_ab(a_path: &Path, b_path: &Path, dest: &Path) -> Result<AbResult> {
-    if dest.exists() {
-        bail!("A/B output exists: {}", dest.display());
-    }
-    let mut a = read_audio(a_path, DEFAULT_SAMPLE_RATE)?;
-    let mut b = read_audio(b_path, DEFAULT_SAMPLE_RATE)?;
-    if a.len() != b.len() {
-        bail!(
-            "A/B requires equal lengths ({} vs {} frames)",
-            a.len(),
-            b.len()
-        );
-    }
-    let la =
-        loudness_integrated(&a).ok_or_else(|| anyhow::anyhow!("Cannot match silence (input A)"))?;
-    let lb =
-        loudness_integrated(&b).ok_or_else(|| anyhow::anyhow!("Cannot match silence (input B)"))?;
-    let target = la.min(lb);
-    let ga = db_to_amp(target - la);
-    let gb = db_to_amp(target - lb);
-    for s in a.left.iter_mut().chain(a.right.iter_mut()) {
-        *s *= ga;
-    }
-    for s in b.left.iter_mut().chain(b.right.iter_mut()) {
-        *s *= gb;
+    AbReference::load(a_path)?.write_pair(b_path, dest)
+}
+
+pub struct AbReference {
+    audio: StereoBuffer,
+    loudness: f64,
+}
+
+impl AbReference {
+    pub fn load(a_path: &Path) -> Result<Self> {
+        let audio = read_audio(a_path, DEFAULT_SAMPLE_RATE)?;
+        let loudness = loudness_integrated(&audio)
+            .ok_or_else(|| anyhow::anyhow!("Cannot match silence (input A)"))?;
+        Ok(Self { audio, loudness })
     }
 
-    let pause = (DEFAULT_SAMPLE_RATE / 2) as usize;
-    let total = a.len() + pause + b.len();
-    let mut left = Vec::with_capacity(total);
-    let mut right = Vec::with_capacity(total);
-    left.extend_from_slice(&a.left);
-    left.resize(a.len() + pause, 0.0);
-    left.extend_from_slice(&b.left);
-    right.extend_from_slice(&a.right);
-    right.resize(a.len() + pause, 0.0);
-    right.extend_from_slice(&b.right);
-
-    let mut both = StereoBuffer::from_vecs(left, right, DEFAULT_SAMPLE_RATE);
-    let (tp, _) = true_peak_linear(&both);
-    let guard = if tp > 0.0 {
-        (db_to_amp(-1.0) / tp).min(1.0)
-    } else {
-        1.0
-    };
-    if guard < 1.0 {
-        for s in both.left.iter_mut().chain(both.right.iter_mut()) {
-            *s *= guard;
+    pub fn write_pair(&self, b_path: &Path, dest: &Path) -> Result<AbResult> {
+        if dest.exists() {
+            bail!("A/B output exists: {}", dest.display());
         }
+        let mut a = self.audio.clone();
+        let mut b = read_audio(b_path, DEFAULT_SAMPLE_RATE)?;
+        if a.len() != b.len() {
+            bail!(
+                "A/B requires equal lengths ({} vs {} frames)",
+                a.len(),
+                b.len()
+            );
+        }
+        let la = self.loudness;
+        let lb = loudness_integrated(&b)
+            .ok_or_else(|| anyhow::anyhow!("Cannot match silence (input B)"))?;
+        let target = la.min(lb);
+        let ga = db_to_amp(target - la);
+        let gb = db_to_amp(target - lb);
         for s in a.left.iter_mut().chain(a.right.iter_mut()) {
-            *s *= guard;
+            *s *= ga;
         }
         for s in b.left.iter_mut().chain(b.right.iter_mut()) {
-            *s *= guard;
+            *s *= gb;
         }
-    }
 
-    if let Some(parent) = dest.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent)?;
-    }
-    write_wav_pcm24(dest, &both, DitherMode::Tpdf)?;
+        let pause = (DEFAULT_SAMPLE_RATE / 2) as usize;
+        let total = a.len() + pause + b.len();
+        let mut left = Vec::with_capacity(total);
+        let mut right = Vec::with_capacity(total);
+        left.extend_from_slice(&a.left);
+        left.resize(a.len() + pause, 0.0);
+        left.extend_from_slice(&b.left);
+        right.extend_from_slice(&a.right);
+        right.resize(a.len() + pause, 0.0);
+        right.extend_from_slice(&b.right);
 
-    Ok(AbResult {
-        path: dest.display().to_string(),
-        a_lufs: loudness_integrated(&a),
-        b_lufs: loudness_integrated(&b),
-        b_start: (a.len() as f64) / (DEFAULT_SAMPLE_RATE as f64) + 0.5,
-    })
+        let mut both = StereoBuffer::from_vecs(left, right, DEFAULT_SAMPLE_RATE);
+        let (tp, _) = true_peak_linear(&both);
+        let guard = if tp > 0.0 {
+            (db_to_amp(-1.0) / tp).min(1.0)
+        } else {
+            1.0
+        };
+        if guard < 1.0 {
+            for s in both.left.iter_mut().chain(both.right.iter_mut()) {
+                *s *= guard;
+            }
+            for s in a.left.iter_mut().chain(a.right.iter_mut()) {
+                *s *= guard;
+            }
+            for s in b.left.iter_mut().chain(b.right.iter_mut()) {
+                *s *= guard;
+            }
+        }
+
+        if let Some(parent) = dest.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent)?;
+        }
+        write_wav_pcm24(dest, &both, DitherMode::Tpdf)?;
+
+        Ok(AbResult {
+            path: dest.display().to_string(),
+            a_lufs: loudness_integrated(&a),
+            b_lufs: loudness_integrated(&b),
+            b_start: (a.len() as f64) / (DEFAULT_SAMPLE_RATE as f64) + 0.5,
+        })
+    }
 }
 
 pub fn run_plugin_list(extra_paths: &[PathBuf]) -> Result<Value> {

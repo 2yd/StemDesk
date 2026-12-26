@@ -14,7 +14,7 @@ use stemdesk_schema::{
 use crate::EngineError;
 use crate::cache::CacheStore;
 use crate::dag::compile_dag;
-use crate::executor::execute_dag;
+use crate::executor::{BatchReuse, execute_with_reuse};
 
 static STAGE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -127,6 +127,16 @@ pub fn render_project(
     ir: &CanonicalProject,
     opts: &RenderOptions,
 ) -> Result<RenderReport, EngineError> {
+    render_with_reuse(project_path, doc, ir, opts, &mut BatchReuse::default())
+}
+
+pub fn render_with_reuse(
+    project_path: &Path,
+    doc: &ProjectDocument,
+    ir: &CanonicalProject,
+    opts: &RenderOptions,
+    reuse: &mut BatchReuse,
+) -> Result<RenderReport, EngineError> {
     if opts.output_dir.exists() {
         return Err(EngineError::Message(format!(
             "Choose a new output directory: {}",
@@ -145,7 +155,7 @@ pub fn render_project(
         .unwrap_or_else(|| project_base.join(".stemdesk-cache"));
     let cache = CacheStore::with_budget(cache_root, opts.use_cache, opts.cache_mib);
 
-    let exec = execute_dag(ir, &dag, opts, &cache);
+    let exec = execute_with_reuse(ir, &dag, opts, &cache, reuse);
     let finish_start = std::time::Instant::now();
     let maintenance = cache.enforce_limit();
     let exec = exec?;

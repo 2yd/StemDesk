@@ -1,7 +1,9 @@
 mod audio_cmd;
+mod delta;
 mod diagnostic;
 mod guide;
 mod history;
+mod iteration;
 mod migrate;
 mod mutate;
 mod query;
@@ -71,6 +73,10 @@ impl From<CliDither> for DitherMode {
 
 #[derive(Debug, Subcommand)]
 enum Command {
+    /// Edit and preview in one call. Commit the project only after a successful render
+    Iterate(iteration::Iterate),
+    /// Compare independent edit sets with one unchanged baseline, producing matched WAV pairs
+    BatchAb(iteration::Batch),
     /// Start here for a compact, offline workflow
     Guide,
     /// List valid names without expanding any definitions
@@ -148,6 +154,9 @@ enum Command {
     /// Inspect a saved render summary or one channel / effect
     Report {
         file: PathBuf,
+        /// Only changes from another take directory or report.json
+        #[arg(long, conflicts_with = "timing")]
+        compare: Option<PathBuf>,
         /// Return just stage timings, range and cache counters
         #[arg(long, conflicts_with = "track")]
         timing: bool,
@@ -393,6 +402,43 @@ enum PluginCommand {
     },
 }
 
+fn select_range(
+    ir: &stemdesk_schema::CanonicalProject,
+    bars: Option<&str>,
+    section: Option<&str>,
+    focus: Option<&str>,
+) -> Result<Option<BarRange>> {
+    let bar_range = if let Some(b_spec) = bars {
+        Some(parse_bar_range(b_spec, ir.total_bars)?)
+    } else if let Some(sec_name) = section {
+        let sec = ir.find_section(sec_name).ok_or_else(|| {
+            anyhow::anyhow!(
+                "Unknown section {sec_name:?}; available: {:?}",
+                ir.sections.iter().map(|s| &s.name).collect::<Vec<_>>()
+            )
+        })?;
+        Some(BarRange {
+            start_bar: sec.start_bar,
+            end_bar: sec.end_bar,
+        })
+    } else {
+        None
+    };
+
+    if let Some(name) = focus
+        && name != "master"
+        && !ir.tracks.contains_key(name)
+        && !ir.buses.contains_key(name)
+    {
+        bail!(diagnostic::failure(
+            "TRACK_NOT_FOUND",
+            json!({"track":name}),
+            "Unknown focus channel"
+        ))
+    }
+    Ok(bar_range)
+}
+
 fn split_csv(raw: Option<String>) -> Option<Vec<String>> {
     raw.map(|s| {
         s.split(',')
@@ -432,6 +478,8 @@ fn read_ops(file: &Path) -> Result<String> {
 
 fn dispatch(cli: Cli) -> Result<Value> {
     match cli.command {
+        Command::Iterate(args) => iteration::iterate(args),
+        Command::BatchAb(args) => iteration::batch(args),
         Command::Guide => Ok(guide::guide()),
         Command::List { group } => guide::list(group),
         Command::Describe { name, field } => guide::describe(&name, field.as_deref()),
@@ -449,7 +497,19 @@ fn dispatch(cli: Cli) -> Result<Value> {
             track,
             fx,
             timing,
-        } => query::report(&file, track.as_deref(), fx.as_deref(), timing),
+            compare,
+        } => {
+            if let Some(base) = compare {
+                delta::compare(
+                    &query::load_report(&base)?,
+                    &query::load_report(&file)?,
+                    track.as_deref(),
+                    fx.as_deref(),
+                )
+            } else {
+                query::report(&file, track.as_deref(), fx.as_deref(), timing)
+            }
+        }
         Command::Edit {
             file,
             ops,
@@ -615,34 +675,8 @@ fn dispatch(cli: Cli) -> Result<Value> {
             let path = fs::canonicalize(&file).unwrap_or(file);
             let (doc, ir) = compile_and_validate(&path)?;
 
-            let bar_range = if let Some(b_spec) = bars {
-                Some(parse_bar_range(&b_spec, ir.total_bars)?)
-            } else if let Some(sec_name) = section {
-                let sec = ir.find_section(&sec_name).ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "Unknown section {sec_name:?}; available: {:?}",
-                        ir.sections.iter().map(|s| &s.name).collect::<Vec<_>>()
-                    )
-                })?;
-                Some(BarRange {
-                    start_bar: sec.start_bar,
-                    end_bar: sec.end_bar,
-                })
-            } else {
-                None
-            };
-
-            if let Some(name) = &focus
-                && name != "master"
-                && !ir.tracks.contains_key(name)
-                && !ir.buses.contains_key(name)
-            {
-                bail!(diagnostic::failure(
-                    "TRACK_NOT_FOUND",
-                    json!({"track":name}),
-                    "Unknown focus channel"
-                ))
-            }
+            let bar_range =
+                select_range(&ir, bars.as_deref(), section.as_deref(), focus.as_deref())?;
             let mut opts = RenderOptions::new(out);
             opts.solo = split_csv(solo);
             opts.loop_render = loop_render;

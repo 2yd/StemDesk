@@ -113,12 +113,63 @@ fn preload(
     Ok(bank)
 }
 
+/// Retain only shared, immutable post-FX buffers within one batch. Reuse the
+/// same content keys and pre-fader checks as disk, without copying PCM.
+#[derive(Clone)]
+struct SharedNode {
+    post: Arc<StereoBuffer>,
+    pre: Option<Arc<StereoBuffer>>,
+    telemetry: Vec<ProcessorTelemetry>,
+}
+impl From<LayerBEntry> for SharedNode {
+    fn from(entry: LayerBEntry) -> Self {
+        Self {
+            post: Arc::new(entry.post_fader),
+            pre: entry.pre_fader.map(Arc::new),
+            telemetry: entry.telemetry,
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct BatchReuse {
+    nodes: HashMap<blake3::Hash, SharedNode>,
+    remaining: usize,
+}
+
+impl BatchReuse {
+    pub fn new(bytes: usize) -> Self {
+        Self {
+            remaining: bytes,
+            ..Self::default()
+        }
+    }
+
+    fn remember(&mut self, out: &NodeOutputs) {
+        let (Some(key), Some(post)) = (out.node_key, &out.post_fader) else {
+            return;
+        };
+        let bytes = (post.len() + out.pre_fader.as_ref().map_or(0, |p| p.len())).saturating_mul(16);
+        if bytes <= self.remaining && !self.nodes.contains_key(&key) {
+            self.remaining -= bytes;
+            self.nodes.insert(
+                key,
+                SharedNode {
+                    post: post.clone(),
+                    pre: out.pre_fader.clone(),
+                    telemetry: out.telemetry.clone(),
+                },
+            );
+        }
+    }
+}
+
 struct LevelTask {
     node: NodeId,
     layer_a_key: Option<blake3::Hash>,
     cached_dry: Option<Arc<StereoBuffer>>,
     layer_b_key: Option<blake3::Hash>,
-    cached_node: Option<LayerBEntry>,
+    cached_node: Option<SharedNode>,
     need_fx: bool,
     need_prefader: bool,
     clap_source: Option<(ClapAudioProcessor, Vec<AutomatedClapParam>)>,
@@ -142,6 +193,16 @@ pub fn execute_dag(
     dag: &AudioDag,
     opts: &RenderOptions,
     cache: &CacheStore,
+) -> Result<ExecutionOutput, EngineError> {
+    execute_with_reuse(ir, dag, opts, cache, &mut BatchReuse::default())
+}
+
+pub(crate) fn execute_with_reuse(
+    ir: &CanonicalProject,
+    dag: &AudioDag,
+    opts: &RenderOptions,
+    cache: &CacheStore,
+    reuse: &mut BatchReuse,
 ) -> Result<ExecutionOutput, EngineError> {
     let started_at = std::time::Instant::now();
     let sr = ir.sample_rate;
@@ -268,6 +329,32 @@ pub fn execute_dag(
     let pdc = solve_pdc_with_sr(dag, &latencies, sr);
     let window = compute_render_window(ir, dag, opts, &clap_tails)?;
 
+    // Hash distinct track assets concurrently. CLAP initialization remains
+    // on the main thread. Collect in topological order for stable errors.
+    let keys: Vec<Result<_, EngineError>> = dag
+        .topo_order
+        .par_iter()
+        .filter_map(|node| {
+            let NodeId::Track(id) = node else { return None };
+            let clap_pair = resolved_clap_sources
+                .get(node)
+                .map(|(p, pid)| (p.as_path(), pid.as_str()));
+            Some(
+                compute_source_key(
+                    ir,
+                    block_size,
+                    window.sim_start,
+                    window.render_end,
+                    pdc.node_plan(node).dry_delay,
+                    &ir.tracks[id].source,
+                    clap_pair,
+                )
+                .map(|key| (node.clone(), key)),
+            )
+        })
+        .collect();
+    let source_keys = keys.into_iter().collect::<Result<HashMap<_, _>, _>>()?;
+
     let mut consumer_refs: HashMap<(NodeId, TapKind), usize> = HashMap::new();
     for e in &dag.audio_edges {
         *consumer_refs
@@ -297,32 +384,7 @@ pub fn execute_dag(
                 let need_fx = dag.needs_fx_chain(node);
                 let need_prefader = dag.needs_prefader(node);
 
-                let (layer_a_key, cached_dry) = if let NodeId::Track(id) = node {
-                    let track = &ir.tracks[id];
-                    let clap_pair = resolved_clap_sources
-                        .get(node)
-                        .map(|(p, pid)| (p.as_path(), pid.as_str()));
-                    let key = compute_source_key(
-                        ir,
-                        block_size,
-                        window.sim_start,
-                        window.render_end,
-                        node_pdc.dry_delay,
-                        &track.source,
-                        clap_pair,
-                    )?;
-                    let expected_len = window.sim_len + node_pdc.dry_delay;
-                    // The original audio files already back these seekable buffers.
-                    // Keep hashing their contents for downstream invalidation.
-                    let hit = if matches!(track.source, CanonicalSource::AudioClips { .. }) {
-                        None
-                    } else {
-                        cache.load_layer_a(&key, expected_len, sr).map(Arc::new)
-                    };
-                    (Some(key), hit)
-                } else {
-                    (None, None)
-                };
+                let layer_a_key = source_keys.get(node).copied();
 
                 let (layer_b_key, cached_node) = if need_fx {
                     let mut upstream_keys = Vec::new();
@@ -390,15 +452,42 @@ pub fn execute_dag(
                         clap_fx_list,
                     )?;
                     let expected_len = window.sim_len + node_pdc.postfader_delay;
-                    let hit = cache.load_layer_b(&key, expected_len, sr, need_prefader);
+                    let hit = if cache.is_enabled() {
+                        reuse
+                            .nodes
+                            .get(&key)
+                            .filter(|n| {
+                                n.post.len() == expected_len
+                                    && n.post.sample_rate == sr
+                                    && (!need_prefader || n.pre.is_some())
+                            })
+                            .cloned()
+                            .or_else(|| {
+                                cache
+                                    .load_layer_b(&key, expected_len, sr, need_prefader)
+                                    .map(SharedNode::from)
+                            })
+                    } else {
+                        None
+                    };
                     (Some(key), hit)
                 } else {
                     (None, None)
                 };
 
-                let need_dry_compute = matches!(node, NodeId::Track(_))
-                    && cached_dry.is_none()
+                let needs_source = matches!(node, NodeId::Track(_))
                     && (dag.needs_dry(node) || (need_fx && cached_node.is_none()));
+                let cached_dry = if needs_source
+                    && let (NodeId::Track(id), Some(key)) = (node, layer_a_key)
+                    && !matches!(ir.tracks[id].source, CanonicalSource::AudioClips { .. })
+                {
+                    cache
+                        .load_layer_a(&key, window.sim_len + node_pdc.dry_delay, sr)
+                        .map(Arc::new)
+                } else {
+                    None
+                };
+                let need_dry_compute = needs_source && cached_dry.is_none();
 
                 if need_dry_compute
                     && let NodeId::Track(id) = node
@@ -528,7 +617,10 @@ pub fn execute_dag(
             }
 
             for (node, out) in ok_entries {
-                if !out.telemetry.is_empty() {
+                if cache.is_enabled() && reuse.remaining > 0 {
+                    reuse.remember(&out);
+                }
+                if opts.preview || !out.telemetry.is_empty() {
                     fx_telemetry.insert(node.display_name().to_owned(), out.telemetry.clone());
                 }
                 if !opts.preview && dag.audible_nodes.contains(&node) {
@@ -694,11 +786,7 @@ fn execute_node_task(
         (None, None, Vec::new())
     } else if let Some(hit) = task.cached_node.take() {
         counters.node_hits.fetch_add(1, Ordering::Relaxed);
-        (
-            hit.pre_fader.map(Arc::new),
-            Some(Arc::new(hit.post_fader)),
-            hit.telemetry,
-        )
+        (hit.pre, Some(hit.post), hit.telemetry)
     } else {
         counters.node_misses.fetch_add(1, Ordering::Relaxed);
         let (fx_list, gain, pan) = node_strip_spec(ir, &node);

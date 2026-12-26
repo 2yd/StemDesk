@@ -43,6 +43,18 @@ desk report takes/bass --timing
 
 可用 `desk view song.json --only Lead,Room` 只嵌入指定轨道或总线和完整总混，`--only master` 只保留总混。工程仍按完整路由渲染。用 `-o views/song.html` 指定位置。再次运行会更新已有的 StemDesk 页面，保留其他 HTML 文件。支持 `--no-cache` 和 `--clap-path`。生成时需要工程素材和插件，查看时无需安装 StemDesk。文件内含完整的 24 位总混 WAV 和 16 位 FLAC 试听分轨，大型工程文件会较大。独听如需降低峰值，轨道详情会标出衰减量。
 
+## 快速迭代与批量 A/B
+
+```sh
+desk examples sidechain -o song.json
+desk render song.json --preview -o takes/a
+desk iterate song.json --edit '{"tracks.Pad.fx.pump.depth":6}' --focus Pad --compare takes/a -o takes/b
+desk report takes/b --compare takes/a --track Pad --fx pump
+desk batch-ab song.json --variants '[{"tracks.Pad.fx.pump.depth":4},{"tracks.Pad.fx.pump.release":95}]' --focus Pad -o takes/ab
+```
+
+`iterate` 成功后修改工程并返回可恢复的快照 ID。已有上一版时直接传目录。没有保存上一版时可用 `--compare previous` 临时多渲染一次。批量 A/B 保持原工程不变，生成响度配平的 `v1.wav`、`v2.wav` 等，每份都先播放同一基准。详见[增量报告、缓存和失败处理](docs/iteration.md)。
+
 ## Agent 工作流
 
 先用 `check` 获取全局结构，再用 `get` 查询所需参数。使用 `edit` 一次提交多项修改，验证后再决定是否恢复。以下示例操作临时副本。

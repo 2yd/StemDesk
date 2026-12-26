@@ -47,6 +47,7 @@ pub fn guide() -> Value {
         "discover":"list fx|nodes|instruments|examples|types → describe NAME [FIELD]. Use node.NAME or instrument.NAME for collisions. schema --type TYPE for full syntax.",
         "edit":"get FILE paths... → edit FILE --if-rev REV --ops '{\"tracks.Bass.gain\":-9}' → render to a new directory → report DIR --track Bass. Restore with restore FILE BACKUP.",
         "time":"Format 2. Notes [beat,durationBeats,MIDI,velocity0..1] from beat 0. Bars from 1, end exclusive. Gains dB. Param accepts scalar, [[beat,value],...] or LFO.",
+        "repeat":"iterate FILE --edit JSON --compare DIR -o NEXT. report NEXT --compare DIR for deltas. batch-ab FILE --variants '[{...},{...}]' -o PAIRS leaves FILE unchanged.",
         "cost":"--preview --focus ID. Limit an excerpt with --bars 1..3. Avoid full schema, show --ir and --full unless needed. explain-cache FILE --changed ID."
     })
 }

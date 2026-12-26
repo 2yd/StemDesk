@@ -570,3 +570,222 @@ fn explain_distinguishes_dry_sidechains_from_post_fx() {
         json!(["Air", "Pad", "Pulse", "master"])
     );
 }
+
+#[test]
+fn iterate_commits_only_after_render_and_delta_matches_saved_reports() {
+    let dir = project();
+    let d = dir.path();
+    run(d, &["render", "p.json", "--preview", "-o", "a"]);
+    let old = run(d, &["get", "p.json", "tracks.Bass.gain"]);
+    let rev = old["rev"].as_str().unwrap();
+    let edit = r#"{"tracks.Bass.fx.trim.db":-5}"#;
+    let result = invoke(
+        d,
+        &[
+            "iterate",
+            "p.json",
+            "--file",
+            "-",
+            "--if-rev",
+            rev,
+            "--compare",
+            "a",
+            "--focus",
+            "Bass",
+            "-o",
+            "b",
+        ],
+        edit,
+        0,
+    );
+    assert_ne!(result["rev"], rev);
+    assert_eq!(result["path"], "b/mix.wav");
+    let diff = run(d, &["report", "b", "--compare", "a", "--track", "Bass"]);
+    assert_eq!(diff, result["delta"]);
+    assert_eq!(diff["fx"]["trim"]["output_rms_dbfs"], -4.0);
+    assert!(diff["fx"].get("hp_0").is_none());
+    assert_eq!(run(d, &["report", "a", "--compare", "a"]), json!({}));
+    let stale = invoke(
+        d,
+        &[
+            "iterate", "p.json", "--edit", edit, "--if-rev", rev, "-o", "failed",
+        ],
+        "",
+        1,
+    );
+    assert_eq!(stale["code"], "REV_CONFLICT");
+    assert!(!d.join("failed").exists());
+    run(
+        d,
+        &["restore", "p.json", result["backup"].as_str().unwrap()],
+    );
+    assert_eq!(fs::read_to_string(d.join("p.json")).unwrap(), SAMPLE);
+    let previous = run(
+        d,
+        &[
+            "iterate",
+            "p.json",
+            "--edit",
+            edit,
+            "--preview",
+            "--compare",
+            "previous",
+            "--focus",
+            "Bass",
+            "-o",
+            "c",
+        ],
+    );
+    assert_eq!(previous["delta"], diff);
+    assert_eq!(
+        fs::read(d.join("b/mix.wav")).unwrap(),
+        fs::read(d.join("c/mix.wav")).unwrap()
+    );
+}
+
+#[test]
+fn failed_iteration_preserves_project_and_rejects_incompatible_comparisons() {
+    let dir = project();
+    let d = dir.path();
+    run(d, &["render", "p.json", "--preview", "-o", "base"]);
+    let bad = invoke(
+        d,
+        &[
+            "iterate",
+            "p.json",
+            "--edit",
+            r#"{"bpm":140}"#,
+            "--compare",
+            "base",
+            "-o",
+            "bad",
+        ],
+        "",
+        1,
+    );
+    assert_eq!(bad["code"], "RANGE_MISMATCH");
+    for edit in [
+        r#"{"tracks.Bass.fx.0.hz":900000}"#,
+        r#"{"master.gain":-120,"tracks.Bass.mute":true}"#,
+        r#"{"tracks.Bass.fx":[],"tracks.Bass.fx.trim.db":-2}"#,
+    ] {
+        invoke(
+            d,
+            &["iterate", "p.json", "--edit", edit, "-o", "bad"],
+            "",
+            1,
+        );
+    }
+    assert!(!d.join("bad").exists());
+    assert_eq!(fs::read_to_string(d.join("p.json")).unwrap(), SAMPLE);
+}
+
+#[test]
+fn batch_is_read_only_independent_and_exactly_matches_individual_ab() {
+    let dir = project();
+    let d = dir.path();
+    let variants = r#"[{"tracks.Bass.gain":-3},{"tracks.Bass.fx.trim.db":-6}]"#;
+    let batch = run(
+        d,
+        &[
+            "batch-ab",
+            "p.json",
+            "--variants",
+            variants,
+            "-o",
+            "sweep",
+            "--focus",
+            "Bass",
+        ],
+    );
+    assert_eq!(fs::read_to_string(d.join("p.json")).unwrap(), SAMPLE);
+    assert!(!d.join(".history").exists());
+    assert_eq!(batch["pairs"][1]["ab"], "v2.wav");
+    assert_eq!(
+        run(d, &["get", "sweep/v2/settings.json", "tracks.Bass.gain"])["values"]["tracks.Bass.gain"],
+        -2.0
+    );
+    let fresh = run(d, &["report", "sweep/v2"]);
+    assert_eq!(
+        Path::new(fresh["path"].as_str().unwrap()),
+        Path::new("sweep/v2/mix.wav")
+    );
+    let delta = run(
+        d,
+        &[
+            "report",
+            "sweep/v2",
+            "--compare",
+            "sweep/base",
+            "--track",
+            "Bass",
+            "--fx",
+            "trim",
+        ],
+    );
+    assert_eq!(delta, batch["pairs"][1]["delta"]);
+    run(
+        d,
+        &[
+            "ab",
+            "sweep/base/mix.wav",
+            "sweep/v2/mix.wav",
+            "-o",
+            "pair.wav",
+        ],
+    );
+    assert_eq!(
+        fs::read(d.join("pair.wav")).unwrap(),
+        fs::read(d.join("sweep/v2.wav")).unwrap()
+    );
+    run(
+        d,
+        &[
+            "batch-ab",
+            "p.json",
+            "--variants",
+            variants,
+            "-o",
+            "fresh",
+            "--no-cache",
+        ],
+    );
+    for n in [
+        "v1.wav",
+        "v2.wav",
+        "base/mix.wav",
+        "v1/mix.wav",
+        "v2/mix.wav",
+    ] {
+        assert_eq!(
+            fs::read(d.join("sweep").join(n)).unwrap(),
+            fs::read(d.join("fresh").join(n)).unwrap()
+        );
+    }
+    invoke(
+        d,
+        &["batch-ab", "p.json", "--variants", variants, "-o", "sweep"],
+        "",
+        1,
+    );
+}
+
+#[test]
+fn invalid_variant_does_not_publish_partial_batch() {
+    let dir = project();
+    let d = dir.path();
+    invoke(
+        d,
+        &["batch-ab", "p.json", "--file", "-", "-o", "ab"],
+        r#"[{"tracks.Bass.gain":-6},{"bars":2}]"#,
+        1,
+    );
+    assert!(!d.join("ab").exists());
+    assert_eq!(fs::read_to_string(d.join("p.json")).unwrap(), SAMPLE);
+    assert!(!fs::read_dir(d).unwrap().any(|e| {
+        e.unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".batch-")
+    }));
+}
