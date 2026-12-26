@@ -208,6 +208,18 @@ fn default_phaser_fb() -> Param {
 fn default_phaser_st() -> f64 {
     0.25
 }
+fn default_diffuser_stages() -> u8 {
+    6
+}
+fn default_diffuser_low_hz() -> f64 {
+    180.0
+}
+fn default_diffuser_freq() -> Param {
+    Param::Scalar(1200.0)
+}
+fn default_diffuser_spread() -> Param {
+    Param::Scalar(0.65)
+}
 fn default_clip_knee() -> f64 {
     2.5
 }
@@ -1808,6 +1820,24 @@ pub enum FxSpec {
         feedback: Param,
         #[serde(default = "default_phaser_st")]
         stereo_phase: f64,
+        #[serde(default)]
+        wet: Option<Param>,
+        #[serde(default)]
+        bypass: bool,
+    },
+    Diffuser {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        #[serde(default = "default_diffuser_stages")]
+        stages: u8,
+        #[serde(default = "default_diffuser_low_hz")]
+        low_hz: f64,
+        #[serde(default = "default_diffuser_freq")]
+        freq_hz: Param,
+        #[serde(default = "default_diffuser_spread")]
+        spread: Param,
+        #[serde(default)]
+        haas_ms: f64,
         #[serde(default)]
         wet: Option<Param>,
         #[serde(default)]

@@ -58,6 +58,11 @@ pub fn bounds(kind: &str, name: &str, k: &str) -> &'static str {
         ("fx", "phaser", "max_hz") => "min_hz+10..18000 Hz",
         ("fx", "phaser", "feedback") => "-0.92..0.92",
         ("fx", "phaser", "stereo_phase") => "0..1",
+        ("fx", "diffuser", "stages") => "2..12",
+        ("fx", "diffuser", "low_hz") => "20..4000 Hz",
+        ("fx", "diffuser", "freq_hz") => "120..14000 Hz",
+        ("fx", "diffuser", "spread") => "0..1",
+        ("fx", "diffuser", "haas_ms") => "0..12 ms",
         ("fx", _, "lookahead_ms") => "0..20 ms",
         ("fx", _, "sc_hp_hz" | "hp_hz") => "10..5000 Hz",
         ("fx", _, "low" | "high" | "amount") => "0..3",
@@ -160,6 +165,9 @@ pub fn tip(kind: &str, name: &str) -> &'static str {
         (_, "phaser") => {
             "Multi-stage swept allpass notch filter with feedback and stereo LFO phase offset."
         }
+        (_, "diffuser") => {
+            "Static stereo allpass phase diffuser with LR4 low-band mono protection and optional Haas micro-delay."
+        }
         (_, "fm_osc") => {
             "ratio sets modulator tuning. Automate index for changing brightness, then tame peaks."
         }
@@ -223,6 +231,9 @@ pub fn example(kind: &str, name: &str) -> Option<Value> {
         ("fx", "clipper") => json!({"type":name,"ceiling_db":-1,"drive_db":3}),
         ("fx", "chorus") => json!({"type":name,"rate_hz":0.8,"depth_ms":2.4,"wet":0.4}),
         ("fx", "phaser") => json!({"type":name,"stages":6,"rate_hz":0.5,"wet":0.5}),
+        ("fx", "diffuser") => {
+            json!({"type":name,"stages":6,"low_hz":180,"freq_hz":1200,"spread":0.65})
+        }
         (
             "fx",
             "hp" | "lp" | "bp" | "sweep" | "bell" | "low_shelf" | "high_shelf" | "notch"

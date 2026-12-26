@@ -3756,6 +3756,39 @@ fn lower_v2_fx_list(
                     },
                 )
             }
+            FxSpec::Diffuser {
+                id,
+                stages,
+                low_hz,
+                freq_hz,
+                spread,
+                haas_ms,
+                wet,
+                bypass,
+            } => {
+                if !(2..=12).contains(stages) {
+                    return Err(SchemaError::validation("diffuser.stages must be 2..=12"));
+                }
+                validate_finite_range(*low_hz, 20.0, 4_000.0, "diffuser.low_hz")?;
+                freq_hz.validate(120.0, 14_000.0, "diffuser.freq_hz")?;
+                spread.validate(0.0, 1.0, "diffuser.spread")?;
+                validate_finite_range(*haas_ms, 0.0, 12.0, "diffuser.haas_ms")?;
+                (
+                    "diffuser",
+                    id,
+                    *bypass,
+                    1.0,
+                    wet.as_ref(),
+                    None,
+                    CanonicalFxKind::Diffuser {
+                        stages: *stages,
+                        low_hz: *low_hz,
+                        freq_hz: freq_hz.clone(),
+                        spread: spread.clone(),
+                        haas_ms: *haas_ms,
+                    },
+                )
+            }
             FxSpec::MultibandDrive {
                 id,
                 low_hz,

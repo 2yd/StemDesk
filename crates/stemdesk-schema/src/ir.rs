@@ -378,6 +378,13 @@ pub enum CanonicalFxKind {
         feedback: Param,
         stereo_phase: f64,
     },
+    Diffuser {
+        stages: u8,
+        low_hz: f64,
+        freq_hz: Param,
+        spread: Param,
+        haas_ms: f64,
+    },
     MultibandDrive {
         low_hz: f64,
         high_hz: f64,

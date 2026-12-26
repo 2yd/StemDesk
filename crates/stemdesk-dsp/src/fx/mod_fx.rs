@@ -349,3 +349,216 @@ impl AudioProcessor for PhaserFx {
         }
     }
 }
+
+/// Zero-wobble, mono-safe stereo allpass phase diffuser with LR4 low-band protection
+/// and optional Haas micro-delay on the right high band. Zero latency.
+pub struct DiffuserFx {
+    id: String,
+    stages: usize,
+    low_hz: f64,
+    freq_hz: Param,
+    spread: Param,
+    haas_ms: f64,
+    sr: f64,
+    lp_l1: TptSvf,
+    lp_l2: TptSvf,
+    hp_l1: TptSvf,
+    hp_l2: TptSvf,
+    lp_r1: TptSvf,
+    lp_r2: TptSvf,
+    hp_r1: TptSvf,
+    hp_r2: TptSvf,
+    ap_l: Vec<TptSvf>,
+    ap_r: Vec<TptSvf>,
+    haas_del: FractionalDelayLine,
+    ev_freq: ParamEvaluator,
+    ev_spread: ParamEvaluator,
+    last_freq: f64,
+    last_spread: f64,
+    stats: RmsStats,
+}
+
+impl DiffuserFx {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        id: String,
+        stages: u8,
+        low_hz: f64,
+        freq_hz: Param,
+        spread: Param,
+        haas_ms: f64,
+        sr: u32,
+        max_block_size: usize,
+    ) -> Self {
+        let st = (stages as usize).clamp(2, 12);
+        let max_samps = ((12.0 * (sr as f64)) / 1000.0).ceil() as usize + 16;
+        let mut s = Self {
+            id,
+            stages: st,
+            low_hz: low_hz.clamp(20.0, 4_000.0),
+            freq_hz,
+            spread,
+            haas_ms: haas_ms.clamp(0.0, 12.0),
+            sr: sr as f64,
+            lp_l1: TptSvf::new(),
+            lp_l2: TptSvf::new(),
+            hp_l1: TptSvf::new(),
+            hp_l2: TptSvf::new(),
+            lp_r1: TptSvf::new(),
+            lp_r2: TptSvf::new(),
+            hp_r1: TptSvf::new(),
+            hp_r2: TptSvf::new(),
+            ap_l: vec![TptSvf::new(); st],
+            ap_r: vec![TptSvf::new(); st],
+            haas_del: FractionalDelayLine::new(max_samps),
+            ev_freq: ParamEvaluator::new(max_block_size),
+            ev_spread: ParamEvaluator::new(max_block_size),
+            last_freq: f64::NAN,
+            last_spread: f64::NAN,
+            stats: RmsStats::default(),
+        };
+        s.reset(sr, max_block_size);
+        s
+    }
+
+    fn update_allpass_stages(
+        ap_l: &mut [TptSvf],
+        ap_r: &mut [TptSvf],
+        sr: f64,
+        freq: f64,
+        spread: f64,
+    ) {
+        let stages = ap_l.len();
+        let q = 0.70 + 1.40 * spread;
+        let nyq_lim = 0.45 * sr;
+        for k in 0..stages {
+            let t = if stages > 1 {
+                (k as f64) / ((stages - 1) as f64) * 2.0 - 1.0
+            } else {
+                0.0
+            };
+            let f_base = freq * 2.0_f64.powf(1.5 * t);
+            let sign = if k % 2 == 0 { 1.0 } else { -1.0 };
+            let stagger = 2.0_f64.powf(0.38 * spread * sign);
+            let fl = (f_base / stagger).clamp(40.0, nyq_lim);
+            let fr = (f_base * stagger).clamp(40.0, nyq_lim);
+            ap_l[k].set_params(SvfMode::Allpass, fl, q, 0.0, sr);
+            ap_r[k].set_params(SvfMode::Allpass, fr, q, 0.0, sr);
+        }
+    }
+}
+
+impl AudioProcessor for DiffuserFx {
+    fn reset(&mut self, sample_rate: u32, max_block_size: usize) {
+        self.sr = sample_rate as f64;
+        let q = std::f64::consts::FRAC_1_SQRT_2;
+        for f in [
+            &mut self.lp_l1,
+            &mut self.lp_l2,
+            &mut self.hp_l1,
+            &mut self.hp_l2,
+            &mut self.lp_r1,
+            &mut self.lp_r2,
+            &mut self.hp_r1,
+            &mut self.hp_r2,
+        ] {
+            f.reset();
+        }
+        self.lp_l1
+            .set_params(SvfMode::Lp, self.low_hz, q, 0.0, self.sr);
+        self.lp_l2
+            .set_params(SvfMode::Lp, self.low_hz, q, 0.0, self.sr);
+        self.hp_l1
+            .set_params(SvfMode::Hp, self.low_hz, q, 0.0, self.sr);
+        self.hp_l2
+            .set_params(SvfMode::Hp, self.low_hz, q, 0.0, self.sr);
+        self.lp_r1
+            .set_params(SvfMode::Lp, self.low_hz, q, 0.0, self.sr);
+        self.lp_r2
+            .set_params(SvfMode::Lp, self.low_hz, q, 0.0, self.sr);
+        self.hp_r1
+            .set_params(SvfMode::Hp, self.low_hz, q, 0.0, self.sr);
+        self.hp_r2
+            .set_params(SvfMode::Hp, self.low_hz, q, 0.0, self.sr);
+        for ap in &mut self.ap_l {
+            ap.reset();
+        }
+        for ap in &mut self.ap_r {
+            ap.reset();
+        }
+        let max_samps = ((12.0 * self.sr) / 1000.0).ceil() as usize + 16;
+        self.haas_del = FractionalDelayLine::new(max_samps);
+        self.ev_freq = ParamEvaluator::new(max_block_size);
+        self.ev_spread = ParamEvaluator::new(max_block_size);
+        self.last_freq = f64::NAN;
+        self.last_spread = f64::NAN;
+        self.stats.reset();
+    }
+
+    fn latency_samples(&self) -> usize {
+        0
+    }
+
+    fn process(&mut self, io: &mut StereoBlockMut<'_>, ctx: &ProcessContext<'_>) {
+        let n = ctx.block_len;
+        let freq_b = self
+            .ev_freq
+            .eval_block(&self.freq_hz, ctx, (120.0, 14_000.0));
+        let spread_b = self.ev_spread.eval_block(&self.spread, ctx, (0.0, 1.0));
+        let haas_samps = self.haas_ms * self.sr * 0.001;
+
+        for i in 0..n {
+            let il = io.left[i];
+            let ir = io.right[i];
+            self.stats.record_in(il, ir);
+
+            let freq = freq_b.at(i);
+            let spread = spread_b.at(i);
+            if !self.last_freq.is_finite()
+                || (freq - self.last_freq).abs() > 1e-6
+                || (spread - self.last_spread).abs() > 1e-6
+            {
+                Self::update_allpass_stages(&mut self.ap_l, &mut self.ap_r, self.sr, freq, spread);
+                self.last_freq = freq;
+                self.last_spread = spread;
+            }
+
+            let lo_l = self.lp_l2.process(self.lp_l1.process(il));
+            let mut hi_l = self.hp_l2.process(self.hp_l1.process(il));
+            let lo_r = self.lp_r2.process(self.lp_r1.process(ir));
+            let mut hi_r = self.hp_r2.process(self.hp_r1.process(ir));
+
+            for k in 0..self.stages {
+                hi_l = self.ap_l[k].process(hi_l);
+                hi_r = self.ap_r[k].process(hi_r);
+            }
+
+            if haas_samps > 1e-6 {
+                self.haas_del.push(hi_r);
+                hi_r = self.haas_del.read_cubic(1.0 + haas_samps);
+            }
+
+            let ol = lo_l + hi_l;
+            let or = lo_r + hi_r;
+            io.left[i] = ol;
+            io.right[i] = or;
+            self.stats.record_out(ol, or);
+        }
+    }
+
+    fn reset_telemetry(&mut self) {
+        self.stats.reset();
+    }
+
+    fn telemetry(&self) -> ProcessorTelemetry {
+        let (in_rms, out_rms) = self.stats.finalize();
+        ProcessorTelemetry {
+            fx_id: self.id.clone(),
+            fx_type: "diffuser".into(),
+            latency_samples: 0,
+            input_rms_dbfs: in_rms,
+            output_rms_dbfs: out_rms,
+            ..Default::default()
+        }
+    }
+}

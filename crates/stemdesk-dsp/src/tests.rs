@@ -1416,6 +1416,99 @@ fn chorus_phaser_clipper_and_modal_bank_work() {
 }
 
 #[test]
+fn diffuser_widens_highs_and_keeps_low_band_mono() {
+    use crate::inst::AssetBank;
+    let sr = 48_000;
+    let tm = TempoMap::constant(120.0, TimeSig::default()).unwrap();
+    let bank = AssetBank::default();
+    let fx_spec = CanonicalFx {
+        id: "df".into(),
+        fx_type: "diffuser".into(),
+        bypass: false,
+        wet: Param::Scalar(1.0),
+        sidechain: None,
+        kind: CanonicalFxKind::Diffuser {
+            stages: 6,
+            low_hz: 180.0,
+            freq_hz: Param::Scalar(1200.0),
+            spread: Param::Scalar(0.75),
+            haas_ms: 0.0,
+        },
+    };
+
+    // High-band mono sine (1 kHz) should gain strong stereo side energy with unity per-channel RMS.
+    let mut hi_fx = build_processor(&fx_spec, sr, 256, &bank).unwrap();
+    assert_eq!(hi_fx.latency_samples(), 0);
+    let mut hi_buf = StereoBuffer::zeros(4096, sr);
+    for i in 0..4096 {
+        let s = (std::f64::consts::TAU * 1000.0 * (i as f64) / (sr as f64)).sin() * 0.5;
+        hi_buf.left[i] = s;
+        hi_buf.right[i] = s;
+    }
+    for pos in (0..4096).step_by(256) {
+        let ctx = ProcessContext {
+            sample_rate: sr,
+            musical_start_frame: pos as i64,
+            block_len: 256,
+            tempo_map: &tm,
+            sidechain: None,
+        };
+        let mut blk = hi_buf.slice_mut(pos, pos + 256);
+        hi_fx.process(&mut blk, &ctx);
+    }
+    assert!(hi_buf.is_all_finite());
+    let (mut side_sq, mut l_sq, mut r_sq) = (0.0, 0.0, 0.0);
+    for i in 1024..4096 {
+        let l = hi_buf.left[i];
+        let r = hi_buf.right[i];
+        let s = 0.5 * (l - r);
+        side_sq += s * s;
+        l_sq += l * l;
+        r_sq += r * r;
+    }
+    let n = (4096 - 1024) as f64;
+    let side_rms = (side_sq / n).sqrt();
+    let l_rms = (l_sq / n).sqrt();
+    let r_rms = (r_sq / n).sqrt();
+    assert!(
+        side_rms > 0.10,
+        "Diffuser should decorrelate 1 kHz mono into stereo side, side_rms={side_rms}"
+    );
+    assert!(
+        (l_rms - 0.3535).abs() < 0.03 && (r_rms - 0.3535).abs() < 0.03,
+        "Diffuser should preserve per-channel energy, l_rms={l_rms} r_rms={r_rms}"
+    );
+
+    // Low-band mono sine (60 Hz < low_hz=180 Hz) must stay strictly mono.
+    let mut lo_fx = build_processor(&fx_spec, sr, 256, &bank).unwrap();
+    let mut lo_buf = StereoBuffer::zeros(8192, sr);
+    for i in 0..8192 {
+        let s = (std::f64::consts::TAU * 60.0 * (i as f64) / (sr as f64)).sin() * 0.5;
+        lo_buf.left[i] = s;
+        lo_buf.right[i] = s;
+    }
+    for pos in (0..8192).step_by(256) {
+        let ctx = ProcessContext {
+            sample_rate: sr,
+            musical_start_frame: pos as i64,
+            block_len: 256,
+            tempo_map: &tm,
+            sidechain: None,
+        };
+        let mut blk = lo_buf.slice_mut(pos, pos + 256);
+        lo_fx.process(&mut blk, &ctx);
+    }
+    assert!(lo_buf.is_all_finite());
+    let max_lo_diff = (2048..8192)
+        .map(|i| (lo_buf.left[i] - lo_buf.right[i]).abs())
+        .fold(0.0_f64, f64::max);
+    assert!(
+        max_lo_diff < 2e-3,
+        "Diffuser must preserve mono below low_hz, max_lo_diff={max_lo_diff}"
+    );
+}
+
+#[test]
 fn velocity_keytrack_slide_only_and_hard_sync_work() {
     use crate::inst::{AssetBank, build_source};
     use std::collections::BTreeMap;

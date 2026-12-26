@@ -17,7 +17,7 @@ use crate::fx::delay::DelayFx;
 use crate::fx::dynamics::{DynamicsFx, LimiterFx, OttFx, TransientFx};
 use crate::fx::filter::{DcBlockFx, EqFx, FilterFx, GainFx, SweepFx, WidthFx};
 use crate::fx::image::ImageFx;
-use crate::fx::mod_fx::{ChorusFx, PhaserFx};
+use crate::fx::mod_fx::{ChorusFx, DiffuserFx, PhaserFx};
 use crate::fx::room::{ConvRoomFx, FdnRoomFx};
 use crate::fx::saturate::{BitcrushFx, ClipperFx, MultibandDriveFx, SaturateFx};
 use crate::inst::AssetBank;
@@ -346,6 +346,22 @@ pub fn build_processor(
             *max_hz,
             feedback.clone(),
             *stereo_phase,
+            sr,
+            mbs,
+        )),
+        CanonicalFxKind::Diffuser {
+            stages,
+            low_hz,
+            freq_hz,
+            spread,
+            haas_ms,
+        } => Box::new(DiffuserFx::new(
+            id,
+            *stages,
+            *low_hz,
+            freq_hz.clone(),
+            spread.clone(),
+            *haas_ms,
             sr,
             mbs,
         )),
