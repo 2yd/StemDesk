@@ -540,6 +540,21 @@ function details() {
         Object.entries(nodes)
           .map(([k, { type, ...v }], i) => block(k, type, params(v), i === 0))
           .join("");
+    } else if (src.spec.pads) {
+      html = src.spec.pads
+        .map((pad, i) => {
+          const { name, modular, ...meta } = pad;
+          const keyTag =
+            pad.key_lo === pad.key_hi ? pitch(pad.key_lo) : pitch(pad.key_lo) + "–" + pitch(pad.key_hi);
+          const tag = pad.choke_group ? keyTag + " · " + pad.choke_group : keyTag;
+          const body =
+            params(meta) +
+            Object.entries(modular.nodes || {})
+              .map(([k, { type, ...v }]) => block(k, type, params(v), false))
+              .join("");
+          return block(name || "pad_" + i, tag, body, i === 0);
+        })
+        .join("");
     } else html = params(src.spec);
   } else if (tab === "fx") {
     html =

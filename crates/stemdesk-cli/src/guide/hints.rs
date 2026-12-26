@@ -28,6 +28,36 @@ pub fn bounds(kind: &str, name: &str, k: &str) -> &'static str {
         ("fx", "compress" | "duck", "threshold") => "-100..12 dB",
         ("fx", "compress" | "duck", "depth") => "0..96 dB",
         ("fx", "compress" | "duck", "knee") => "0..24 dB",
+        ("fx", "bitcrush", "bits") => "1..24",
+        ("fx", "bitcrush", "rate_hz") => "200..96000 Hz",
+        ("fx", "ott", "low_hz") => "30..4000 Hz",
+        ("fx", "ott", "high_hz") => "low_hz+50..16000 Hz",
+        ("fx", "ott", "depth") => "0..1",
+        ("fx", "ott", "time") => "0.1..8",
+        ("fx", "ott", "in_gain_db" | "out_gain_db" | "band_gains_db") => "-24..24 dB",
+        ("fx", "ott", "upward_ratio") => "1..20",
+        ("fx", "ott", "downward_ratio") => "1..50",
+        ("fx", "ott", "max_up_db") => "0..30 dB",
+        ("fx", "transient", "attack_db" | "sustain_db") => "-24..24 dB",
+        ("fx", "transient", "speed") => "0.2..5",
+        ("fx", "clipper", "ceiling_db") => "-36..0 dB",
+        ("fx", "clipper", "drive_db") => "-12..36 dB",
+        ("fx", "clipper", "knee_db") => "0..18 dB",
+        ("fx", "clipper", "asymmetry") => "-0.5..0.5",
+        ("fx", "clipper", "tone_hz") => "500..22000 Hz",
+        ("fx", "chorus", "rate_hz") => "0.05..12 Hz",
+        ("fx", "chorus", "depth_ms") => "0..20 ms",
+        ("fx", "chorus", "delay_ms") => "1..40 ms",
+        ("fx", "chorus", "feedback") => "-0.85..0.85",
+        ("fx", "chorus", "hp_hz") => "20..12000 Hz",
+        ("fx", "chorus", "lp_hz") => "500..22000 Hz",
+        ("fx", "chorus", "width") => "0..2.5",
+        ("fx", "phaser", "stages") => "2..12",
+        ("fx", "phaser", "rate_hz") => "0.02..20 Hz",
+        ("fx", "phaser", "min_hz") => "40..12000 Hz",
+        ("fx", "phaser", "max_hz") => "min_hz+10..18000 Hz",
+        ("fx", "phaser", "feedback") => "-0.92..0.92",
+        ("fx", "phaser", "stereo_phase") => "0..1",
         ("fx", _, "lookahead_ms") => "0..20 ms",
         ("fx", _, "sc_hp_hz" | "hp_hz") => "10..5000 Hz",
         ("fx", _, "low" | "high" | "amount") => "0..3",
@@ -36,9 +66,16 @@ pub fn bounds(kind: &str, name: &str, k: &str) -> &'static str {
         ("node", "adsr", "curve") => "0.1..10",
         ("node", "pitch", "semitones" | "mod_semitones") => "-120..120 st",
         ("node", "pitch", "cents") => "-1200..1200 ct",
+        ("node", "osc", "pulse_width") => "0.05..0.95",
         ("node", "osc", "detune_cents") => "0..200 ct",
         ("node", "osc", "voices") => "1..16",
         ("node", "osc", "spread") => "0..1",
+        ("node", "modal_bank", "freq") => "20..12000 Hz",
+        ("node", "velocity", "curve") => "0.1..10",
+        ("node", "key_track", "root_midi") => "0..127",
+        (_, "DrumRackPadSpec", "choke_fade_ms") => "0.2..200 ms",
+        (_, "DrumRackPadSpec", "gain_db") => "-120..36 dB",
+        (_, "DrumRackPadSpec", "pan") => "-1..1",
         ("node", "fm_osc", "index") => "0..64",
         ("node", "fm_osc", "ratio") => "0.01..32",
         ("node", "fm_osc", "warp") => "-16..16",
@@ -82,7 +119,10 @@ pub fn tip(kind: &str, name: &str) -> &'static str {
             "voices [cents,linear gain,pan] per layer. harmonics starts at fundamental. Add notes on the track."
         }
         (_, "modular") => {
-            "Connect nodes by ID. Route an oscillator through math mul with an ADSR. See examples neuro-bass."
+            "Connect nodes by ID. Supports slide_only per-note glide and reusable project subgraphs. See examples neuro-bass."
+        }
+        (_, "drum_rack") => {
+            "Multi-pad pure-synthesis drum kit with per-pad modular graphs, choke_group, and step-grid pad lane names. See describe DrumRackPadSpec."
         }
         (_, "file") => {
             "Use tracks.ID.file for a single file. These fields describe placed audio in tracks.ID.clips[]."
@@ -106,6 +146,20 @@ pub fn tip(kind: &str, name: &str) -> &'static str {
         (_, "saturate") => {
             "Add harmonics before trimming level. Try fold for metallic overtones or tanh for softer edges."
         }
+        (_, "bitcrush") => {
+            "Quantizes bit depth and holds samples at rate_hz for lo-fi/aliasing texture."
+        }
+        (_, "ott") => {
+            "3-band upward + downward compressor. Blend with depth and shape tone with band_gains_db."
+        }
+        (_, "transient") => "Shapes attack punch and sustain tail independently in dB.",
+        (_, "clipper") => {
+            "Oversampled soft/hard ceiling clipper with knee, asymmetry, and post-clip tone filter."
+        }
+        (_, "chorus") => "Stereo modulated delay ensemble with feedback and wet band-limiting.",
+        (_, "phaser") => {
+            "Multi-stage swept allpass notch filter with feedback and stereo LFO phase offset."
+        }
         (_, "fm_osc") => {
             "ratio sets modulator tuning. Automate index for changing brightness, then tame peaks."
         }
@@ -113,7 +167,19 @@ pub fn tip(kind: &str, name: &str) -> &'static str {
             "Short modulated delays create metallic notches. Keep feedback small while sweeping."
         }
         (_, "osc") => {
-            "Connect freq to a pitch node to follow MIDI. Detune multiple voices for width."
+            "Connect freq to a pitch node. Supports pulse_width, retrigger, sync_in hard sync, super_saw, and super_pulse."
+        }
+        (_, "modal_bank") => {
+            "Parallel damped resonant modes excited by input (noise/impulse) for metallic or acoustic bodies."
+        }
+        (_, "velocity") => {
+            "Maps note velocity (0..1) via curve into [min, max] for expressive per-note modulation."
+        }
+        (_, "key_track") => {
+            "Outputs ((midi - root_midi) / 12) * scale + offset for note-dependent filter or timbre tracking."
+        }
+        (_, "subgraph") => {
+            "Instantiates a reusable project-level subgraph from top-level subgraphs with $input and $param substitution."
         }
         (_, "clap") => {
             "Inspect trusted installed plugins with desk plugin list and desk plugin inspect ID --filter TEXT."
@@ -131,13 +197,32 @@ pub fn example(kind: &str, name: &str) -> Option<Value> {
         ("instrument", "modular") => {
             json!({"nodes":{"p":{"type":"pitch"},"o":{"type":"osc","freq":"p","wave":"sine"}},"output":"o"})
         }
+        ("instrument", "drum_rack") => {
+            json!({"pads":[{"name":"kick","key":"C1","modular":{"nodes":{"o":{"type":"osc","wave":"sine","freq":55}},"output":"o"}}]})
+        }
         ("node", "osc") => json!({"type":"osc","freq":220,"wave":"sine"}),
         ("node", "fm_osc") => json!({"type":"fm_osc","freq":110,"index":[[0,0.4],[2,2.5]]}),
+        ("node", "velocity") => json!({"type":"velocity","curve":1.2,"min":0.2,"max":1.0}),
+        ("node", "key_track") => {
+            json!({"type":"key_track","root_midi":60,"scale":1000,"offset":2000})
+        }
+        ("node", "modal_bank") => {
+            json!({"type":"modal_bank","input":"nz","freq":220,"modes":[{"ratio":1.0,"decay_ms":45}]})
+        }
+        ("node", "subgraph") => {
+            json!({"type":"subgraph","name":"my_voice","inputs":{"pitch_in":"p"},"params":{"cutoff":2400}})
+        }
         ("fx", "compress") => {
             json!({"type":name,"id":"glue","threshold":-16,"attack":18,"ratio":2})
         }
         ("fx", "duck") => json!({"type":name,"key":"Kick","depth":6}),
         ("fx", "room") => json!({"type":name,"seconds":0.6,"wet":1}),
+        ("fx", "bitcrush") => json!({"type":name,"bits":8,"rate_hz":12000}),
+        ("fx", "ott") => json!({"type":name,"depth":0.5}),
+        ("fx", "transient") => json!({"type":name,"attack_db":3,"sustain_db":-2}),
+        ("fx", "clipper") => json!({"type":name,"ceiling_db":-1,"drive_db":3}),
+        ("fx", "chorus") => json!({"type":name,"rate_hz":0.8,"depth_ms":2.4,"wet":0.4}),
+        ("fx", "phaser") => json!({"type":name,"stages":6,"rate_hz":0.5,"wet":0.5}),
         (
             "fx",
             "hp" | "lp" | "bp" | "sweep" | "bell" | "low_shelf" | "high_shelf" | "notch"

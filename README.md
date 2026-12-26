@@ -1,10 +1,10 @@
 # StemDesk
 
-面向 AI Agent 的离线 CLI DAW。工程使用声明式 JSON，Rust 引擎负责校验、编译、增量渲染与分析。默认每次只向 stdout 返回一行 JSON，完整的渲染数据保存在输出目录中。
+An offline, agent-native CLI DAW. Projects are declarative JSON files; the Rust engine handles validation, compilation, incremental rendering, DSP synthesis/mixing, and audio analysis. By default, every command emits one compact JSON line to stdout and writes full render outputs to the target directory.
 
-## 快速开始
+## Quick Start
 
-在 Linux、macOS 或 WSL2 中安装 Rust 和 Cargo，然后在仓库根目录执行以下命令。测试环境使用 Rust 1.101.0。内置音源的示例无需安装插件。
+Install Rust and Cargo (edition 2024; verified with Rust 1.93) on Linux, macOS, or WSL2, then run the following from the repository root. Built-in instrument examples require no external plugins.
 
 ```sh
 ./setup
@@ -14,11 +14,11 @@
 ./desk report takes/first --track master
 ```
 
-`./setup` 运行 Release 构建，`./desk` 通过 Cargo 运行 Rust CLI。频繁调用时建议直接使用编译出的二进制，默认在 `target/release/desk`。Windows 可直接用 `cargo build --locked --release -p stemdesk-cli` 和 `target\release\desk.exe`。每次渲染指定一个新目录。旧 Python 原型不参与构建。
+`./setup` builds the release binary; `./desk` invokes the Rust CLI via Cargo. For frequent calls, run the compiled binary directly at `target/release/desk`. On Windows, build with `cargo build --locked --release -p stemdesk-cli` and run `target\release\desk.exe`. Always pass a fresh output directory for each render. The legacy Python prototype under `src/` is not part of the build.
 
-## 只用二进制上手
+## Using the Binary Standalone
 
-下文的 `desk` 指编译出的可执行文件。Agent 可先读 [AGENTS.md](AGENTS.md) 或运行 `desk guide`。只查需要的字段，避免把完整 Schema、工程或试听页读进上下文。
+Below, `desk` refers to the compiled executable. Agents should start with [AGENTS.md](AGENTS.md) or `desk guide`, querying only the fields they need instead of loading full schemas, projects, or viewer HTML into context.
 
 ```sh
 desk guide
@@ -27,23 +27,39 @@ desk list instruments
 desk list nodes
 desk describe compress attack
 desk describe node.fm_osc
+desk describe instrument.drum_rack
 desk examples
 desk examples neuro-bass -o bass.json
 desk render bass.json --preview --focus Bass -o takes/bass
 desk report takes/bass --timing
 ```
 
-`describe NAME [FIELD]` 读取 format 2 的字段、类型和默认值。Param 可自动化，SignalOrParam 还接受模块节点 ID。遇到同名对象用 `fx.width`、`node.width`、`instrument.clap` 等前缀。参数单位、常用范围、用途与示例由提示表补充，跨字段约束以 check 为准。用 `list types` 找到嵌套类型，再按需 `describe LfoSpec` 或 `schema --type LfoSpec`。
+`describe NAME [FIELD]` inspects Format 2 fields, types, defaults, and parameter bounds. `Param` fields are automatable (scalar, `[[beat, value], ...]`, `AutomationCurve`, or `LfoOnlySpec`); `SignalOrParam` fields also accept a modular node ID. Disambiguate colliding names with prefixes such as `fx.width`, `node.width`, or `instrument.clap`. Cross-field constraints are enforced authoritatively by `desk check`. Use `desk list types`, then `desk describe LfoSpec` or `desk schema --type LfoSpec` for nested types.
 
-[三个可运行的音色与混音练习](docs/cookbook.md) 包括 FM Bass、并行失真、侧链与自动化。示例内置，无需源码或插件。
+See [docs/cookbook.md](docs/cookbook.md) for runnable plugin-free synthesis and mixing recipes (FM bass, parallel distortion, sidechain + filter automation, and modular `subgraphs` / `drum_rack` / expressive control).
 
-## 查看工程
+## Engine Capabilities
 
-`./desk view song.json` 渲染并生成同目录的 `song.html`。用浏览器打开即可离线播放、独听轨道和总线、切换音符与波形、查看音源、效果器和路由。空格播放或暂停，L 循环，Esc 返回总混。
+All built-in synthesis and processing primitives are aesthetic-neutral and white-box:
 
-可用 `desk view song.json --only Lead,Room` 只嵌入指定轨道或总线和完整总混，`--only master` 只保留总混。工程仍按完整路由渲染。用 `-o views/song.html` 指定位置。再次运行会更新已有的 StemDesk 页面，保留其他 HTML 文件。支持 `--no-cache` 和 `--clap-path`。生成时需要工程素材和插件，查看时无需安装 StemDesk。文件内含完整的 24 位总混 WAV 和 16 位 FLAC 试听分轨，大型工程文件会较大。独听如需降低峰值，轨道详情会标出衰减量。
+- **Instruments (`desk list instruments`)**:
+  - `file` / `clips`: audio stem and clip placement with trim, fades, pitch, reverse, and varispeed.
+  - `stack`: multi-voice harmonic/wavetable synth stack with detune, spread, glide, and filter.
+  - `sampler`: multi-zone sample instrument with velocity layers, choke groups, envelopes, and filter.
+  - `modular`: audio-rate modular synth DAG (`poly`, `mono`, `drone`) with per-note `slide` (`slide_only` opt-in), internal PDC alignment, and reusable project-level `subgraphs`.
+  - `drum_rack`: multi-pad pure-synthesis drum kit where each pad hosts its own `modular` graph, with automatic cross-pad PDC alignment, anti-click `choke_group` fading, and named step-grid lanes.
+  - `clap`: headless cross-platform CLAP plugin host (including Surge XT `.fxp` preset support).
+- **Modular Nodes (`desk list nodes`)**: `pitch`, `osc` (`sine`, `saw`, `square`, `tri`, `super_saw`, `super_pulse`, `white_noise`, `pink_noise`, `pulse_width`, `retrigger`, and `sync_in` hard sync), `fm_osc`, `adsr`, `env_curve`, `lfo`, `velocity`, `key_track`, `math`, `mix`, `stereo_pair`, `svf`, `formant_sweep`, `comb`, `bandshape`, `split_drive`, `saturate`, `width`, `modal_bank`, and `subgraph`.
+- **Built-in FX (`desk list fx`)**: `hp`, `lp`, `bp`, `notch`, `bell`, `low_shelf`, `high_shelf`, `allpass`, `eq`, `sweep`, `gain`, `width`, `image`, `dc_block`, `saturate`, `bitcrush`, `ott`, `transient`, `clipper`, `chorus`, `phaser`, `multiband_drive`, `compress`, `duck`, `limit`, `delay`, `room`, and `clap`.
+- **Reusable `subgraphs`**: define top-level `"subgraphs": { "<name>": { "inputs": [...], "params": {...}, "nodes": {...}, "output": "..." } }` and instantiate them with `{"type": "subgraph", "name": "...", "inputs": {...}, "params": {...}}` in any `modular` track or `drum_rack` pad. Subgraphs expand recursively at compile time with cycle detection and zero runtime overhead, and `params` overrides accept scalars, automation curves, LFOs, or audio-rate node IDs.
 
-## 快速迭代与批量 A/B
+## Interactive Project View
+
+`./desk view song.json` renders the project and writes a self-contained `song.html` next to it. Open it in a browser to audition the master and individual tracks/buses offline, switch between note roll and waveform views, and inspect sources, FX chains, and routing. Shortcuts: `Space` play/pause, `L` loop, `Esc` return to master.
+
+Use `desk view song.json --only Lead,Room` to embed only selected tracks/buses alongside the full master (`--only master` embeds master only). Routing is still rendered in full. Use `-o views/song.html` to choose the output path. Re-running updates an existing StemDesk viewer file while refusing to overwrite unrelated HTML files. Supports `--no-cache`, `--cache-mib`, and `--clap-path`. Viewing requires no StemDesk installation; note that files embed a 24-bit master WAV plus 16-bit FLAC stems, so large projects produce larger HTML files. If a soloed stem exceeds 0 dBTP, its audition trim is displayed in the channel details.
+
+## Fast Iteration and Batch A/B
 
 ```sh
 desk examples sidechain -o song.json
@@ -53,11 +69,11 @@ desk report takes/b --compare takes/a --track Pad --fx pump
 desk batch-ab song.json --variants '[{"tracks.Pad.fx.pump.depth":4},{"tracks.Pad.fx.pump.release":95}]' --focus Pad -o takes/ab
 ```
 
-`iterate` 成功后修改工程并返回可恢复的快照 ID。已有上一版时直接传目录。没有保存上一版时可用 `--compare previous` 临时多渲染一次。批量 A/B 保持原工程不变，生成响度配平的 `v1.wav`、`v2.wav` 等，每份都先播放同一基准。详见[增量报告、缓存和失败处理](docs/iteration.md)。
+`iterate` mutates the project only after validation and preview rendering succeed, returning a restorable backup ID and new `rev`. Pass an existing take directory to `--compare`, or `--compare previous` to render the pre-edit project on the fly. `batch-ab` leaves the project untouched and renders loudness-matched `v1.wav`, `v2.wav`, ... pairs, each playing the shared baseline first. See [docs/iteration.md](docs/iteration.md) for delta reports, cache reuse, and failure behavior.
 
-## Agent 工作流
+## Agent Workflow
 
-先用 `check` 获取全局结构，再用 `get` 查询所需参数。使用 `edit` 一次提交多项修改，验证后再决定是否恢复。以下示例操作临时副本。
+Start with `check` for project topology and duration, then `get` only the paths you need. Batch changes with `edit`, inspect deltas, and restore if needed. The examples below operate on temporary copies.
 
 ```sh
 cp examples/tone.json session.json
@@ -69,7 +85,7 @@ cp examples/tone.json session.json
 ./desk restore session.json dry
 ```
 
-对于 format 2 工程，建议为效果器显式指定稳定的 `id`。下面的示例需要 Surge XT、Surge XT Effects 和 [工程中引用的本地预设](examples/showcase-v2.json)。只加载可信的插件和预设。即使缺少这些文件，也可以执行 `show` 和 `get`。
+For Format 2 projects, give FX slots explicit, stable `id` values. The example below uses Surge XT, Surge XT Effects, and local presets referenced in [examples/showcase-v2.json](examples/showcase-v2.json) (load only trusted plugins and presets; `show` and `get` still work without them installed).
 
 ```sh
 cp examples/showcase-v2.json song.json
@@ -81,58 +97,61 @@ cp examples/showcase-v2.json song.json
 ./desk report takes/after --track NeuroBass --fx sc_duck
 ```
 
-### 读取与编辑
+### Reading and Editing
 
-| 命令 | 行为 |
+| Command | Behavior |
 |---|---|
-| `check FILE` | 校验工程、素材和路由，返回轨道、总线、段落和时长 |
-| `get FILE PATH...` | 返回 `result.values` 和工程内容版本 `result.rev`。只读取文件中实际存在的值 |
-| `show FILE [--track ID 或 --bus ID]` | 读取原始工程字段。加 `--ir` 查看已校验、展开的编译结果 |
-| `schema --type duck` | 获取一种 FX 的 Schema 和依赖定义。也可指定 `TrackSpec` 等类型。用 `schema -o project.schema.json` 导出完整 Schema |
-| `set FILE PATH VALUE` | 改一项。值为 JSON，字符串要保留 JSON 双引号。允许新增末级字段 |
-| `edit FILE --ops JSON` | 用路径到值的 JSON 对象批量赋值。所有目标都以修改前的版本解析，重叠路径会被拒绝 |
-| `patch FILE --ops JSON` | RFC 6902 JSON Patch，使用 JSON Pointer 和数组下标。缺省字段用 add。加 `--merge` 使用 RFC 7396 |
-| `save / history / diff / restore` | 保存原始文件快照、列出历史、查看结构变化或恢复原始文本。可用标签或快照 ID |
+| `check FILE` | Validate project schema, assets, and DAG acyclicity; return tracks, buses, sections, and duration |
+| `get FILE PATH...` | Return `result.values` and content revision `result.rev` for paths present in the file |
+| `show FILE [--track ID \| --bus ID]` | Print authoring JSON, or compiled canonical IR with `--ir` |
+| `schema --type duck` | Emit JSON Schema for one FX type or schema definition (e.g. `TrackSpec`, `DrumRackSpec`); use `schema -o project.schema.json` for the full schema |
+| `set FILE PATH VALUE` | Update a single path with a JSON value (keep quotes for strings); can create leaf keys |
+| `edit FILE --ops JSON` | Apply a JSON object of dot-path assignments atomically; targets resolve against pre-edit state and overlapping paths are rejected |
+| `patch FILE --ops JSON` | Apply RFC 6902 JSON Patch (JSON Pointer + array indices), or RFC 7396 Merge Patch with `--merge` |
+| `save / history / diff / restore` | Save immutable snapshots, list history, view unified diffs, or restore by tag or snapshot ID |
 
-- `edit` 和 `patch` 还接受 `--file edits.json` 或 `--file -` 从 stdin 读取。处理复杂字符串时优先使用文件输入。
-- 点路径支持数组下标和命名 FX。省略 ID 的 format 2 效果器可用编译器生成的名字，如 `hp_0`。第一次按这个名字修改参数会将 ID 写入文件。此前重新排序可能改变生成的名字。键名包含点时用 JSON Patch。
-- `set`、`edit`、`patch` 和 `restore` 支持 `--if-rev REV`。用上次 `get` 的 `result.rev` 防止基于过期状态写入。多个 desk 写进程共享工程锁。外部编辑器不参与此锁。
-- 修改后进行整体验证，失败不覆盖工程。成功改变文件时，`result.backup` 是写入前的快照 ID，`result.rev` 是新内容的版本。只修改已有标量时保留其他字段原文。移除字段或改变数组长度可能重排相应容器。
+- `edit` and `patch` also accept `--file edits.json` or `--file -` (stdin), recommended for complex strings or nested JSON.
+- Dot paths support numeric array indices and named FX IDs. Format 2 FX slots without an explicit `id` can be addressed by their compiler-generated name (e.g. `hp_0`); the first edit writes that ID into the file. Use JSON Patch when a key contains literal dots.
+- `set`, `edit`, `patch`, `iterate`, `batch-ab`, and `restore` accept `--if-rev REV` from `get` to prevent stale overwrites. Concurrent `desk` writers coordinate via a project lock (external editors do not).
+- Every mutation validates the entire project before writing; failed edits leave the file untouched. Successful writes return `result.backup` (pre-write snapshot ID) and the new `result.rev`.
 
-### 渲染与诊断
+### Rendering and Diagnostics
 
-| 选项 | 用途 |
+| Option / Command | Purpose |
 |---|---|
-| 默认 | 输出 mix.wav、分轨、总线、report.json 和 settings.json。stdout 返回路径、总响度、真峰值、低频单声道安全标记、保护增益、警告和缓存统计 |
-| `--preview` | 快速比较。保留相同的混音处理和 FX 遥测，跳过分轨导出、分轨及总线分析、掩蔽分析、逐小节统计和峰值归因。报告标记 `preview: true` |
-| `--mix-only` | 不导出分轨 WAV，保留完整分析 |
-| `--focus ID` | 在摘要中附加指定轨道、总线或 master 的 FX 遥测 |
-| `--section NAME` 或 `--bars START..END` | 局部渲染，按小节编号从 1 开始，结束边界不包含在内 |
-| `--full` | 将完整报告同时返回 stdout。`--verbose-report` 另启各轨逐小节数据 |
-| `--no-cache` | 禁用缓存。第三方插件可能在重复计算时产生差异，做严格 A/B 比较时可先用 `freeze` 固定音源 |
+| `render FILE -o DIR` (default) | Writes `mix.wav`, track/bus stems, `report.json`, and `settings.json`; stdout returns output path, integrated LUFS, true peak, `sub_mono_safe`, `safety_gain_db`, warnings, and cache stats |
+| `--preview` | Fast audition with identical mix audio and FX telemetry, skipping stem export, per-channel analysis, masking, per-bar stats, and peak attribution (`preview: true` in report) |
+| `--mix-only` | Omit stem WAVs while keeping full analysis |
+| `--focus ID` | Include FX telemetry for one track, bus, or `master` in stdout summary |
+| `--section NAME` / `--bars START..END` | Render a bar range (1-based, end exclusive, e.g. `3..5` renders bars 3 and 4) |
+| `--full` / `--verbose-report` | `--full` prints the complete report to stdout; `--verbose-report` adds per-channel per-bar stats to `report.json` |
+| `--no-cache` | Bypass cache reads, writes, and eviction (use `freeze` for deterministic third-party plugins) |
+| `report DIR [--track ID] [--fx FX_ID]` | Read saved summary, channel analysis, single FX telemetry, `--timing`, or `--compare DIR` deltas |
+| `analyze FILE [--full]` | Standalone BS.1770-4 loudness, 4x true peak, 7-band spectrum, stereo width, and warnings |
+| `ref-diff MIX REF` / `ab A B -o OUT` | Loudness-matched reference comparison and A/B WAV export |
+| `freeze FILE -o DIR` | Bounce selected or all track sources to portable F32 WAVs plus `frozen.json` |
+| `plugin list` / `plugin inspect` / `doctor` | Inspect installed CLAP plugins, parameters, and host environment |
 
-用 `report DIR` 读取已保存的摘要。用 `report DIR --track ID` 查看单轨分析，或加 `--fx ID` 获取单个效果器的遥测。预览中未计算的轨道分析需要重新执行普通渲染。用 `analyze FILE --full` 查看包括频段数据的独立音频分析。
+### Cache and Migration
 
-### 缓存和迁移
+- `desk cache stats song.json` inspects `.stemdesk-cache` usage. Sibling projects share a default 1024 MiB LRU budget (override per run with `--cache-mib N`). Audio clips skip dry caching; instruments and processed nodes cache full `f64` precision.
+- `desk cache prune song.json --max-mib 512` runs as a dry run by default; pass `--apply` to delete entries. Use `desk explain-cache song.json --changed Lead` (add `--source` for source/note changes) to predict downstream invalidation.
+- `--fast-range` speeds up excerpt previews by estimating FX warmup (may alter stateful tails). `--safety-gain-db` reuses full-mix attenuation while still honoring the safety ceiling. See [docs/cache.md](docs/cache.md).
+- `desk migrate old.json --dry-run` validates a Format 1 to Format 2 conversion; `desk migrate old.json -o new.json` writes a new sibling file only when both compile equivalently on the current engine.
 
-- `desk cache stats song.json` 查看占用。默认同目录共享 1024 MiB 预算，按最近使用清理。用 `--cache-mib N` 调整本次预算。音频片段跳过干声缓存，乐器音源与处理节点仍保留 f64 精度。
-- `desk cache prune song.json --max-mib 512` 先估算，追加 `--apply` 执行。使用 `desk explain-cache song.json --changed Lead` 预测处理链受影响的节点，改动音源时加 `--source`。
-- `--fast-range` 加快片段试听，可能改变有状态效果器的声音。用 `--safety-gain-db` 复用整段衰减，安全上限优先。详见[缓存、计时和区间比较](docs/cache.md)。
-- `desk migrate old.json --dry-run` 检查 format 1 到 2 的迁移，`desk migrate old.json -o new.json` 在同目录写入新文件。补齐效果器 ID，保留旧 room 的 conv 模式与 delay 的最长延时。仅当两份工程在当前引擎上编译结果一致才写入。不会覆盖已有文件，也不保证与早期 Python 引擎逐样本相同。
+### Programmatic Interface
 
-### 程序接口
+Exit code `0` writes `{"ok":true,"result":...}` to stdout (pass global `--pretty` for indented output). Failures write structured JSON with `code` and `error` to stderr (exit code `2` for CLI argument parse errors, `1` for runtime/validation errors). `--help` and `--version` emit human-readable text.
 
-成功退出码为 0，stdout 包含 `{"ok":true,"result":...}`。全局 `--pretty` 启用缩进。失败时 stderr 返回带 `code` 和 `error` 的 JSON，命令行解析失败退出码为 2，执行失败为 1。`--help` 和 `--version` 返回人类可读文本。
+- `REV_CONFLICT`: re-read affected paths with `get` and re-evaluate against the new revision.
+- `PARAM_OUT_OF_RANGE`: includes `field`, `expected`, and `actual` (single-field `set` also returns `path`).
+- `PATH_NOT_FOUND`: inspect the parent object first; for `PATCH_FAILED`, check `operation` and `path`.
 
-- `REV_CONFLICT` 时重新读取受影响的路径，按最新值重新判断。
-- `PARAM_OUT_OF_RANGE` 包含 `field`、`expected` 和 `actual`。单项 set 还返回 `path`。
-- `PATH_NOT_FOUND` 时先查看父对象。通过 `PATCH_FAILED` 的 `operation` 和 `path` 定位失败的 JSON Patch 操作。
-
-## 开发
+## Development
 
 ```sh
-./scripts/verify         # 格式和 Agent CLI 回归
-./scripts/verify --full  # 格式、严格 Clippy 和工作区测试
+./scripts/verify         # Formatting and agent CLI regression suite
+./scripts/verify --full  # Formatting, strict Clippy (-D warnings), and full workspace tests
 ```
 
-当前命令参数以 `./desk --help` 与各子命令的帮助为准。
+Run `./desk --help` or `./desk <command> --help` for authoritative CLI flags.

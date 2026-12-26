@@ -1,6 +1,6 @@
-# 缓存与区间渲染
+# Render Cache and Range Previews
 
-## 估算和定位
+## Estimating Size and Invalidation
 
 ```sh
 desk explain-cache song.json --changed Bass
@@ -10,23 +10,23 @@ desk report takes/a --timing
 desk cache prune song.json --max-mib 512
 ```
 
-每个双声道帧含两个 f64 数值，共 16 字节。48 kHz 下每条缓冲每分钟约 44 MiB。23 秒、28 个推子后节点约 472 MiB。如再存 19 份干声，同样时长就会多用约 320 MiB。原始音频可能是单声道、压缩或低位深，文件大小不能直接代表缓存占用。
+Each stereo frame stores two `f64` samples (16 bytes). At 48 kHz, one buffer uses ~44 MiB per minute. For example, a 23-second project with 28 post-fader nodes uses ~472 MiB; storing 19 dry instrument stems adds another ~320 MiB. Because source audio files may be mono, compressed, or lower bit depth, source file sizes do not directly predict cache size.
 
-- dry 存乐器、采样器和插件的干声。音频片段直接引用已有素材，跳过干声缓存，文件内容仍参与下游键计算。source_misses 统计实际计算的干声，包括这些片段。
-- processed 存轨道、总线和 master 的处理结果及遥测。需要推子前信号时额外存一份。latency 存插件延迟与尾音信息。
-- 调整增益或效果器会更换本节点和依赖它的处理结果。轨道干声发送与干声侧链可复用。改变音符、音源或素材还会影响干声依赖。改变区间、速度图、块长或采样率可能产生整套新键。未淘汰的旧键在撤销后仍可命中。
-- explain-cache 对当前完整路由估算 PCM 大小，忽略延迟补偿、文件头与遥测。affected 假定拓扑和延迟不变，预测依赖范围，实际命中数以渲染结果为准。timing_ms 分列素材解码、图执行与缓存、裁剪和峰值保护及清理、编码、回读分析。旧报告的时间表为空。cache.elapsed_ms 包含前两项。
-- 第三方音源重新计算时可能不同。需要固定演奏时使用 freeze，缓存不能替代保存工程与分轨。
+- `dry` caches rendered dry audio for instruments (`stack`, `sampler`, `modular`, `drum_rack`, and `clap`). `AudioClips` tracks skip dry caching and reference their source files directly while still contributing file hashes to downstream keys. `source_misses` counts all freshly rendered sources, including audio clips.
+- `processed` caches post-FX/post-fader track, bus, and master audio plus telemetry (and pre-fader taps when required by sends or sidechains). `latency` caches probed plugin latency and tail metadata.
+- Editing a channel's gain or FX invalidates that node and its downstream dependents; dry sends and dry sidechains from that track remain reusable. Editing notes, instrument specs, or source assets also invalidates dry dependents. Changing the bar range, tempo map, block size, or sample rate generates new keys. Old keys that have not been evicted remain reusable after restoring a snapshot.
+- `explain-cache` estimates full-route PCM bytes without PDC padding, file headers, or telemetry overhead. `affected` assumes topology and latencies stay constant; check render output for exact hit/miss counts. `timing_ms` breaks down `asset_decode`, graph execution + cache, trim/safety/cleanup, encoding, and readback analysis (`cache.elapsed_ms` covers the first two stages).
+- Nondeterministic third-party plugins may differ across cache misses. Use `desk freeze` to lock performances; the cache is not a substitute for saving projects or exported stems.
 
-## 容量和清理
+## Budget and Eviction
 
-同目录工程共用 `.stemdesk-cache`。使用自定义根目录时改用 `desk cache stats --cache-dir DIR`。统计范围是当前版本内符合命名规则的条目，按文件字节数计量，不含临时文件、其他版本和文件系统开销。
+Sibling projects in the same directory share `.stemdesk-cache` (override with `--cache-dir DIR` in `render`, `view`, `freeze`, `iterate`, `batch-ab`, and `cache` commands). `cache stats` counts valid versioned cache entries by file bytes, excluding temporary files, unrelated files, and filesystem overhead.
 
-`render`、`view` 和 `freeze` 每次默认使用 1024 MiB 预算。传 `--cache-mib 512` 只改变本次。单次新写入受预算约束，结束时按最近使用时间清理至目标值。缓存读命中刷新修改时间。并发写入、清理失败或渲染过程中旧文件尚在时可能超出目标。只读目录和文件系统时间精度会影响淘汰顺序。大工程可能只有部分节点能缓存。
+`render`, `view`, and `freeze` enforce a default 1024 MiB post-render budget (`--cache-mib 512` overrides a single run). New writes stay within the budget and LRU eviction runs at the end using file mtimes (cache read hits refresh mtimes). Concurrent writers, eviction failures, or in-flight files can temporarily exceed the target, and coarse filesystem mtime granularity affects eviction order. Very large projects may only fit a subset of nodes in cache.
 
-`--no-cache` 或 `--cache-mib 0` 跳过读写和清理。手动 prune 默认只预估，确认后加 `--apply` 才移除选中的条目，`--max-mib 0 --apply` 选择全部合规缓存。清理仅处理当前版本、分层路径和文件头匹配的文件，跳过符号链接、临时文件和检查时发生变化的条目。不要把缓存目录当作音频素材库。
+`--no-cache` or `--cache-mib 0` skips all cache reads, writes, and eviction. `desk cache prune` is a dry run by default; pass `--apply` to delete selected entries (`--max-mib 0 --apply` selects all valid cache entries). Pruning touches only valid versioned cache files matching expected path depth and headers, skipping symlinks, temp files, and files modified during inspection. Never store user audio assets inside `.stemdesk-cache`.
 
-## 比较同一区间
+## Comparing Range Renders
 
 ```sh
 desk render song.json --preview --bars 3..5 --fast-range -o takes/sketch
@@ -34,6 +34,6 @@ desk report takes/sketch --timing
 desk render song.json --preview --bars 3..5 --safety-gain-db -1.5 -o takes/check
 ```
 
-普通音频片段按绝对帧定位。有效果器时默认保留历史预热。快速模式估算效果器预热，最多 4 小节且不超过 8 秒，也可改用 `--preroll-bars N` 指定。重叠音符仍可能需要更长预热。快速模式减少 DSP 计算，未命中时仍会解码完整素材。调制、延迟和混响可能与整段不同。
+Audio clips align to absolute timeline frames. When FX are present, range renders default to full history preroll so reverb, delay, and dynamics match the full mix. `--fast-range` estimates FX warmup instead (capped at 4 bars and 8 seconds), or use `--preroll-bars N` to set an explicit warmup. Notes overlapping the range start still warm up. `--fast-range` saves DSP work, though uncached source assets are still decoded; modulation, delay, and reverb tails may differ from a full render.
 
-区间峰值与全曲可能不同。把全曲摘要的 safety_gain_db 传给区间渲染可统一衰减，若超过工程安全上限会进一步衰减。检查实际输出值。即使配平，前瞻、区间末端补零、抖动和尾音也可能产生差异。严格逐样本比较时请从同一次完整渲染中裁剪。
+Excerpt peaks can differ from full-mix peaks. Passing the full-mix `safety_gain_db` via `--safety-gain-db` applies uniform attenuation for apples-to-apples comparison while still letting the master safety ceiling take priority if the excerpt peaks higher. Even with matched gain, lookahead, range-end padding, dither, and tails can cause tiny differences; for exact sample-for-sample excerpts, slice from a single full render.

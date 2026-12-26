@@ -1,18 +1,18 @@
-# 快速迭代
+# Fast Iteration and Batch A/B
 
-## 决定是否写回
+## Choosing the Right Command
 
-| 目的 | 用法 | 工程 |
+| Goal | Command | Project File |
 |---|---|---|
-| 已决定修改参数，渲染后写回 | `desk iterate FILE --edit JSON --compare A -o B` | 成功改动返回 backup 和 rev |
-| 只比较现有结果 | `desk report B --compare A [--track ID] [--fx FX]` | 只读，不渲染 |
-| 同一个起点试听多个方案 | `desk batch-ab FILE --variants JSON -o DIR` | 只读，输出一组 A/B 文件 |
+| Apply a change and commit only if preview succeeds | `desk iterate FILE --edit JSON --compare A -o B` | Mutates on success; returns `backup` and new `rev` |
+| Compare two existing renders | `desk report B --compare A [--track ID] [--fx FX]` | Read-only, no rendering |
+| Audition multiple independent variants from one baseline | `desk batch-ab FILE --variants JSON -o DIR` | Read-only; writes matched A/B WAV pairs |
 
-使用 `get` 读出 result.rev，以 `--if-rev REV` 传给 iterate 或 batch-ab。两者都接受 `--file edits.json` 或 `--file -` 从标准输入读取参数。iterate 接收一个与 edit 相同的点路径赋值对象，batch-ab 接收这些对象组成的数组。批量方案按输入顺序编号，每次从同一份原文开始，不叠加之前的修改。
+Read `result.rev` with `get` and pass `--if-rev REV` to `iterate` or `batch-ab`. Both commands also accept `--file edits.json` or `--file -` (stdin). `iterate` takes a single dot-path object (same format as `edit`); `batch-ab` takes an array of such objects. Variants are numbered in input order and each starts independently from the same unchanged baseline without accumulating prior variants.
 
-两种试听命令默认 preview，支持 `--focus ID`、`--bars 3..5` 或 `--section NAME`、`--fast-range`、`--clap-path`、`--cache-dir`、`--cache-mib` 和 `--no-cache`。使用新目录，省略 -o 时自动在 takes 下创建带时间戳的目录。
+Both commands default to `--preview` and support `--focus ID`, `--bars START..END` or `--section NAME`, `--fast-range`, `--clap-path`, `--cache-dir`, `--cache-mib`, and `--no-cache`. Always target a fresh output directory (omitting `-o` creates a timestamped directory under `takes/`).
 
-## 节省上下文
+## Keeping Context Compact
 
 ```sh
 desk examples neuro-bass -o bass.json
@@ -21,23 +21,24 @@ desk iterate bass.json --edit '{"tracks.Bass.fx.grit.drive":8}' --compare dry --
 desk report driven --compare dry --track Bass --fx grit
 ```
 
-传保存好的目录或 report.json 只需渲染新版本。没有比较目标时返回常规摘要。特殊值 `--compare previous` 会临时渲染当前磁盘上的工程再比较，不查找最近的输出目录。若需要逐轨分析，加 `--mix-only`。最终导出使用 render。
+Passing a saved take directory or `report.json` to `--compare` renders only the new version. Without `--compare`, `iterate` returns a standard summary. The special value `--compare previous` renders the pre-edit project on disk for comparison (it does not search for a previous output directory). Add `--mix-only` when you need per-track analysis without stem WAVs; use `render` for final exports.
 
-iterate 持有工程编辑锁，校验与渲染通过后保存原文快照并替换工程。失败时不会把候选修改写回。可以用 `desk restore FILE BACKUP --if-rev REV` 撤销。外部编辑器不遵守锁，写回前会重新核对文件。输出目录和工程是两次单独发布，写回阶段冲突或失败可能留下已完成的试听结果。
+`iterate` holds the project edit lock, validates and renders the candidate, and only then saves a snapshot and replaces the project file. Failed validations or renders leave the project untouched. Undo with `desk restore FILE BACKUP --if-rev REV`. External editors do not participate in the lock, so `iterate` re-checks the file before committing. Output publication and project commit are two separate steps; a commit-stage conflict or failure can leave the already-rendered audition directory on disk.
 
-## 如何读变化量
+## Reading Deltas
 
-- 数值为新值减基准，保留至多三位小数。报告只含选定指标的变化，空对象不代表两个 WAV 相同。总混返回综合响度、真峰值、RMS、安全衰减，以及绝对变化至少 0.10 dB 的频段相对电平。低频单声道安全标志和警告有变化时返回新状态。
-- `--focus` 或报告的 `--track` 追加效果器遥测，按 ID 配对。新增和移除分别标为 added、removed。两边都有完整分轨分析时也比较该通道 RMS。单独查询一个效果器时仍保留总混变化。详情在各自的 report.json 中。
-- 要求起始 BPM、采样率、小节范围、帧数和循环模式相同。预热时长不同时标注 preroll_changed。仍需自行保证比较内容和速度图相同。比较数据来自配平前的原始渲染。
+- Delta values are `new - baseline`, rounded to at most 3 decimal places. Only selected metrics are included; an empty delta object does not guarantee bit-identical WAVs.
+- `master` reports changes in integrated LUFS, true peak, RMS, `safety_gain_db`, and relative band levels whose absolute change is at least `0.10 dB`. `sub_mono_safe` and `warnings` appear only when their state changes.
+- `--focus` or `report --track` appends FX telemetry paired by FX ID (newly added/removed slots are marked `added` / `removed`). When both takes include full track analysis, channel RMS deltas are also reported. Querying a single `--fx` still retains the master delta. Full details live in each take's `report.json`.
+- Comparisons require matching initial BPM, sample rate, bar range, frame count, and loop mode. Differing preroll lengths are flagged with `preroll_changed: true`. You are still responsible for ensuring the same content and tempo map are compared. Deltas are computed from raw renders before A/B loudness matching.
 
-## 批量试听
+## Batch Auditions
 
 ```sh
 desk batch-ab bass.json --variants '[{"tracks.Bass.fx.grit.drive":5},{"tracks.Bass.fx.cut.hz":45}]' --focus Bass -o sweep
 desk report sweep/v2 --compare sweep/base --track Bass
 ```
 
-- sweep/base 和 sweep/v1、sweep/v2 包含原始预览、设置和报告。sweep/batch.json 保存方案和摘要。sweep/v1.wav、sweep/v2.wav 各自播放基准、0.5 秒静音、该方案，使用与 desk ab 相同的响度与真峰值处理。响度在每对内匹配，不同文件的播放电平可能不同。
-- 批次内复用基准音频及其响度。除磁盘缓存外，最多保留 256 MiB 处理后 PCM 引用，批次结束释放。此限制不代表进程总内存。关闭缓存会跳过节点复用。磁盘默认预算仍为每目录 1024 MiB，详见[缓存说明](cache.md)。
-- 批次先写临时目录，任一方案无效时不发布半成品，已算出的缓存仍可能复用。需要严格固定第三方音源时先 freeze。选中方案后将 batch.json 中对应的赋值对象传给 iterate 或 edit，并带上批次返回的 rev。
+- `sweep/base`, `sweep/v1`, `sweep/v2`, ... hold raw previews, settings, and reports. `sweep/batch.json` records all variant edit objects and summaries. `sweep/v1.wav`, `sweep/v2.wav`, ... each play the baseline, a 0.5-second pause, and the variant using the same loudness and true-peak matching as `desk ab` (loudness is matched within each pair; separate pair files may play at different levels).
+- Within a batch, baseline audio and loudness are reused, and up to 256 MiB of processed PCM node references are kept in memory until the batch ends (this bound does not cap total process memory). Passing `--no-cache` skips node reuse. The default disk cache budget remains 1024 MiB per directory (see [docs/cache.md](cache.md)).
+- Batches stage into a temporary directory and abort publication if any variant is invalid (already-computed cache entries may still be reused). Freeze nondeterministic third-party plugins beforehand when strict A/B repeatability matters. Once you pick a winner, pass its edit object from `batch.json` to `iterate` or `edit` together with the returned `rev`.

@@ -1,8 +1,8 @@
-# 三个不需要插件的练习
+# Plugin-Free Cookbook
 
-示例随二进制发布。每次给渲染指定新目录，`examples -o` 不覆盖文件。示例使用 format 2，小节从 1 开始，音符与自动化的拍数从 0 开始。下列命令在空目录运行，假定 desk 在 PATH 中。对已有工程操作时，先读取当前值，用 `--if-rev` 检查版本。
+The first three recipes are embedded in the `desk` binary (no repository checkout or external plugins required). Always render into a fresh output directory; `desk examples -o` refuses to overwrite existing files. All examples use Format 2: bars are 1-based (`start..end`, end exclusive), while note beats and automation beats start at `0`. On existing projects, read current values first with `get` and guard writes with `--if-rev`.
 
-## 调 FM Bass 的颗粒感
+## 1. Shaping FM Bass Grit
 
 ```sh
 desk examples neuro-bass -o bass.json
@@ -14,9 +14,9 @@ desk render bass.json --preview --focus Bass -o bass-b
 desk ab bass-a/mix.wav bass-b/mix.wav -o bass-ab.wav
 ```
 
-调制指数决定边带强弱。减小 LFO 深度，亮暗变化会收窄。单独改 `tracks.Bass.modular.nodes.teeth.delay_ms` 可控制梳状滤波的凹口间距，短延迟会把间距拉大。用 `describe comb` 查反馈范围。要比较单个变量，可以把这次 edit 拆成两轮。
+FM `index` controls sideband intensity; lowering `lfo.depth` narrows brightness movement. Editing `tracks.Bass.modular.nodes.teeth.delay_ms` alone moves the comb-filter notch spacing (shorter delays widen notch spacing). Check `desk describe comb` for feedback bounds, and split edits across separate runs when isolating one variable.
 
-## 保留低频的并行失真
+## 2. Sub-Safe Parallel Distortion
 
 ```sh
 desk examples parallel-distortion -o dirt.json
@@ -27,9 +27,9 @@ desk render dirt.json --preview -o grit-b
 desk view dirt.json --only Clean,Dirt
 ```
 
-Clean 直达总混，同时发送给 Dirt。回路依次高通、折叠失真、低通。用回路推子控制混入量。听低频变薄时，先独听 Clean，再提高回路高通频率，并检查总混的 `sub_mono_safe`。
+`Clean` routes straight to `master` and also sends to bus `Dirt`, which applies high-pass (`130 Hz`), `fold` saturation (4x oversampled), and low-pass (`5400 Hz`). Balance grit with `buses.Dirt.gain`. If the sub feels thinned out, audition `Clean` solo, raise `buses.Dirt.fx.keep_sub_clean.hz`, and verify `sub_mono_safe` on `master`.
 
-## 侧链与滤波自动化
+## 3. Sidechain Ducking and Filter Automation
 
 ```sh
 desk examples sidechain -o pump.json
@@ -40,6 +40,132 @@ desk render pump.json --preview --focus Pad -o pump-a
 desk report pump-a --track Pad --fx pump
 ```
 
-Pulse 的干声触发 Pad 衰减。缩短 release 可使音量更早回升。要调整触发强弱，改 threshold 或 Pulse 音源，改 Pulse 的推子不会改变干声侧链。Air 作为返回使用全湿混响，发送电平控制空间比例。
+`Pulse`'s dry output keys `Pad`'s `duck` processor. Shortening `release` brings the pad back earlier. To change trigger strength, adjust `threshold` or `Pulse`'s source—changing `Pulse`'s fader does not affect a dry sidechain key. Bus `Air` runs a 100%-wet FDN reverb controlled by `Pad`'s send level.
 
-更复杂的自动化见 `desk describe AutomationCurve`、`desk describe Breakpoint`、`desk describe LfoSpec`。在 JSON 中用 `{"lfo":{"shape":"sine","rate":{"beats":2},"center":800,"depth":300}}` 替换低通 hz，可以得到 500 至 1100 Hz 的周期扫频。
+For richer automation, inspect `desk describe AutomationCurve`, `desk describe Breakpoint`, and `desk describe LfoSpec`. Replacing a filter `hz` value with `{"lfo":{"shape":"sine","rate":{"beats":2},"center":800,"depth":300}}` sweeps continuously between 500 and 1100 Hz.
+
+## 4. Reusable Subgraphs, Expressive Lead, and Pure-Synthesis DrumRack
+
+Combine top-level `subgraphs` (expanded at compile time), expressive modular nodes (`velocity`, `key_track`, `Osc.sync_in`, per-note `slide` with `slide_only`), and a multi-pad `drum_rack` with cross-pad `choke_group` and named step-grid lanes:
+
+```json
+{
+  "format": 2,
+  "bpm": 140,
+  "bars": 2,
+  "subgraphs": {
+    "sync_core": {
+      "inputs": ["pitch_in", "amp_in"],
+      "params": { "cutoff": 2400, "sync_ratio": 2.5 },
+      "nodes": {
+        "master": { "type": "osc", "wave": "saw", "freq": "$pitch_in", "retrigger": true },
+        "sf": { "type": "math", "op": "mul", "a": "$pitch_in", "b": "$sync_ratio" },
+        "slave": { "type": "osc", "wave": "saw", "freq": "sf", "sync_in": "master", "retrigger": true },
+        "flt": { "type": "svf", "input": "slave", "mode": "lp", "hz": "$cutoff", "q": 1.3 },
+        "vca": { "type": "math", "op": "mul", "a": "flt", "b": "$amp_in" }
+      },
+      "output": "vca"
+    }
+  },
+  "patterns": {
+    "kit": {
+      "length_beats": 4,
+      "steps": {
+        "step_beats": 0.5,
+        "lanes": {
+          "kick": "X...x...",
+          "open_hat": "..x.....",
+          "closed_hat": "....X.x."
+        }
+      }
+    }
+  },
+  "tracks": {
+    "Lead": {
+      "gain": -6,
+      "modular": {
+        "polyphony": "mono",
+        "glide_ms": 60,
+        "slide_only": true,
+        "nodes": {
+          "p": { "type": "pitch" },
+          "env": { "type": "adsr", "attack_ms": 3, "decay_ms": 140, "sustain": 0.7, "release_ms": 80 },
+          "vel": { "type": "velocity", "curve": 1.0, "min": 0.25, "max": 1.0 },
+          "v_env": { "type": "math", "op": "mul", "a": "env", "b": "vel" },
+          "kt": { "type": "key_track", "root_midi": 60, "scale": 1000, "offset": 2000 },
+          "body": {
+            "type": "subgraph",
+            "name": "sync_core",
+            "inputs": { "pitch_in": "p", "amp_in": "v_env" },
+            "params": { "cutoff": "kt" }
+          }
+        },
+        "output": "body"
+      },
+      "notes": [
+        { "beat": 0, "dur": 1, "key": "D4", "vel": 0.7 },
+        { "beat": 1, "dur": 1, "key": "F4", "vel": 0.85 },
+        { "beat": 2, "dur": 2, "key": "A4", "vel": 1.0, "slide": true }
+      ]
+    },
+    "Kit": {
+      "gain": -4,
+      "drum_rack": {
+        "pads": [
+          {
+            "name": "kick",
+            "key": "C1",
+            "root_key": "C2",
+            "modular": {
+              "polyphony": "mono",
+              "nodes": {
+                "pe": { "type": "adsr", "attack_ms": 0.5, "decay_ms": 38, "sustain": 0, "release_ms": 10, "curve": 2.2 },
+                "p": { "type": "pitch", "mod_in": "pe", "mod_semitones": 28 },
+                "o": { "type": "osc", "wave": "sine", "freq": "p", "retrigger": true },
+                "ae": { "type": "adsr", "attack_ms": 1, "decay_ms": 180, "sustain": 0, "release_ms": 30 },
+                "out": { "type": "math", "op": "mul", "a": "o", "b": "ae" }
+              },
+              "output": "out"
+            }
+          },
+          {
+            "name": "open_hat",
+            "key": "A#1",
+            "choke_group": "hats",
+            "choke_fade_ms": 4,
+            "gain_db": -6,
+            "modular": {
+              "nodes": {
+                "n": { "type": "osc", "wave": "white_noise", "freq": 1000, "seed": 11 },
+                "hp": { "type": "svf", "input": "n", "mode": "hp", "hz": 7500, "q": 0.9 },
+                "e": { "type": "adsr", "attack_ms": 1, "decay_ms": 340, "sustain": 0, "release_ms": 100 },
+                "out": { "type": "math", "op": "mul", "a": "hp", "b": "e" }
+              },
+              "output": "out"
+            }
+          },
+          {
+            "name": "closed_hat",
+            "key": "F#1",
+            "choke_group": "hats",
+            "choke_fade_ms": 3,
+            "gain_db": -5,
+            "modular": {
+              "nodes": {
+                "n": { "type": "osc", "wave": "white_noise", "freq": 1000, "seed": 22 },
+                "hp": { "type": "svf", "input": "n", "mode": "hp", "hz": 8500, "q": 1.0 },
+                "e": { "type": "adsr", "attack_ms": 0.5, "decay_ms": 32, "sustain": 0, "release_ms": 12 },
+                "out": { "type": "math", "op": "mul", "a": "hp", "b": "e" }
+              },
+              "output": "out"
+            }
+          }
+        ]
+      },
+      "clips": [{ "pattern": "kit", "start_beat": 0, "repeat": 2 }]
+    }
+  }
+}
+```
+
+Inspect individual node and pad fields at any time with `desk describe node.velocity`, `desk describe node.key_track`, `desk describe node.subgraph`, and `desk describe DrumRackPadSpec`.
