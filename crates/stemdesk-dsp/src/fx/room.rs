@@ -572,9 +572,9 @@ impl AudioProcessor for FdnRoomFx {
         let width_b = self.ev_width.eval_block(&self.width, ctx, (0.0, 2.0));
 
         let mut line_gains = [0.0_f64; 8];
-        for i in 0..8 {
-            let d_sec = (self.line_lens[i] as f64) / self.sr;
-            line_gains[i] = 10.0_f64.powf(-3.0 * d_sec / self.seconds).min(0.998);
+        for (gain, &len) in line_gains.iter_mut().zip(&self.line_lens) {
+            let d_sec = (len as f64) / self.sr;
+            *gain = 10.0_f64.powf(-3.0 * d_sec / self.seconds).min(0.998);
         }
         let mod_rates = [0.19, 0.23, 0.29, 0.31, 0.37, 0.41, 0.43, 0.47];
         let mod_depth = 3.5 * (self.sr / 48_000.0);
@@ -621,10 +621,10 @@ impl AudioProcessor for FdnRoomFx {
             hadamard_8(&mut mixed);
 
             let in_scale = 0.25;
-            for ch in 0..8 {
+            for (ch, sample) in mixed.into_iter().enumerate() {
                 let inj = if ch % 2 == 0 { dl } else { dr } * in_scale;
                 let pos = self.line_pos[ch];
-                self.lines[ch][pos] = mixed[ch] + inj;
+                self.lines[ch][pos] = sample + inj;
                 self.line_pos[ch] = (pos + 1) % self.lines[ch].len();
             }
 

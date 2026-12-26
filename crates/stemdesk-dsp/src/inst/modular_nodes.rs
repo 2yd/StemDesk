@@ -87,21 +87,21 @@ impl CompiledInput {
                 let src = &bufs[*idx];
                 if delay.is_empty() {
                     if src.is_stereo {
-                        for i in 0..n {
-                            out[i] = 0.5 * (src.left[i] + src.right[i]);
+                        for (i, dst) in out[..n].iter_mut().enumerate() {
+                            *dst = 0.5 * (src.left[i] + src.right[i]);
                         }
                     } else {
                         out[..n].copy_from_slice(&src.left[..n]);
                     }
                 } else {
-                    for i in 0..n {
+                    for (i, dst) in out[..n].iter_mut().enumerate() {
                         let m = if src.is_stereo {
                             0.5 * (src.left[i] + src.right[i])
                         } else {
                             src.left[i]
                         };
                         let (dl, _) = delay.push_pop(m, 0.0);
-                        out[i] = dl;
+                        *dst = dl;
                     }
                 }
             }
@@ -966,8 +966,7 @@ impl ModularNodeRuntime {
                         out.is_stereo = true;
                         let nv = phases.len();
                         let norm = 1.0 / (nv as f64).sqrt();
-                        for i in 0..n {
-                            let f0 = scratch_a[i];
+                        for (i, &f0) in scratch_a[..n].iter().enumerate() {
                             let mut sl = 0.0;
                             let mut sr_s = 0.0;
                             for v in 0..nv {
@@ -985,16 +984,16 @@ impl ModularNodeRuntime {
                     }
                     OscWave::Sine => {
                         out.is_stereo = false;
-                        for i in 0..n {
-                            let dt = (scratch_a[i] / sr).clamp(0.0, 0.49);
+                        for (i, &freq) in scratch_a[..n].iter().enumerate() {
+                            let dt = (freq / sr).clamp(0.0, 0.49);
                             out.left[i] = (TAU * phases[0]).sin();
                             phases[0] = (phases[0] + dt).rem_euclid(1.0);
                         }
                     }
                     OscWave::Saw => {
                         out.is_stereo = false;
-                        for i in 0..n {
-                            let dt = (scratch_a[i] / sr).clamp(0.0, 0.49);
+                        for (i, &freq) in scratch_a[..n].iter().enumerate() {
+                            let dt = (freq / sr).clamp(0.0, 0.49);
                             let ph = phases[0];
                             out.left[i] = (2.0 * ph - 1.0) - poly_blep(ph, dt);
                             phases[0] = (ph + dt).rem_euclid(1.0);
@@ -1002,8 +1001,8 @@ impl ModularNodeRuntime {
                     }
                     OscWave::Square => {
                         out.is_stereo = false;
-                        for i in 0..n {
-                            let dt = (scratch_a[i] / sr).clamp(0.0, 0.49);
+                        for (i, &freq) in scratch_a[..n].iter().enumerate() {
+                            let dt = (freq / sr).clamp(0.0, 0.49);
                             let ph = phases[0];
                             let raw = if ph < 0.5 { 1.0 } else { -1.0 };
                             let b1 = poly_blep(ph, dt);
@@ -1014,8 +1013,8 @@ impl ModularNodeRuntime {
                     }
                     OscWave::Tri => {
                         out.is_stereo = false;
-                        for i in 0..n {
-                            let dt = (scratch_a[i] / sr).clamp(1e-6, 0.49);
+                        for (i, &freq) in scratch_a[..n].iter().enumerate() {
+                            let dt = (freq / sr).clamp(1e-6, 0.49);
                             let ph = phases[0];
                             let raw = if ph < 0.5 { 1.0 } else { -1.0 };
                             let sq =
@@ -1232,11 +1231,10 @@ impl ModularNodeRuntime {
                 for (idx, delay, gain_in) in inputs.iter_mut() {
                     gain_in.eval_mono(bufs, ctx, scratch_a);
                     let src = &bufs[*idx];
-                    for i in 0..n {
+                    for (i, &g) in scratch_a[..n].iter().enumerate() {
                         let sl = src.left[i];
                         let sr_s = if src.is_stereo { src.right[i] } else { sl };
                         let (dl, dr) = delay.push_pop(sl, sr_s);
-                        let g = scratch_a[i];
                         out.left[i] += dl * g;
                         if any_stereo {
                             out.right[i] += dr * g;
@@ -1572,13 +1570,12 @@ impl ModularNodeRuntime {
                 amount.eval_mono(bufs, ctx, scratch_a);
                 let src = &bufs[*input];
                 let a_env = (-1.0 / (sr * 0.050)).exp();
-                for i in 0..n {
+                for (i, &amt) in scratch_a[..n].iter().enumerate() {
                     let il = src.left[i];
                     let ir = if src.is_stereo { src.right[i] } else { il };
                     let (l, r) = in_delay.push_pop(il, ir);
                     let m = 0.5 * (l + r);
                     let s_hp = hp_s.process(0.5 * (l - r));
-                    let amt = scratch_a[i];
                     let s_scaled = if *rms_match {
                         let m_hp = hp_m.process(m);
                         *env_m = a_env * *env_m + (1.0 - a_env) * (m_hp * m_hp);

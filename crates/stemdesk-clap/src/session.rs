@@ -759,8 +759,8 @@ impl ClapAudioProcessor {
                 main_out.1.fill(0.0);
             }
             1 => {
-                for i in 0..n {
-                    let s = port[0][i] as f64;
+                for (i, &sample) in port[0][..n].iter().enumerate() {
+                    let s = sample as f64;
                     if !s.is_finite() {
                         return Err(ClapError::Message(format!(
                             "CLAP plugin '{}' produced non-finite sample at offset {i}",
@@ -772,9 +772,9 @@ impl ClapAudioProcessor {
                 }
             }
             _ => {
-                for i in 0..n {
-                    let l = port[0][i] as f64;
-                    let r = port[1][i] as f64;
+                for (i, (&left, &right)) in port[0][..n].iter().zip(&port[1][..n]).enumerate() {
+                    let l = left as f64;
+                    let r = right as f64;
                     if !l.is_finite() || !r.is_finite() {
                         return Err(ClapError::Message(format!(
                             "CLAP plugin '{}' produced non-finite stereo sample at offset {i}",

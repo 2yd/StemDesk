@@ -71,9 +71,9 @@ impl StackSource {
             let mut planner = RealFftPlanner::<f64>::new();
             let c2r = planner.plan_fft_inverse(TABLE_SIZE);
             let mut spec = c2r.make_input_vec();
-            for h in 1..=k {
+            for (bin, &amp) in spec[1..=k].iter_mut().zip(&self.spec.harmonics) {
                 // Unnormalized C2R: bins[h] = -0.5j * A_h -> sum A_h * sin(2*pi*h*n/N)
-                spec[h] = Complex64::new(0.0, -0.5 * self.spec.harmonics[h - 1]);
+                *bin = Complex64::new(0.0, -0.5 * amp);
             }
             let mut wave = c2r.make_output_vec();
             let mut scratch = c2r.make_scratch_vec();
@@ -127,7 +127,7 @@ impl AudioSource for StackSource {
         let legato_gap_frames = (0.035 * self.sr).round() as i64;
 
         let mut ev_idx = 0usize;
-        for i in 0..n {
+        for (i, spread) in spread_vals.into_iter().enumerate() {
             let global_frame = ctx.musical_start_frame + i as i64;
 
             while ev_idx < events.len() && (events[ev_idx].sample_offset as usize) == i {
@@ -204,7 +204,6 @@ impl AudioSource for StackSource {
             }
 
             let u_sec = (global_frame.max(0) as f64) / self.sr;
-            let spread = spread_vals[i];
 
             let mut sum_l = 0.0;
             let mut sum_r = 0.0;
