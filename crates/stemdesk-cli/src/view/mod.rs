@@ -342,9 +342,11 @@ pub fn export(cfg: ExportOptions) -> Result<Value> {
     )?;
     writeln!(
         writer,
-        "<script>\n{}\n{}\n</script></body></html>",
-        include_str!("viewer.js"),
-        include_str!("transport.js")
+        "<script>\n{}\n{}\n{}\n{}\n</script></body></html>",
+        include_str!("core.js"),
+        include_str!("canvas.js"),
+        include_str!("inspector.js"),
+        include_str!("app.js")
     )?;
     writer.flush()?;
     drop(writer);

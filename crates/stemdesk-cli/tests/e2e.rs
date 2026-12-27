@@ -553,3 +553,103 @@ fn view_compiles_patterns_tempo_and_clips_and_escapes_project_strings() {
     assert!(data["audio"].get("Muted").is_none());
     assert_eq!(data["audio"].as_object().unwrap().len(), 5);
 }
+
+#[test]
+fn view_exports_all_automation_and_per_note_bend_types_and_tolerates_future_schema() {
+    let tmp = tempfile::tempdir().unwrap();
+    let file = tmp.path().join("auto_kitchen_sink.json");
+    let out = tmp.path().join("auto_view.html");
+    let project = serde_json::json!({
+        "format": 2,
+        "bpm": 120,
+        "bars": 2,
+        "sample_rate": 44100,
+        "tempo_map": [
+            {"beat": 0.0, "bpm": 120.0, "curve": "linear"},
+            {"beat": 4.0, "bpm": 140.0}
+        ],
+        "buses": {
+            "SubBus": {
+                "gain": [[0.0, -6.0], [4.0, 0.0]]
+            }
+        },
+        "master": {
+            "gain": {"points": [{"beat": 0.0, "value": 0.0, "curve": "s_curve"}, {"beat": 8.0, "value": -2.0}]}
+        },
+        "tracks": {
+            "Lead_Main": {
+                "output": "SubBus",
+                "gain": {"points": [{"beat": 0.0, "value": -3.0, "curve": "exp", "tension": 2.5}, {"beat": 4.0, "value": 0.0}]},
+                "pan": [[0.0, -0.5], [4.0, 0.5]],
+                "modular": {
+                    "polyphony": "poly",
+                    "max_voices": 4,
+                    "nodes": {
+                        "p": {"type": "pitch"},
+                        "lfo_idx": {"type": "fm_osc", "freq": "p", "ratio": 2.0, "index": {"lfo": {"shape": "sine", "rate": {"beats": 1.0}, "center": 2.0, "depth": 1.5}}},
+                        "env_t": {"type": "env_curve", "mode": "beat_time", "points": [{"beat": 0.0, "value": 0.2}, {"beat": 4.0, "value": 1.0}]},
+                        "env_n": {"type": "env_curve", "mode": "note_time", "points": [{"beat": 0.0, "value": 1.0}, {"beat": 0.1, "value": 0.2}]},
+                        "vca": {"type": "math", "op": "mul", "a": "lfo_idx", "b": "env_t"}
+                    },
+                    "output": "vca"
+                },
+                "fx": [
+                    {"id": "filt", "type": "lp", "hz": {"points": [{"beat": 0.0, "value": 600.0}, {"beat": 4.0, "value": 4000.0}], "lfo": {"shape": "triangle", "rate": {"hz": 2.0}, "center": 0.0, "depth": 200.0}}, "wet": [[0.0, 0.4], [4.0, 1.0]]}
+                ],
+                "notes": [
+                    {"beat": 0.0, "dur": 1.5, "key": "C4", "vel": 0.9, "bend": [[0.0, -200.0], [0.08, 0.0]]},
+                    {"beat": 2.0, "dur": 1.5, "key": "E4", "vel": 0.8, "slide": true, "bend": {"unit": "beats", "points": [{"time": 0.0, "cents": 0.0, "curve": "log"}, {"time": 1.0, "cents": 300.0}]}}
+                ]
+            },
+            "Pad": {
+                "stack": {
+                    "voices": [[0.0, 0.5, 0.0]],
+                    "harmonics": [1.0, 0.4],
+                    "spread": {"points": [{"beat": 0.0, "value": 0.1}, {"beat": 4.0, "value": 1.2}]}
+                },
+                "notes": [[0.0, 2.0, 60, 0.7]]
+            },
+            "Kit": {
+                "drum_rack": {
+                    "pads": [{
+                        "name": "Kick",
+                        "key": 36,
+                        "modular": {
+                            "nodes": {
+                                "p": {"type": "pitch"},
+                                "o": {"type": "osc", "wave": "sine", "freq": "p"},
+                                "f": {"type": "svf", "input": "o", "mode": "lp", "hz": {"points": [{"beat": 0.0, "value": 180.0}, {"beat": 4.0, "value": 900.0}]}}
+                            },
+                            "output": "f"
+                        }
+                    }]
+                },
+                "notes": [[0.0, 0.5, 36, 0.9]]
+            }
+        }
+    });
+    fs::write(&file, project.to_string()).unwrap();
+    run_desk(&[
+        "view",
+        file.to_str().unwrap(),
+        "--single-file",
+        "--no-cache",
+        "-o",
+        out.to_str().unwrap(),
+    ]);
+    let html = fs::read_to_string(&out).unwrap();
+    let data = view_data(&html);
+
+    // Verify all automation and bend payloads are intact in the embedded IR
+    assert!(data["tracks"]["Lead_Main"]["source"]["notes"][0]["bend"].is_object());
+    assert_eq!(
+        data["tracks"]["Lead_Main"]["source"]["notes"][1]["bend"]["unit"],
+        "beats"
+    );
+    assert!(data["buses"]["SubBus"]["gain"].is_array());
+    assert!(data["master"]["gain"]["points"].is_array());
+    assert!(
+        data["tracks"]["Kit"]["source"]["spec"]["pads"][0]["modular"]["nodes"]["f"]["hz"]["points"]
+            .is_array()
+    );
+}

@@ -1,35 +1,40 @@
 <header>
   <div class="title"></div>
   <div class="controls">
-    <button id="home" title="回到开头 (Home)"></button
-    ><button id="play" title="播放或暂停 (空格)"></button
-    ><button id="loop" title="循环播放 (L)"></button>
+    <button id="home" aria-label="回到开头" title="回到开头 (Home)"></button>
+    <button id="play" aria-label="播放或暂停" title="播放 / 暂停 (空格)"></button>
+    <button id="loop" aria-label="循环播放" aria-pressed="false" title="循环播放 (L)"></button>
     <div id="position"><time>00:00.000</time><small class="mono" id="beat"></small></div>
     <div class="tempo mono">
-      <span><b id="bpm"></b><small>BPM</small></span
-      ><span id="meter"></span>
+      <span><b id="bpm"></b><small>BPM</small></span><span id="meter"></span>
     </div>
   </div>
-  <div class="status"><button id="ear" title="切回总混 (Esc)"></button></div>
+  <div class="header-right">
+    <button id="ear" title="切换总混 / 独听 (Esc)"></button>
+    <button id="toggleSide" class="icon-btn on" aria-label="切换右侧详情栏" aria-pressed="true" title="显示 / 隐藏右侧详情栏 (I)"></button>
+  </div>
 </header>
 <main>
   <section class="arrange">
     <div class="tools">
-      <b>编排 <small></small></b>
+      <div class="tool-left">
+        <div class="search-wrap">
+          <span class="search-ico" aria-hidden="true"></span>
+          <input id="filter" type="search" placeholder="筛选轨道 (/)" aria-label="按名称筛选轨道" autocomplete="off" spellcheck="false" />
+          <button id="filterClear" hidden aria-label="清除筛选" title="清除筛选 (Esc)"></button>
+        </div>
+        <small id="stats"></small>
+      </div>
       <div class="tool-right">
-        <div class="zoom" title="横向时间缩放 (Ctrl+滚轮 / - / + / 0)">
-          <button id="zout" title="时间缩小 (-)">−</button
-          ><button id="zfit" class="mono" title="适应全曲 (0)">100%</button
-          ><button id="zin" title="时间放大 (+)">+</button>
+        <button id="autoMode" hidden aria-pressed="false" title="展开 / 收起时间轴自动化轨 (A)"></button>
+        <div class="seg"><button id="notes">音符</button><button id="waves">波形</button></div>
+        <div class="zoom" title="横向时间缩放 (Ctrl+滚轮 / - / + / 0)；竖向缩放用 Alt+滚轮 或双击轨名">
+          <button id="zout" aria-label="缩小时间轴" title="缩小 (-)">−</button
+          ><button id="zfit" class="mono" title="还原全曲 (0)">100%</button
+          ><button id="zin" aria-label="放大时间轴" title="放大 (+)">+</button>
         </div>
-        <div class="zoom vzoom" title="竖向轨高缩放 (Alt+滚轮 / [ / ])，也可拖轨底边或双击轨名单独放大">
-          <button id="vzout" title="降低轨高 ([)">↕−</button
-          ><button id="vzreset" class="mono" title="重置所有轨高">42px</button
-          ><button id="vzin" title="增高轨高 (])">↕+</button>
-        </div>
-        <button id="follow" class="on" title="播放时自动跟随视口 (F)">跟随</button>
-        <div class="tabs"><button id="notes">音符</button><button id="waves">波形</button></div>
-        <button id="expand"></button>
+        <button id="follow" class="on" aria-pressed="true" title="播放时视口自动跟随 (F)">跟随</button>
+        <button id="expand" title="展开或折叠全部分组"></button>
       </div>
     </div>
     <div id="timeline">
@@ -48,12 +53,12 @@
     </div>
     <div id="bus"><div class="name">输出</div></div>
   </section>
-  <aside>
+  <aside id="sidebar">
     <div class="asideTop flex between">
       <span>轨道详情</span>
       <div class="flex">
-        <button id="prev" title="上一轨"></button><span id="number" class="mono"></span
-        ><button id="next" title="下一轨"></button>
+        <button id="prev" aria-label="上一轨" title="上一轨"></button><span id="number" class="mono"></span
+        ><button id="next" aria-label="下一轨" title="下一轨"></button>
       </div>
     </div>
     <div id="info">
@@ -63,5 +68,5 @@
     </div>
   </aside>
 </main>
-<div id="tip"></div>
+<div id="tip" role="status" aria-live="off"></div>
 <div id="message" role="alert"></div>
