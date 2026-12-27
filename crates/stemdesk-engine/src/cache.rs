@@ -575,16 +575,31 @@ impl CacheStore {
     }
 
     pub fn store_layer_b(&self, key: &blake3::Hash, entry: &LayerBEntry) {
+        self.store_layer_b_ref(
+            key,
+            &entry.post_fader,
+            entry.pre_fader.as_ref(),
+            &entry.telemetry,
+        );
+    }
+
+    pub fn store_layer_b_ref(
+        &self,
+        key: &blake3::Hash,
+        post_fader: &StereoBuffer,
+        pre_fader: Option<&StereoBuffer>,
+        telemetry: &[ProcessorTelemetry],
+    ) {
         if !self.enabled {
             return;
         }
-        let Ok(tele_bytes) = serde_json::to_vec(&entry.telemetry) else {
+        let Ok(tele_bytes) = serde_json::to_vec(telemetry) else {
             return;
         };
         let Ok(tele_len) = u32::try_from(tele_bytes.len()) else {
             return;
         };
-        let frames = entry.post_fader.len() + entry.pre_fader.as_ref().map_or(0, StereoBuffer::len);
+        let frames = post_fader.len() + pre_fader.map_or(0, StereoBuffer::len);
         if !self.reserve(28 + tele_len as u64 + 16 * frames as u64) {
             return;
         }
@@ -592,15 +607,15 @@ impl CacheStore {
         self.write_atomic(&path, |w| {
             w.write_all(MAGIC_LAYER_B)?;
             w.write_all(&ENGINE_CACHE_VERSION.to_le_bytes())?;
-            w.write_all(&entry.post_fader.sample_rate.to_le_bytes())?;
-            let has_pre = u8::from(entry.pre_fader.is_some());
+            w.write_all(&post_fader.sample_rate.to_le_bytes())?;
+            let has_pre = u8::from(pre_fader.is_some());
             w.write_all(&[has_pre, 0, 0, 0])?;
-            w.write_all(&(entry.post_fader.len() as u64).to_le_bytes())?;
+            w.write_all(&(post_fader.len() as u64).to_le_bytes())?;
             w.write_all(&tele_len.to_le_bytes())?;
             w.write_all(&tele_bytes)?;
-            write_f64_slice(w, &entry.post_fader.left)?;
-            write_f64_slice(w, &entry.post_fader.right)?;
-            if let Some(pre) = &entry.pre_fader {
+            write_f64_slice(w, &post_fader.left)?;
+            write_f64_slice(w, &post_fader.right)?;
+            if let Some(pre) = pre_fader {
                 write_f64_slice(w, &pre.left)?;
                 write_f64_slice(w, &pre.right)?;
             }

@@ -33,8 +33,8 @@ use crate::strip::{
 
 pub struct ExecutionOutput {
     pub master_raw: StereoBuffer,
-    pub track_stems_raw: BTreeMap<String, StereoBuffer>,
-    pub bus_stems_raw: BTreeMap<String, StereoBuffer>,
+    pub track_stems_raw: BTreeMap<String, Arc<StereoBuffer>>,
+    pub bus_stems_raw: BTreeMap<String, Arc<StereoBuffer>>,
     pub fx_telemetry: BTreeMap<String, Vec<ProcessorTelemetry>>,
     pub pdc: PdcPlan,
     pub window: RenderWindow,
@@ -369,8 +369,8 @@ pub(crate) fn execute_with_reuse(
 
     let counters = CacheCounters::default();
     let mut node_outputs: HashMap<NodeId, NodeOutputs> = HashMap::new();
-    let mut track_stems_raw: BTreeMap<String, StereoBuffer> = BTreeMap::new();
-    let mut bus_stems_raw: BTreeMap<String, StereoBuffer> = BTreeMap::new();
+    let mut track_stems_raw: BTreeMap<String, Arc<StereoBuffer>> = BTreeMap::new();
+    let mut bus_stems_raw: BTreeMap<String, Arc<StereoBuffer>> = BTreeMap::new();
     let mut fx_telemetry: BTreeMap<String, Vec<ProcessorTelemetry>> = BTreeMap::new();
 
     let exec_result = (|| -> Result<(), EngineError> {
@@ -627,12 +627,12 @@ pub(crate) fn execute_with_reuse(
                     match &node {
                         NodeId::Track(id) => {
                             if let Some(pf) = &out.post_fader {
-                                track_stems_raw.insert(id.clone(), (**pf).clone());
+                                track_stems_raw.insert(id.clone(), Arc::clone(pf));
                             }
                         }
                         NodeId::Bus(id) => {
                             if let Some(pf) = &out.post_fader {
-                                bus_stems_raw.insert(id.clone(), (**pf).clone());
+                                bus_stems_raw.insert(id.clone(), Arc::clone(pf));
                             }
                         }
                         NodeId::Master => {}
@@ -674,7 +674,7 @@ pub(crate) fn execute_with_reuse(
     let master_raw = node_outputs
         .remove(&NodeId::Master)
         .and_then(|o| o.post_fader)
-        .map(|arc| (*arc).clone())
+        .map(|arc| Arc::try_unwrap(arc).unwrap_or_else(|a| (*a).clone()))
         .ok_or_else(|| EngineError::Message("Master output missing after DAG execution".into()))?;
 
     let elapsed_ms = started_at.elapsed().as_millis() as u64;
@@ -913,14 +913,7 @@ fn execute_node_task(
         }
 
         if let Some(key) = task.layer_b_key {
-            cache.store_layer_b(
-                &key,
-                &LayerBEntry {
-                    post_fader: buf.clone(),
-                    pre_fader: pre_fader_buf.clone(),
-                    telemetry: tele_list.clone(),
-                },
-            );
+            cache.store_layer_b_ref(&key, &buf, pre_fader_buf.as_ref(), &tele_list);
         }
 
         (pre_fader_buf.map(Arc::new), Some(Arc::new(buf)), tele_list)

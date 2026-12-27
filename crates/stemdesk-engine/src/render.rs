@@ -4,6 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use stemdesk_schema::{
@@ -119,6 +120,24 @@ fn trim_and_loop(
     wrapped
 }
 
+fn trim_and_loop_owned(
+    raw: Arc<StereoBuffer>,
+    preroll: usize,
+    node_delay: usize,
+    out_len: usize,
+    loop_render: bool,
+    bar_frames: usize,
+) -> StereoBuffer {
+    if preroll == 0
+        && node_delay == 0
+        && raw.len() == out_len
+        && (!loop_render || bar_frames == 0 || out_len <= bar_frames)
+    {
+        return Arc::try_unwrap(raw).unwrap_or_else(|arc| (*arc).clone());
+    }
+    trim_and_loop(&raw, preroll, node_delay, out_len, loop_render, bar_frames)
+}
+
 /// Renders `ir` into an atomic staged output directory containing `mix.wav`,
 /// optional `tracks/*.wav` + `buses/*.wav`, `report.json`, and portable `settings.json`.
 pub fn render_project(
@@ -166,22 +185,23 @@ pub fn render_with_reuse(
 
     let stage = StagingDir::create(&opts.output_dir, "desk")?;
 
-    // 1. Trim (& optionally loop-wrap) all audible tracks, buses, and master
+    // 1. Trim (& optionally loop-wrap) all audible tracks, buses, and master,
+    //    consuming raw Arcs one by one so peak RAM stays ~1x instead of ~2x.
     let mut track_stems: BTreeMap<String, StereoBuffer> = BTreeMap::new();
-    for (id, raw) in &exec.track_stems_raw {
+    for (id, raw) in exec.track_stems_raw {
         let d = exec
             .pdc
             .node_plan(&NodeId::Track(id.clone()))
             .postfader_delay;
-        let trimmed = trim_and_loop(raw, preroll, d, out_len, opts.loop_render, bar_frames);
-        track_stems.insert(id.clone(), trimmed);
+        let trimmed = trim_and_loop_owned(raw, preroll, d, out_len, opts.loop_render, bar_frames);
+        track_stems.insert(id, trimmed);
     }
 
     let mut bus_stems: BTreeMap<String, StereoBuffer> = BTreeMap::new();
-    for (id, raw) in &exec.bus_stems_raw {
+    for (id, raw) in exec.bus_stems_raw {
         let d = exec.pdc.node_plan(&NodeId::Bus(id.clone())).postfader_delay;
-        let trimmed = trim_and_loop(raw, preroll, d, out_len, opts.loop_render, bar_frames);
-        bus_stems.insert(id.clone(), trimmed);
+        let trimmed = trim_and_loop_owned(raw, preroll, d, out_len, opts.loop_render, bar_frames);
+        bus_stems.insert(id, trimmed);
     }
 
     let master_delay = exec.pdc.node_plan(&NodeId::Master).postfader_delay;
@@ -193,6 +213,7 @@ pub fn render_with_reuse(
         opts.loop_render,
         bar_frames,
     );
+    drop(exec.master_raw);
 
     // Linear anti-click tail fade on full non-loop render with tail > 0 (matches engine.py)
     if !opts.loop_render && exec.window.is_full_render && ir.tail_secs > 0.0 {
