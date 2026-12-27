@@ -3,11 +3,11 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-use crate::param::Param;
+use crate::param::{Param, interpolate_segment};
 use crate::spec::{
-    DetectorMode, EqBandSpec, ImagePhase, ModularSpec, PresetRef, RoomMode, SaturateMode, SendTap,
-    SidechainTap, StackFilterSpec, StretchMode, ZoneAdsrSpec, ZoneFilterSpec, ZoneMode,
-    ZonePitchEnvSpec,
+    DetectorMode, EqBandSpec, ImagePhase, ModularSpec, NoteBendPoint, NoteBendTimeUnit, PresetRef,
+    RoomMode, SaturateMode, SendTap, SidechainTap, StackFilterSpec, StretchMode, ZoneAdsrSpec,
+    ZoneFilterSpec, ZoneMode, ZonePitchEnvSpec,
 };
 use crate::tempo::TempoMap;
 
@@ -94,6 +94,42 @@ pub struct CanonicalAudioClip {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CanonicalNoteBend {
+    pub unit: NoteBendTimeUnit,
+    pub points: Vec<NoteBendPoint>,
+}
+
+impl CanonicalNoteBend {
+    /// Evaluates pitch bend offset in cents at `(note_age_sec, note_age_beats)`.
+    /// Holds the first point's value before `points[0].time` and the last point's value
+    /// after `points.last().time`, matching `eval_breakpoints`.
+    pub fn eval_at(&self, note_age_sec: f64, note_age_beats: f64) -> f64 {
+        if self.points.is_empty() {
+            return 0.0;
+        }
+        let pos = match self.unit {
+            NoteBendTimeUnit::Seconds => note_age_sec,
+            NoteBendTimeUnit::Beats => note_age_beats,
+        };
+        if pos <= self.points[0].time {
+            return self.points[0].cents;
+        }
+        let last = &self.points[self.points.len() - 1];
+        if pos >= last.time {
+            return last.cents;
+        }
+        let idx = self
+            .points
+            .partition_point(|p| p.time <= pos)
+            .saturating_sub(1);
+        let p0 = &self.points[idx];
+        let p1 = &self.points[idx + 1];
+        let u = ((pos - p0.time) / (p1.time - p0.time)).clamp(0.0, 1.0);
+        interpolate_segment(p0.cents, p1.cents, u, p0.curve, p0.tension)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CanonicalNoteEvent {
     pub beat: f64,
     pub duration_beats: f64,
@@ -104,6 +140,8 @@ pub struct CanonicalNoteEvent {
     pub channel: u8,
     #[serde(default)]
     pub slide: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bend: Option<CanonicalNoteBend>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

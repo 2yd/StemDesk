@@ -11,16 +11,17 @@ use crate::error::SchemaError;
 use crate::ir::{
     AudioEdge, AudioEdgeKind, CanonicalAudioClip, CanonicalBus, CanonicalClapInstrument,
     CanonicalDrumRack, CanonicalDrumRackPad, CanonicalFx, CanonicalFxKind, CanonicalMaster,
-    CanonicalNoteEvent, CanonicalPreset, CanonicalProject, CanonicalSampler, CanonicalSamplerZone,
-    CanonicalSection, CanonicalSend, CanonicalSidechain, CanonicalSource, CanonicalStack,
-    CanonicalTrack, DagTopology, NodeId, SidechainEdge, TapKind,
+    CanonicalNoteBend, CanonicalNoteEvent, CanonicalPreset, CanonicalProject, CanonicalSampler,
+    CanonicalSamplerZone, CanonicalSection, CanonicalSend, CanonicalSidechain, CanonicalSource,
+    CanonicalStack, CanonicalTrack, DagTopology, NodeId, SidechainEdge, TapKind,
 };
-use crate::param::{Param, SignalOrParam, validate_finite_range};
+use crate::param::{CurveKind, Param, SignalOrParam, validate_finite_range};
 use crate::spec::{
     AudioClipSpec, ClapFxSpec, ClapInstrumentSpec, DrumRackSpec, FxSpec, FxV1, MidiClipSpec,
-    ModularNodeSpec, ModularSpec, NoteInput, NoteKey, PatternSpec, PolyphonyMode, PresetRef,
-    ProjectDocument, ProjectV1, ProjectV2, RoomMode, SamplerSpec, SendSpec, SendTap, SidechainSpec,
-    SidechainTap, StackSpec, StretchMode, SubgraphSpec, TrackClipSpec, TrackSpec, TrackV1,
+    ModularNodeSpec, ModularSpec, NoteBendInput, NoteBendPoint, NoteBendTimeUnit, NoteInput,
+    NoteKey, PatternSpec, PolyphonyMode, PresetRef, ProjectDocument, ProjectV1, ProjectV2,
+    RoomMode, SamplerSpec, SendSpec, SendTap, SidechainSpec, SidechainTap, StackSpec, StretchMode,
+    SubgraphSpec, TrackClipSpec, TrackSpec, TrackV1,
 };
 use crate::tempo::{TempoMap, TimeSig};
 
@@ -687,6 +688,7 @@ fn lower_v1_source(
                 pan: 0.0,
                 channel: 0,
                 slide: false,
+                bend: None,
             });
         }
         out
@@ -715,6 +717,7 @@ fn lower_v1_source(
                 pan: 0.0,
                 channel: n.channel,
                 slide: false,
+                bend: None,
             })
             .collect()
     };
@@ -1614,6 +1617,7 @@ fn lower_v2_performance(
                     pan: 0.0,
                     channel: n.channel,
                     slide: false,
+                    bend: None,
                 });
             }
         }
@@ -1656,6 +1660,48 @@ fn lower_v2_performance(
     Ok(out)
 }
 
+fn validate_and_lower_note_bend(
+    track_name: &str,
+    input: &NoteBendInput,
+) -> Result<CanonicalNoteBend, SchemaError> {
+    let (unit, points) = match input {
+        NoteBendInput::Compact(pts) => (
+            NoteBendTimeUnit::Seconds,
+            pts.iter()
+                .map(|&[time, cents]| NoteBendPoint {
+                    time,
+                    cents,
+                    curve: CurveKind::Linear,
+                    tension: None,
+                })
+                .collect::<Vec<_>>(),
+        ),
+        NoteBendInput::Detailed(d) => (d.unit, d.points.clone()),
+    };
+    if points.is_empty() || points.len() > 256 {
+        return Err(SchemaError::validation(format!(
+            "{track_name}: note.bend must have 1..=256 points, got {}",
+            points.len()
+        )));
+    }
+    let mut prev = f64::NEG_INFINITY;
+    for pt in &points {
+        validate_finite_range(pt.time, 0.0, 1e6, "note.bend.time")?;
+        if pt.time <= prev {
+            return Err(SchemaError::validation(format!(
+                "{track_name}: note.bend times must strictly increase (got {} after {prev})",
+                pt.time
+            )));
+        }
+        validate_finite_range(pt.cents, -4800.0, 4800.0, "note.bend.cents")?;
+        if let Some(k) = pt.tension {
+            validate_finite_range(k, 0.25, 16.0, "note.bend.tension")?;
+        }
+        prev = pt.time;
+    }
+    Ok(CanonicalNoteBend { unit, points })
+}
+
 fn parse_note_input(
     track_name: &str,
     input: &NoteInput,
@@ -1679,6 +1725,7 @@ fn parse_note_input(
                 pan: 0.0,
                 channel: 0,
                 slide: false,
+                bend: None,
             })
         }
         NoteInput::Rich(r) => {
@@ -1695,6 +1742,10 @@ fn parse_note_input(
                     r.channel
                 )));
             }
+            let bend = match &r.bend {
+                Some(b) => Some(validate_and_lower_note_bend(track_name, b)?),
+                None => None,
+            };
             Ok(CanonicalNoteEvent {
                 beat: r.beat,
                 duration_beats: r.dur,
@@ -1704,6 +1755,7 @@ fn parse_note_input(
                 pan: r.pan,
                 channel: r.channel,
                 slide: r.slide,
+                bend,
             })
         }
     }
@@ -1834,6 +1886,7 @@ fn lower_midi_clip(
                 pan: proto.event.pan,
                 channel: proto.event.channel,
                 slide: proto.event.slide,
+                bend: proto.event.bend.clone(),
             });
         }
     }
@@ -1937,6 +1990,7 @@ fn expand_pattern(
                             pan: 0.0,
                             channel: 0,
                             slide: false,
+                            bend: None,
                         },
                         probability: 1.0,
                     });
@@ -4959,5 +5013,79 @@ mod tests {
         assert!(
             compile_project(&parse_project(missing_in).unwrap(), Path::new("."), None).is_err()
         );
+    }
+
+    #[test]
+    fn per_note_bend_validation_and_eval() {
+        let json = r#"{
+            "format": 2,
+            "bpm": 120,
+            "bars": 2,
+            "patterns": {
+                "p": {
+                    "length_beats": 4,
+                    "notes": [
+                        {
+                            "beat": 0, "dur": 1, "key": "C4", "vel": 0.9,
+                            "bend": [[0.0, -200.0], [0.04, -200.0], [0.08, 0.0]]
+                        },
+                        {
+                            "beat": 1, "dur": 1, "key": "D4", "vel": 0.85,
+                            "bend": {
+                                "unit": "beats",
+                                "points": [
+                                    {"time": 0.0, "cents": 0.0, "curve": "exp", "tension": 3.0},
+                                    {"time": 0.5, "cents": -3200.0}
+                                ]
+                            }
+                        },
+                        [2, 1, 64, 0.8]
+                    ]
+                }
+            },
+            "tracks": {
+                "Lead": {
+                    "stack": { "voices": [[0, 1, 0]], "harmonics": [1.0] },
+                    "clips": [{ "pattern": "p", "start_beat": 0, "repeat": 2 }]
+                }
+            }
+        }"#;
+        let doc = parse_project(json).expect("parse per-note bend");
+        let ir = compile_project(&doc, Path::new("."), None).expect("compile per-note bend");
+        let notes = ir.tracks["Lead"].source.notes();
+        assert_eq!(notes.len(), 6);
+        let b0 = notes[0].bend.as_ref().expect("compact bend preserved");
+        assert_eq!(b0.unit, NoteBendTimeUnit::Seconds);
+        assert_eq!(b0.points.len(), 3);
+        assert!((b0.eval_at(0.0, 0.0) - (-200.0)).abs() < 1e-12);
+        assert!((b0.eval_at(0.06, 0.0) - (-100.0)).abs() < 1e-12);
+        assert!((b0.eval_at(0.2, 0.0) - 0.0).abs() < 1e-12);
+        assert_eq!(notes[3].bend, notes[0].bend);
+        let b1 = notes[1].bend.as_ref().expect("detailed bend preserved");
+        assert_eq!(b1.unit, NoteBendTimeUnit::Beats);
+        assert!((b1.eval_at(99.0, 0.5) - (-3200.0)).abs() < 1e-12);
+        assert!(notes[2].bend.is_none());
+        let note2_json = serde_json::to_string(&notes[2]).unwrap();
+        assert!(
+            !note2_json.contains("bend"),
+            "unexpected bend in {note2_json}"
+        );
+
+        for bad_bend in [
+            "[]",
+            "[[0.05, 0], [0.05, 100]]",
+            "[[0.1, 0], [0.05, 100]]",
+            "[[0.0, -5000]]",
+            r#"{"points": [{"time": 0, "cents": 0, "tension": 0.1}]}"#,
+        ] {
+            let bad = format!(
+                r#"{{"format":2,"bpm":120,"bars":1,"tracks":{{"T":{{"stack":{{"voices":[[0,1,0]],"harmonics":[1.0]}},"notes":[{{"beat":0,"dur":1,"key":60,"vel":0.8,"bend":{bad_bend}}}]}}}}}}"#
+            );
+            let parsed = parse_project(&bad).expect("json syntax valid");
+            assert!(
+                compile_project(&parsed, Path::new("."), None).is_err(),
+                "expected validation error for bend={bad_bend}"
+            );
+        }
     }
 }

@@ -121,10 +121,10 @@ pub fn bounds(kind: &str, name: &str, k: &str) -> &'static str {
 pub fn tip(kind: &str, name: &str) -> &'static str {
     match (kind, name) {
         (_, "stack") => {
-            "voices [cents,linear gain,pan] per layer. harmonics starts at fundamental. Add notes on the track."
+            "voices [cents,linear gain,pan] per layer. harmonics starts at fundamental. Notes support per-note bend curves."
         }
         (_, "modular") => {
-            "Connect nodes by ID. Supports slide_only per-note glide and reusable project subgraphs. See examples neuro-bass."
+            "Connect nodes by ID. Supports slide_only per-note glide, per-note MPE bend curves (note.bend), and reusable project subgraphs. See examples neuro-bass."
         }
         (_, "drum_rack") => {
             "Multi-pad pure-synthesis drum kit with per-pad modular graphs, choke_group, and step-grid pad lane names. See describe DrumRackPadSpec."

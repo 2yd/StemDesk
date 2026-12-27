@@ -7,9 +7,9 @@ use std::sync::Arc;
 
 use stemdesk_dsp::inst::AssetBank;
 use stemdesk_schema::{
-    AudioEdgeKind, AudioProcessor, AudioSource, BlockNoteEvent, CanonicalFx, CanonicalSource,
-    NodeId, NoteEventKind, Param, ProcessContext, ProcessorTelemetry, StereoBuffer, TapKind,
-    TempoMap, db_to_amp,
+    AudioEdgeKind, AudioProcessor, AudioSource, BlockNoteEvent, CanonicalFx, CanonicalNoteBend,
+    CanonicalSource, NodeId, NoteEventKind, Param, ProcessContext, ProcessorTelemetry,
+    StereoBuffer, TapKind, TempoMap, db_to_amp,
 };
 
 use crate::EngineError;
@@ -52,6 +52,7 @@ pub fn render_builtin_source(
         pitch_offset_cents: f64,
         pan: f64,
         slide: bool,
+        bend: Option<Arc<CanonicalNoteBend>>,
     }
     let mut frame_notes: Vec<FrameNote> = notes
         .iter()
@@ -70,6 +71,7 @@ pub fn render_builtin_source(
                 pitch_offset_cents: n.pitch_offset_cents,
                 pan: n.pan,
                 slide: n.slide,
+                bend: n.bend.as_ref().map(|b| Arc::new(b.clone())),
             }
         })
         .collect();
@@ -104,6 +106,7 @@ pub fn render_builtin_source(
                         pitch_offset_cents: note.pitch_offset_cents,
                         pan: note.pan,
                         slide: note.slide,
+                        bend: note.bend.clone(),
                     },
                 });
             }

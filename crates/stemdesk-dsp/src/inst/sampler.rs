@@ -1,9 +1,9 @@
 use std::sync::Arc;
 
 use stemdesk_schema::{
-    AudioSource, BlockNoteEvent, CanonicalSampler, CanonicalSamplerZone, NoteEventKind,
-    ProcessContext, StereoBlockMut, StereoBuffer, ZoneAdsrSpec, ZoneFilterSpec, ZoneMode,
-    ZonePitchEnvSpec, db_to_amp,
+    AudioSource, BlockNoteEvent, CanonicalNoteBend, CanonicalSampler, CanonicalSamplerZone,
+    NoteBendTimeUnit, NoteEventKind, ProcessContext, StereoBlockMut, StereoBuffer, ZoneAdsrSpec,
+    ZoneFilterSpec, ZoneMode, ZonePitchEnvSpec, db_to_amp,
 };
 
 use crate::dsp_core::TptSvf;
@@ -34,6 +34,8 @@ struct SamplerVoice {
     end_f: usize,
     base_ratio: f64,
     age_samples: u64,
+    note_start_beat: f64,
+    bend: Option<Arc<CanonicalNoteBend>>,
     // Amp envelope
     env_stage: EnvStage,
     env_val: f64,
@@ -122,16 +124,26 @@ impl AudioSource for SamplerSource {
 
         let mut ev_idx = 0usize;
         for i in 0..n {
+            let global_frame = ctx.musical_start_frame + i as i64;
             while ev_idx < events.len() && (events[ev_idx].sample_offset as usize) == i {
-                match events[ev_idx].kind {
+                match &events[ev_idx].kind {
                     NoteEventKind::NoteOn {
                         key,
                         velocity,
                         channel,
                         pitch_offset_cents,
                         pan,
+                        bend,
                         ..
                     } => {
+                        let key = *key;
+                        let velocity = *velocity;
+                        let channel = *channel;
+                        let pitch_offset_cents = *pitch_offset_cents;
+                        let pan = *pan;
+                        let note_start_beat = ctx
+                            .tempo_map
+                            .frame_to_beat(global_frame.max(0) as u64, ctx.sample_rate);
                         for zi in 0..self.zones.len() {
                             let z = &self.zones[zi].spec;
                             if key < z.key_lo || key > z.key_hi {
@@ -202,6 +214,8 @@ impl AudioSource for SamplerSource {
                                 end_f,
                                 base_ratio,
                                 age_samples: 0,
+                                note_start_beat,
+                                bend: bend.clone(),
                                 env_stage,
                                 env_val,
                                 choking: false,
@@ -213,6 +227,8 @@ impl AudioSource for SamplerSource {
                         }
                     }
                     NoteEventKind::NoteOff { key, channel } => {
+                        let key = *key;
+                        let channel = *channel;
                         for v in &mut self.voices {
                             if v.key == key
                                 && v.channel == channel
@@ -331,19 +347,32 @@ impl AudioSource for SamplerSource {
                 sum_l += sl * g * pan_l;
                 sum_r += sr_s * g * pan_r;
 
-                // Advance playback position with optional exponential pitch envelope
+                // Advance playback position with optional exponential pitch envelope & per-note bend
+                let t = (v.age_samples as f64) / self.sr;
                 let pitch_mod = if let Some(ZonePitchEnvSpec {
                     semitones,
                     decay_ms,
                 }) = z.spec.pitch_env
                 {
-                    let t = (v.age_samples as f64) / self.sr;
                     let d = (decay_ms * 0.001).max(1e-4);
                     2.0_f64.powf((semitones * (-t / d).exp()) / 12.0)
                 } else {
                     1.0
                 };
-                let step = v.base_ratio * pitch_mod;
+                let bend_mod = if let Some(ref nb) = v.bend {
+                    let age_beats = if nb.unit == NoteBendTimeUnit::Beats {
+                        (ctx.tempo_map
+                            .frame_to_beat(global_frame.max(0) as u64, ctx.sample_rate)
+                            - v.note_start_beat)
+                            .max(0.0)
+                    } else {
+                        0.0
+                    };
+                    2.0_f64.powf(nb.eval_at(t, age_beats) / 1200.0)
+                } else {
+                    1.0
+                };
+                let step = v.base_ratio * pitch_mod * bend_mod;
                 if reverse {
                     v.pos -= step;
                 } else {

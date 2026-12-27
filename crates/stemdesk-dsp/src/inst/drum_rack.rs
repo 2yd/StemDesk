@@ -131,7 +131,7 @@ impl AudioSource for DrumRackSource {
             }
 
             while ev_idx < events.len() && (events[ev_idx].sample_offset as usize) <= cursor {
-                match events[ev_idx].kind {
+                match &events[ev_idx].kind {
                     NoteEventKind::NoteOn {
                         key,
                         velocity,
@@ -140,7 +140,15 @@ impl AudioSource for DrumRackSource {
                         pitch_offset_cents,
                         pan,
                         slide,
+                        bend,
                     } => {
+                        let key = *key;
+                        let velocity = *velocity;
+                        let channel = *channel;
+                        let duration_frames = *duration_frames;
+                        let pitch_offset_cents = *pitch_offset_cents;
+                        let pan = *pan;
+                        let slide = *slide;
                         matched_pads.clear();
                         for (pi, pad) in self.pads.iter().enumerate() {
                             if key >= pad.spec.key_lo
@@ -186,11 +194,14 @@ impl AudioSource for DrumRackSource {
                                     pitch_offset_cents,
                                     pan,
                                     slide,
+                                    bend: bend.clone(),
                                 },
                             });
                         }
                     }
                     NoteEventKind::NoteOff { key, channel } => {
+                        let key = *key;
+                        let channel = *channel;
                         for pad in &mut self.pads {
                             if key >= pad.spec.key_lo && key <= pad.spec.key_hi {
                                 let mapped_key = pad.map_key(key);

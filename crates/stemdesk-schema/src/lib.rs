@@ -17,9 +17,9 @@ pub use error::SchemaError;
 pub use ir::{
     AudioEdge, AudioEdgeKind, CanonicalAudioClip, CanonicalBus, CanonicalClapInstrument,
     CanonicalDrumRack, CanonicalDrumRackPad, CanonicalFx, CanonicalFxKind, CanonicalMaster,
-    CanonicalNoteEvent, CanonicalPreset, CanonicalProject, CanonicalSampler, CanonicalSamplerZone,
-    CanonicalSection, CanonicalSend, CanonicalSidechain, CanonicalSource, CanonicalStack,
-    CanonicalTrack, DagTopology, NodeId, SidechainEdge, TapKind,
+    CanonicalNoteBend, CanonicalNoteEvent, CanonicalPreset, CanonicalProject, CanonicalSampler,
+    CanonicalSamplerZone, CanonicalSection, CanonicalSend, CanonicalSidechain, CanonicalSource,
+    CanonicalStack, CanonicalTrack, DagTopology, NodeId, SidechainEdge, TapKind,
 };
 pub use param::{
     AutomationCurve, Breakpoint, CurveKind, LfoOnlySpec, LfoRate, LfoShape, LfoSpec, Param,
@@ -35,12 +35,12 @@ pub use spec::{
     AudioClipSpec, BandshapePoint, BusSpec, BusV1, ClapFxSpec, ClapInstrumentSpec,
     DetailedSendSpec, DetectorMode, DrumRackPadSpec, DrumRackSpec, EnvCurveMode, EqBandSpec,
     FormantBand, FormantMode, FxSpec, FxV1, HumanizeSpec, ImagePhase, MasterSpec, MasterV1, MathOp,
-    MidiClipSpec, MixInput, ModalModeSpec, ModularNodeSpec, ModularSpec, NoteInput, NoteKey,
-    OscWave, PatternSpec, PolyphonyMode, PresetRef, ProjectDocument, ProjectV1, ProjectV2,
-    RichNoteSpec, RoomMode, SamplerSpec, SamplerZoneSpec, SaturateMode, SectionSpec, SendSpec,
-    SendTap, SidechainSpec, SidechainTap, StackFilterSpec, StackSpec, StepGridSpec, StretchMode,
-    SubgraphSpec, SvfMode, TrackClipSpec, TrackSpec, TrackV1, ZoneAdsrSpec, ZoneFilterSpec,
-    ZoneMode, ZonePitchEnvSpec,
+    MidiClipSpec, MixInput, ModalModeSpec, ModularNodeSpec, ModularSpec, NoteBendDetailedSpec,
+    NoteBendInput, NoteBendPoint, NoteBendTimeUnit, NoteInput, NoteKey, OscWave, PatternSpec,
+    PolyphonyMode, PresetRef, ProjectDocument, ProjectV1, ProjectV2, RichNoteSpec, RoomMode,
+    SamplerSpec, SamplerZoneSpec, SaturateMode, SectionSpec, SendSpec, SendTap, SidechainSpec,
+    SidechainTap, StackFilterSpec, StackSpec, StepGridSpec, StretchMode, SubgraphSpec, SvfMode,
+    TrackClipSpec, TrackSpec, TrackV1, ZoneAdsrSpec, ZoneFilterSpec, ZoneMode, ZonePitchEnvSpec,
 };
 pub use tempo::{
     BarBeat, TempoCurve, TempoMap, TempoPoint, TempoSegment, TimeSig, parse_bar_range,

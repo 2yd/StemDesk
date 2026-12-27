@@ -4,7 +4,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::audio::DEFAULT_SAMPLE_RATE;
-use crate::param::{Breakpoint, LfoRate, LfoShape, Param, SignalOrParam};
+use crate::param::{Breakpoint, CurveKind, LfoRate, LfoShape, Param, SignalOrParam};
 use crate::tempo::TempoPoint;
 
 fn param_zero() -> Param {
@@ -665,6 +665,40 @@ pub enum NoteKey {
     Name(String),
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum NoteBendTimeUnit {
+    #[default]
+    Seconds,
+    Beats,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct NoteBendPoint {
+    pub time: f64,
+    pub cents: f64,
+    #[serde(default)]
+    pub curve: CurveKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tension: Option<f64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct NoteBendDetailedSpec {
+    #[serde(default)]
+    pub unit: NoteBendTimeUnit,
+    pub points: Vec<NoteBendPoint>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(untagged)]
+pub enum NoteBendInput {
+    Compact(Vec<[f64; 2]>),
+    Detailed(NoteBendDetailedSpec),
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct RichNoteSpec {
@@ -682,6 +716,8 @@ pub struct RichNoteSpec {
     pub channel: u8,
     #[serde(default)]
     pub slide: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bend: Option<NoteBendInput>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]

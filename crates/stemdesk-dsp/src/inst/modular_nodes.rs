@@ -7,9 +7,9 @@ use rand_chacha::ChaCha8Rng;
 use realfft::RealFftPlanner;
 use rustfft::num_complex::Complex64;
 use stemdesk_schema::{
-    BandshapePoint, Breakpoint, EnvCurveMode, FormantBand, FormantMode, LfoSpec, MathOp, MixInput,
-    ModalModeSpec, ModularNodeSpec, OscWave, Param, ProcessContext, SaturateMode, SignalOrParam,
-    SvfMode, db_to_amp, eval_breakpoints,
+    BandshapePoint, Breakpoint, CanonicalNoteBend, EnvCurveMode, FormantBand, FormantMode, LfoSpec,
+    MathOp, MixInput, ModalModeSpec, ModularNodeSpec, NoteBendTimeUnit, OscWave, Param,
+    ProcessContext, SaturateMode, SignalOrParam, SvfMode, db_to_amp, eval_breakpoints,
 };
 
 use crate::dsp_core::{
@@ -317,11 +317,13 @@ pub fn node_self_latency(spec: &ModularNodeSpec) -> usize {
     }
 }
 
-pub struct VoiceStateInfo {
+pub struct VoiceStateInfo<'a> {
     pub freq_hz: f64,
     pub key: u8,
     pub gate: bool,
     pub note_age_samples: u64,
+    pub note_start_beat: f64,
+    pub bend: Option<&'a CanonicalNoteBend>,
     pub velocity: f64,
 }
 
@@ -988,7 +990,7 @@ impl ModularNodeRuntime {
         bufs: &[SignalBuf],
         out: &mut SignalBuf,
         ctx: &ProcessContext<'_>,
-        voice: &VoiceStateInfo,
+        voice: &VoiceStateInfo<'_>,
         scratch_a: &mut Vec<f64>,
         scratch_b: &mut Vec<f64>,
         scratch_c: &mut Vec<f64>,
@@ -1021,8 +1023,37 @@ impl ModularNodeRuntime {
                             src.left[i]
                         };
                         let (dm, _) = delay.push_pop(m, 0.0);
-                        out.left[i] = (base_hz * 2.0_f64.powf((dm * *mod_semitones) / 12.0))
-                            .clamp(1.0, 0.49 * sr);
+                        let bend_semi = if let Some(nb) = voice.bend {
+                            let age_sec = ((voice.note_age_samples + i as u64) as f64) / sr;
+                            let age_beats = if nb.unit == NoteBendTimeUnit::Beats {
+                                let f = (ctx.musical_start_frame + i as i64).max(0) as u64;
+                                (ctx.tempo_map.frame_to_beat(f, ctx.sample_rate)
+                                    - voice.note_start_beat)
+                                    .max(0.0)
+                            } else {
+                                0.0
+                            };
+                            nb.eval_at(age_sec, age_beats) / 100.0
+                        } else {
+                            0.0
+                        };
+                        out.left[i] = (base_hz
+                            * 2.0_f64.powf((dm * *mod_semitones + bend_semi) / 12.0))
+                        .clamp(1.0, 0.49 * sr);
+                    }
+                } else if let Some(nb) = voice.bend {
+                    for (i, slot) in out.left.iter_mut().enumerate().take(n) {
+                        let age_sec = ((voice.note_age_samples + i as u64) as f64) / sr;
+                        let age_beats = if nb.unit == NoteBendTimeUnit::Beats {
+                            let f = (ctx.musical_start_frame + i as i64).max(0) as u64;
+                            (ctx.tempo_map.frame_to_beat(f, ctx.sample_rate)
+                                - voice.note_start_beat)
+                                .max(0.0)
+                        } else {
+                            0.0
+                        };
+                        let bend_semi = nb.eval_at(age_sec, age_beats) / 100.0;
+                        *slot = (base_hz * 2.0_f64.powf(bend_semi / 12.0)).clamp(1.0, 0.49 * sr);
                     }
                 } else {
                     out.left[..n].fill(base_hz.clamp(1.0, 0.49 * sr));

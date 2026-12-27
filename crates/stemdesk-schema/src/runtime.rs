@@ -1,4 +1,7 @@
+use std::sync::Arc;
+
 use crate::audio::{StereoBlockMut, StereoBlockRef};
+use crate::ir::CanonicalNoteBend;
 use crate::report::ProcessorTelemetry;
 use crate::tempo::TempoMap;
 
@@ -16,7 +19,7 @@ pub struct ProcessContext<'a> {
     pub sidechain: Option<StereoBlockRef<'a>>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum NoteEventKind {
     NoteOn {
         key: u8,
@@ -26,6 +29,7 @@ pub enum NoteEventKind {
         pitch_offset_cents: f64,
         pan: f64,
         slide: bool,
+        bend: Option<Arc<CanonicalNoteBend>>,
     },
     NoteOff {
         key: u8,
@@ -33,7 +37,7 @@ pub enum NoteEventKind {
     },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct BlockNoteEvent {
     pub sample_offset: u32,
     pub kind: NoteEventKind,

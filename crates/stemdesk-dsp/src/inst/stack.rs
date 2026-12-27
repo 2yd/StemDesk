@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::f64::consts::TAU;
+use std::sync::Arc;
 
 use rand::RngExt;
 use rand::SeedableRng;
@@ -7,8 +8,8 @@ use rand_chacha::ChaCha8Rng;
 use realfft::RealFftPlanner;
 use rustfft::num_complex::Complex64;
 use stemdesk_schema::{
-    AudioSource, BlockNoteEvent, CanonicalStack, NoteEventKind, ProcessContext, StereoBlockMut,
-    SvfMode,
+    AudioSource, BlockNoteEvent, CanonicalNoteBend, CanonicalStack, NoteBendTimeUnit,
+    NoteEventKind, ProcessContext, StereoBlockMut, SvfMode,
 };
 
 use crate::dsp_core::TptSvf;
@@ -27,6 +28,8 @@ struct StackVoice {
     release_start: u64,
     glide_cents_init: f64,
     pitch_offset_cents: f64,
+    note_start_beat: f64,
+    bend: Option<Arc<CanonicalNoteBend>>,
     note_pan: f64,
     osc_phases: Vec<f64>,
     filt_l: Option<TptSvf>,
@@ -131,7 +134,7 @@ impl AudioSource for StackSource {
             let global_frame = ctx.musical_start_frame + i as i64;
 
             while ev_idx < events.len() && (events[ev_idx].sample_offset as usize) == i {
-                match events[ev_idx].kind {
+                match &events[ev_idx].kind {
                     NoteEventKind::NoteOn {
                         key,
                         velocity,
@@ -139,8 +142,15 @@ impl AudioSource for StackSource {
                         duration_frames,
                         pitch_offset_cents,
                         pan,
+                        bend,
                         ..
                     } => {
+                        let key = *key;
+                        let velocity = *velocity;
+                        let channel = *channel;
+                        let duration_frames = *duration_frames;
+                        let pitch_offset_cents = *pitch_offset_cents;
+                        let pan = *pan;
                         if duration_frames > 0 {
                             // Legato glide fix: trigger for BOTH overlapping notes and <35ms gaps!
                             let glide_cents = if glide_s > 0.0 {
@@ -173,6 +183,9 @@ impl AudioSource for StackSource {
                             } else {
                                 (None, None)
                             };
+                            let note_start_beat = ctx
+                                .tempo_map
+                                .frame_to_beat(global_frame.max(0) as u64, ctx.sample_rate);
                             self.voices.push(StackVoice {
                                 key,
                                 channel,
@@ -184,6 +197,8 @@ impl AudioSource for StackSource {
                                 release_start: duration_frames,
                                 glide_cents_init: glide_cents,
                                 pitch_offset_cents,
+                                note_start_beat,
+                                bend: bend.clone(),
                                 note_pan: pan,
                                 osc_phases,
                                 filt_l: fl,
@@ -192,6 +207,8 @@ impl AudioSource for StackSource {
                         }
                     }
                     NoteEventKind::NoteOff { key, channel } => {
+                        let key = *key;
+                        let channel = *channel;
                         for v in &mut self.voices {
                             if !v.released && v.key == key && v.channel == channel {
                                 v.released = true;
@@ -225,6 +242,17 @@ impl AudioSource for StackSource {
 
                 let mut pitch_cents =
                     self.voices[vi].pitch_offset_cents + bend * (-t / 0.011).exp();
+                if let Some(ref nb) = self.voices[vi].bend {
+                    let age_beats = if nb.unit == NoteBendTimeUnit::Beats {
+                        (ctx.tempo_map
+                            .frame_to_beat(global_frame.max(0) as u64, ctx.sample_rate)
+                            - self.voices[vi].note_start_beat)
+                            .max(0.0)
+                    } else {
+                        0.0
+                    };
+                    pitch_cents += nb.eval_at(t, age_beats);
+                }
                 if self.voices[vi].glide_cents_init.abs() > 1e-9 && glide_s > 0.0 {
                     let g = (1.0 - t / glide_s).max(0.0);
                     pitch_cents += self.voices[vi].glide_cents_init * g * g;

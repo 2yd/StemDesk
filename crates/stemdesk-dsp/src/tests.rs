@@ -4,12 +4,12 @@ use std::sync::Arc;
 
 use stemdesk_schema::{
     AudioProcessor, AudioSource, BandshapePoint, BlockNoteEvent, Breakpoint, CanonicalAudioClip,
-    CanonicalFx, CanonicalFxKind, CanonicalSampler, CanonicalSamplerZone, CanonicalSource,
-    CanonicalStack, CurveKind, DetectorMode, DitherMode, EnvCurveMode, EqBandSpec, FormantBand,
-    FormantMode, ImagePhase, LfoRate, LfoShape, MathOp, ModularNodeSpec, ModularSpec,
-    NoteEventKind, OscWave, Param, PolyphonyMode, ProcessContext, RoomMode, SaturateMode,
-    SignalOrParam, StereoBlockRef, StereoBuffer, StretchMode, SvfMode, TempoMap, TimeSig,
-    ZoneAdsrSpec, ZoneMode, db_to_amp,
+    CanonicalFx, CanonicalFxKind, CanonicalNoteBend, CanonicalSampler, CanonicalSamplerZone,
+    CanonicalSource, CanonicalStack, CurveKind, DetectorMode, DitherMode, EnvCurveMode, EqBandSpec,
+    FormantBand, FormantMode, ImagePhase, LfoRate, LfoShape, MathOp, ModularNodeSpec, ModularSpec,
+    NoteBendPoint, NoteBendTimeUnit, NoteEventKind, OscWave, Param, PolyphonyMode, ProcessContext,
+    RoomMode, SaturateMode, SignalOrParam, StereoBlockRef, StereoBuffer, StretchMode, SvfMode,
+    TempoMap, TimeSig, ZoneAdsrSpec, ZoneMode, db_to_amp,
 };
 use tempfile::tempdir;
 
@@ -666,6 +666,7 @@ fn stack_sampler_choke_clips_and_modular_neuro_synth() {
                         pitch_offset_cents: 0.0,
                         pan: 0.0,
                         slide: false,
+                        bend: None,
                     },
                 });
             }
@@ -680,6 +681,7 @@ fn stack_sampler_choke_clips_and_modular_neuro_synth() {
                         pitch_offset_cents: 0.0,
                         pan: 0.0,
                         slide: false,
+                        bend: None,
                     },
                 });
             }
@@ -779,6 +781,7 @@ fn stack_sampler_choke_clips_and_modular_neuro_synth() {
                     pitch_offset_cents: 0.0,
                     pan: 0.0,
                     slide: false,
+                    bend: None,
                 },
             });
         }
@@ -793,6 +796,7 @@ fn stack_sampler_choke_clips_and_modular_neuro_synth() {
                     pitch_offset_cents: 0.0,
                     pan: 0.0,
                     slide: false,
+                    bend: None,
                 },
             });
         }
@@ -989,6 +993,7 @@ fn stack_sampler_choke_clips_and_modular_neuro_synth() {
                     pitch_offset_cents: 0.0,
                     pan: 0.0,
                     slide: false,
+                    bend: None,
                 },
             });
         }
@@ -1584,6 +1589,7 @@ fn velocity_keytrack_slide_only_and_hard_sync_work() {
                 pitch_offset_cents: 0.0,
                 pan: 0.0,
                 slide: false,
+                bend: None,
             },
         }],
         &ctx0,
@@ -1603,6 +1609,7 @@ fn velocity_keytrack_slide_only_and_hard_sync_work() {
                 pitch_offset_cents: 0.0,
                 pan: 0.0,
                 slide: false,
+                bend: None,
             },
         }],
         &ctx0,
@@ -1647,6 +1654,7 @@ fn velocity_keytrack_slide_only_and_hard_sync_work() {
                     pitch_offset_cents: 0.0,
                     pan: 0.0,
                     slide: false,
+                    bend: None,
                 },
             });
         } else if pos == 1024 {
@@ -1668,6 +1676,7 @@ fn velocity_keytrack_slide_only_and_hard_sync_work() {
                     pitch_offset_cents: 0.0,
                     pan: 0.0,
                     slide: false,
+                    bend: None,
                 },
             });
         } else if pos == 2048 {
@@ -1689,6 +1698,7 @@ fn velocity_keytrack_slide_only_and_hard_sync_work() {
                     pitch_offset_cents: 0.0,
                     pan: 0.0,
                     slide: true,
+                    bend: None,
                 },
             });
         }
@@ -2022,6 +2032,7 @@ fn drum_rack_multi_pad_choke_and_pdc_work() {
                     pitch_offset_cents: 0.0,
                     pan: 0.0,
                     slide: false,
+                    bend: None,
                 },
             });
         } else if pos == 2048 {
@@ -2035,6 +2046,7 @@ fn drum_rack_multi_pad_choke_and_pdc_work() {
                     pitch_offset_cents: 0.0,
                     pan: 0.0,
                     slide: false,
+                    bend: None,
                 },
             });
         } else if pos == 2432 {
@@ -2056,6 +2068,7 @@ fn drum_rack_multi_pad_choke_and_pdc_work() {
                     pitch_offset_cents: 0.0,
                     pan: 0.0,
                     slide: false,
+                    bend: None,
                 },
             });
         }
@@ -2088,4 +2101,432 @@ fn drum_rack_multi_pad_choke_and_pdc_work() {
         "closed_hat should completely choke open_hat: {after_choke}"
     );
     assert!(kick_hit > 0.3, "kick pad should hit cleanly: {kick_hit}");
+}
+
+#[test]
+fn per_note_bend_parity_modular_stack_and_sampler() {
+    let sr = 48_000u32;
+    let tm = const_tm(120.0);
+    let bank = AssetBank::new();
+
+    // 1) Modular per-note bend vs env_curve(note_time) -> pitch(mod_semitones=1) must match to <1e-12
+    let mut legacy_nodes = BTreeMap::new();
+    legacy_nodes.insert(
+        "bend".into(),
+        ModularNodeSpec::EnvCurve {
+            mode: EnvCurveMode::NoteTime,
+            points: vec![
+                Breakpoint {
+                    beat: 0.0,
+                    value: -2.04,
+                    curve: CurveKind::Linear,
+                    tension: None,
+                },
+                Breakpoint {
+                    beat: 0.0405,
+                    value: -2.04,
+                    curve: CurveKind::Linear,
+                    tension: None,
+                },
+                Breakpoint {
+                    beat: 0.082,
+                    value: -0.044,
+                    curve: CurveKind::Linear,
+                    tension: None,
+                },
+            ],
+        },
+    );
+    legacy_nodes.insert(
+        "p".into(),
+        ModularNodeSpec::Pitch {
+            octave: 0,
+            semitones: 0.0,
+            cents: 0.0,
+            mod_in: Some("bend".into()),
+            mod_semitones: 1.0,
+        },
+    );
+    legacy_nodes.insert(
+        "osc".into(),
+        ModularNodeSpec::Osc {
+            wave: OscWave::Saw,
+            freq: SignalOrParam::NodeRef("p".into()),
+            pulse_width: SignalOrParam::scalar(0.5),
+            voices: 1,
+            detune_cents: 0.0,
+            spread: 0.0,
+            phase: 0.0,
+            retrigger: true,
+            sync_in: None,
+            seed: 1,
+        },
+    );
+
+    let mut per_note_nodes = BTreeMap::new();
+    per_note_nodes.insert(
+        "p".into(),
+        ModularNodeSpec::Pitch {
+            octave: 0,
+            semitones: 0.0,
+            cents: -4.0,
+            mod_in: None,
+            mod_semitones: 0.0,
+        },
+    );
+    per_note_nodes.insert("osc".into(), legacy_nodes["osc"].clone());
+
+    let legacy_src = CanonicalSource::Modular {
+        spec: ModularSpec {
+            polyphony: PolyphonyMode::Poly,
+            max_voices: 4,
+            glide_ms: 0.0,
+            slide_only: false,
+            nodes: legacy_nodes,
+            output: "osc".into(),
+        },
+        notes: vec![],
+    };
+    let per_note_src = CanonicalSource::Modular {
+        spec: ModularSpec {
+            polyphony: PolyphonyMode::Poly,
+            max_voices: 4,
+            glide_ms: 0.0,
+            slide_only: false,
+            nodes: per_note_nodes,
+            output: "osc".into(),
+        },
+        notes: vec![],
+    };
+
+    let scoop_bend = Arc::new(CanonicalNoteBend {
+        unit: NoteBendTimeUnit::Seconds,
+        points: vec![
+            NoteBendPoint {
+                time: 0.0,
+                cents: -200.0,
+                curve: CurveKind::Linear,
+                tension: None,
+            },
+            NoteBendPoint {
+                time: 0.0405,
+                cents: -200.0,
+                curve: CurveKind::Linear,
+                tension: None,
+            },
+            NoteBendPoint {
+                time: 0.082,
+                cents: -0.4,
+                curve: CurveKind::Linear,
+                tension: None,
+            },
+        ],
+    });
+
+    let mut leg = build_source(&legacy_src, sr, 128, &bank).unwrap();
+    let mut pn = build_source(&per_note_src, sr, 128, &bank).unwrap();
+    let mut out_leg = StereoBuffer::zeros(9600, sr);
+    let mut out_pn = StereoBuffer::zeros(9600, sr);
+    for pos in (0..9600).step_by(128) {
+        let len = (9600 - pos).min(128);
+        let mut ev_leg = Vec::new();
+        let mut ev_pn = Vec::new();
+        if pos == 0 {
+            ev_leg.push(BlockNoteEvent {
+                sample_offset: 0,
+                kind: NoteEventKind::NoteOn {
+                    key: 69,
+                    velocity: 0.9,
+                    channel: 0,
+                    duration_frames: 8000,
+                    pitch_offset_cents: 0.0,
+                    pan: 0.0,
+                    slide: false,
+                    bend: None,
+                },
+            });
+            ev_pn.push(BlockNoteEvent {
+                sample_offset: 0,
+                kind: NoteEventKind::NoteOn {
+                    key: 69,
+                    velocity: 0.9,
+                    channel: 0,
+                    duration_frames: 8000,
+                    pitch_offset_cents: 0.0,
+                    pan: 0.0,
+                    slide: false,
+                    bend: Some(scoop_bend.clone()),
+                },
+            });
+        }
+        let ctx = ProcessContext {
+            sample_rate: sr,
+            musical_start_frame: pos as i64,
+            block_len: len,
+            tempo_map: &tm,
+            sidechain: None,
+        };
+        leg.render_block(&mut out_leg.slice_mut(pos, pos + len), &ev_leg, &ctx);
+        pn.render_block(&mut out_pn.slice_mut(pos, pos + len), &ev_pn, &ctx);
+    }
+    let max_diff = out_leg
+        .left
+        .iter()
+        .zip(&out_pn.left)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0_f64, f64::max);
+    assert!(
+        max_diff < 1e-12,
+        "modular per-note bend must match env_curve(note_time), max_diff={max_diff}"
+    );
+
+    // 2) Modular Beats-unit bend outputs exact target Hz (A4 440Hz -> A5 880Hz over 0.5 beat = 0.25s at 120 BPM)
+    let mut hz_nodes = BTreeMap::new();
+    hz_nodes.insert(
+        "p".into(),
+        ModularNodeSpec::Pitch {
+            octave: 0,
+            semitones: 0.0,
+            cents: 0.0,
+            mod_in: None,
+            mod_semitones: 0.0,
+        },
+    );
+    let hz_src = CanonicalSource::Modular {
+        spec: ModularSpec {
+            polyphony: PolyphonyMode::Mono,
+            max_voices: 1,
+            glide_ms: 0.0,
+            slide_only: false,
+            nodes: hz_nodes,
+            output: "p".into(),
+        },
+        notes: vec![],
+    };
+    let beat_bend = Arc::new(CanonicalNoteBend {
+        unit: NoteBendTimeUnit::Beats,
+        points: vec![
+            NoteBendPoint {
+                time: 0.0,
+                cents: 0.0,
+                curve: CurveKind::Linear,
+                tension: None,
+            },
+            NoteBendPoint {
+                time: 0.5,
+                cents: 1200.0,
+                curve: CurveKind::Linear,
+                tension: None,
+            },
+        ],
+    });
+    let mut hz_mod = build_source(&hz_src, sr, 128, &bank).unwrap();
+    let mut hz_out = StereoBuffer::zeros(16_384, sr);
+    for pos in (0..16_384).step_by(128) {
+        let mut evs = Vec::new();
+        if pos == 0 {
+            evs.push(BlockNoteEvent {
+                sample_offset: 0,
+                kind: NoteEventKind::NoteOn {
+                    key: 69,
+                    velocity: 1.0,
+                    channel: 0,
+                    duration_frames: 16_000,
+                    pitch_offset_cents: 0.0,
+                    pan: 0.0,
+                    slide: false,
+                    bend: Some(beat_bend.clone()),
+                },
+            });
+        }
+        let ctx = ProcessContext {
+            sample_rate: sr,
+            musical_start_frame: pos as i64,
+            block_len: 128,
+            tempo_map: &tm,
+            sidechain: None,
+        };
+        hz_mod.render_block(&mut hz_out.slice_mut(pos, pos + 128), &evs, &ctx);
+    }
+    assert!((hz_out.left[0] - 440.0).abs() < 1e-6);
+    assert!((hz_out.left[12_000] - 880.0).abs() < 0.05);
+
+    // 3) Stack per-note bend shifts waveform frequency vs unbent note
+    let stack_src = CanonicalSource::Stack {
+        spec: CanonicalStack {
+            voices: vec![[0.0, 1.0, 0.0]],
+            harmonics: vec![1.0],
+            seed: 7,
+            attack: 1.0,
+            decay: 50.0,
+            sustain: 1.0,
+            release: 20.0,
+            glide: 0.0,
+            bend: 0.0,
+            drift: 0.0,
+            spread: Param::scalar(0.0),
+            filter: None,
+        },
+        notes: vec![],
+    };
+    let mut st_flat = build_source(&stack_src, sr, 128, &bank).unwrap();
+    let mut st_bent = build_source(&stack_src, sr, 128, &bank).unwrap();
+    let mut b_flat = StereoBuffer::zeros(4096, sr);
+    let mut b_bent = StereoBuffer::zeros(4096, sr);
+    let oct_up = Arc::new(CanonicalNoteBend {
+        unit: NoteBendTimeUnit::Seconds,
+        points: vec![NoteBendPoint {
+            time: 0.0,
+            cents: 1200.0,
+            curve: CurveKind::Linear,
+            tension: None,
+        }],
+    });
+    for pos in (0..4096).step_by(128) {
+        let ev_f = if pos == 0 {
+            vec![BlockNoteEvent {
+                sample_offset: 0,
+                kind: NoteEventKind::NoteOn {
+                    key: 72,
+                    velocity: 1.0,
+                    channel: 0,
+                    duration_frames: 4000,
+                    pitch_offset_cents: 0.0,
+                    pan: 0.0,
+                    slide: false,
+                    bend: None,
+                },
+            }]
+        } else {
+            vec![]
+        };
+        let ev_b = if pos == 0 {
+            vec![BlockNoteEvent {
+                sample_offset: 0,
+                kind: NoteEventKind::NoteOn {
+                    key: 60,
+                    velocity: 1.0,
+                    channel: 0,
+                    duration_frames: 4000,
+                    pitch_offset_cents: 0.0,
+                    pan: 0.0,
+                    slide: false,
+                    bend: Some(oct_up.clone()),
+                },
+            }]
+        } else {
+            vec![]
+        };
+        let ctx = ProcessContext {
+            sample_rate: sr,
+            musical_start_frame: pos as i64,
+            block_len: 128,
+            tempo_map: &tm,
+            sidechain: None,
+        };
+        st_flat.render_block(&mut b_flat.slice_mut(pos, pos + 128), &ev_f, &ctx);
+        st_bent.render_block(&mut b_bent.slice_mut(pos, pos + 128), &ev_b, &ctx);
+    }
+    let stack_diff = b_flat
+        .left
+        .iter()
+        .zip(&b_bent.left)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0_f64, f64::max);
+    assert!(
+        stack_diff < 1e-11,
+        "stack key 60 +1200ct bend must equal key 72, diff={stack_diff}"
+    );
+
+    // 4) Sampler per-note bend shifts playback speed identically to root_key +12
+    let mut sbank = AssetBank::new();
+    let spath = std::path::PathBuf::from("tone.wav");
+    sbank
+        .buffers
+        .insert(spath.clone(), Arc::new(sine_buf(440.0, 0.8, 12_000, sr)));
+    let samp_src = CanonicalSource::Sampler {
+        spec: CanonicalSampler {
+            zones: vec![CanonicalSamplerZone {
+                name: Some("tone".into()),
+                file: spath,
+                key_lo: 0,
+                key_hi: 127,
+                root_key: 60,
+                vel_lo: 0.0,
+                vel_hi: 1.0,
+                mode: ZoneMode::OneShot,
+                choke_group: None,
+                gain_db: 0.0,
+                pan: 0.0,
+                tune_cents: 0.0,
+                trim_start_sec: None,
+                trim_end_sec: None,
+                reverse: false,
+                loop_sample: false,
+                amp_env: None,
+                pitch_env: None,
+                filter: None,
+            }],
+        },
+        notes: vec![],
+    };
+    let mut smp_a = build_source(&samp_src, sr, 128, &sbank).unwrap();
+    let mut smp_b = build_source(&samp_src, sr, 128, &sbank).unwrap();
+    let mut so_a = StereoBuffer::zeros(2048, sr);
+    let mut so_b = StereoBuffer::zeros(2048, sr);
+    for pos in (0..2048).step_by(128) {
+        let ea = if pos == 0 {
+            vec![BlockNoteEvent {
+                sample_offset: 0,
+                kind: NoteEventKind::NoteOn {
+                    key: 72,
+                    velocity: 1.0,
+                    channel: 0,
+                    duration_frames: 2000,
+                    pitch_offset_cents: 0.0,
+                    pan: 0.0,
+                    slide: false,
+                    bend: None,
+                },
+            }]
+        } else {
+            vec![]
+        };
+        let eb = if pos == 0 {
+            vec![BlockNoteEvent {
+                sample_offset: 0,
+                kind: NoteEventKind::NoteOn {
+                    key: 60,
+                    velocity: 1.0,
+                    channel: 0,
+                    duration_frames: 2000,
+                    pitch_offset_cents: 0.0,
+                    pan: 0.0,
+                    slide: false,
+                    bend: Some(oct_up.clone()),
+                },
+            }]
+        } else {
+            vec![]
+        };
+        let ctx = ProcessContext {
+            sample_rate: sr,
+            musical_start_frame: pos as i64,
+            block_len: 128,
+            tempo_map: &tm,
+            sidechain: None,
+        };
+        smp_a.render_block(&mut so_a.slice_mut(pos, pos + 128), &ea, &ctx);
+        smp_b.render_block(&mut so_b.slice_mut(pos, pos + 128), &eb, &ctx);
+    }
+    let samp_diff = so_a
+        .left
+        .iter()
+        .zip(&so_b.left)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0_f64, f64::max);
+    assert!(
+        samp_diff < 1e-11,
+        "sampler key 60 +1200ct bend must equal key 72, diff={samp_diff}"
+    );
 }
