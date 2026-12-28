@@ -1,7 +1,7 @@
 //! Level-parallel (`rayon`) streaming DAG executor with two-layer BLAKE3 caching,
 //! main-thread CLAP preparation, and consumer-refcounted buffer release.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -27,8 +27,8 @@ use crate::dag::AudioDag;
 use crate::pdc::{NodeLatencies, PdcPlan, solve_pdc_with_sr};
 use crate::range::{RenderWindow, compute_render_window};
 use crate::strip::{
-    NodeOutputs, apply_gain_pan, delay_buffer_in_place, make_delayed_copy, render_builtin_source,
-    run_builtin_fx_slot, sum_incoming_edges,
+    NodeOutputs, add_audio_edge, apply_gain_pan, delay_buffer_in_place, make_delayed_copy,
+    render_builtin_source, run_builtin_fx_slot, sum_incoming_edges,
 };
 
 pub struct ExecutionOutput {
@@ -164,7 +164,52 @@ impl BatchReuse {
     }
 }
 
+// Target the in-flight post-fader audio, not a hard limit on process RSS.
+// Dry taps, sidechains, latency and processor state can require additional memory.
+fn preview_batch_size(frames: usize) -> usize {
+    const TARGET: usize = 768 * 1024 * 1024;
+    (TARGET / frames.saturating_mul(size_of::<[f64; 2]>()).max(1)).clamp(1, 16)
+}
+
+#[derive(Default)]
+struct PendingMix {
+    edges: VecDeque<usize>,
+    sum: Option<StereoBuffer>,
+}
+
+impl PendingMix {
+    // Only consume the contiguous ready prefix. Sidechains can cause a source
+    // to run in a later level than its neighbours in canonical summation order.
+    fn advance(
+        &mut self,
+        dag: &AudioDag,
+        pdc: &PdcPlan,
+        window: &RenderWindow,
+        ir: &CanonicalProject,
+        outputs: &mut HashMap<NodeId, NodeOutputs>,
+        refs: &mut HashMap<(NodeId, TapKind), usize>,
+    ) {
+        while let Some(&idx) = self.edges.front() {
+            let edge = &dag.audio_edges[idx];
+            let Some(up) = outputs.get(&edge.from) else {
+                break;
+            };
+            let sum = self.sum.get_or_insert_with(|| {
+                StereoBuffer::zeros(
+                    window.sim_len + pdc.node_plan(&edge.to).dry_delay,
+                    ir.sample_rate,
+                )
+            });
+            add_audio_edge(sum, idx, edge, up, pdc, window.sim_start, &ir.tempo_map);
+            self.edges.pop_front();
+            // Keep keys for cache lookups, but release the PCM at the last tap.
+            release_tap_if_unused(refs, outputs, &edge.from, edge.from_tap);
+        }
+    }
+}
+
 struct LevelTask {
+    input_sum: Option<StereoBuffer>,
     node: NodeId,
     layer_a_key: Option<blake3::Hash>,
     cached_dry: Option<Arc<StereoBuffer>>,
@@ -373,8 +418,27 @@ pub(crate) fn execute_with_reuse(
     let mut bus_stems_raw: BTreeMap<String, Arc<StereoBuffer>> = BTreeMap::new();
     let mut fx_telemetry: BTreeMap<String, Vec<ProcessorTelemetry>> = BTreeMap::new();
 
+    // Chunk before cache lookup, otherwise even a warm cache loads an entire level.
+    // Full analysis needs all stems, so keep its existing parallel scheduling.
+    let batch_size = if opts.preview {
+        preview_batch_size(window.sim_len)
+    } else {
+        usize::MAX
+    };
+    let incremental = dag.levels.iter().any(|level| level.len() > batch_size);
+    let mut pending = HashMap::<NodeId, PendingMix>::new();
+    if incremental {
+        for (idx, edge) in dag.audio_edges.iter().enumerate() {
+            pending
+                .entry(edge.to.clone())
+                .or_default()
+                .edges
+                .push_back(idx);
+        }
+    }
+
     let exec_result = (|| -> Result<(), EngineError> {
-        for level in &dag.levels {
+        for level in dag.levels.iter().flat_map(|nodes| nodes.chunks(batch_size)) {
             let mut main_handles_source: Vec<(NodeId, ClapMainHandle)> = Vec::new();
             let mut main_handles_fx: Vec<((NodeId, usize), ClapMainHandle)> = Vec::new();
             let mut tasks: Vec<LevelTask> = Vec::with_capacity(level.len());
@@ -546,7 +610,12 @@ pub(crate) fn execute_with_reuse(
                     }
                 }
 
+                let input_sum = pending.remove(node).and_then(|mix| {
+                    debug_assert!(mix.edges.is_empty());
+                    mix.sum
+                });
                 tasks.push(LevelTask {
+                    input_sum,
                     node: node.clone(),
                     layer_a_key,
                     cached_dry,
@@ -639,13 +708,15 @@ pub(crate) fn execute_with_reuse(
                     }
                 }
 
-                for (_, edge) in dag.incoming_audio_edges(&node) {
-                    release_tap_if_unused(
-                        &mut consumer_refs,
-                        &mut node_outputs,
-                        &edge.from,
-                        edge.from_tap,
-                    );
+                if !incremental {
+                    for (_, edge) in dag.incoming_audio_edges(&node) {
+                        release_tap_if_unused(
+                            &mut consumer_refs,
+                            &mut node_outputs,
+                            &edge.from,
+                            edge.from_tap,
+                        );
+                    }
                 }
                 for sc in dag.incoming_sidechain_edges(&node) {
                     release_tap_if_unused(
@@ -657,6 +728,16 @@ pub(crate) fn execute_with_reuse(
                 }
 
                 node_outputs.insert(node, out);
+            }
+            for mix in pending.values_mut() {
+                mix.advance(
+                    dag,
+                    &pdc,
+                    &window,
+                    ir,
+                    &mut node_outputs,
+                    &mut consumer_refs,
+                );
             }
         }
         Ok(())
@@ -709,7 +790,7 @@ fn execute_node_task(
     let mut returned_src_clap = None;
     let mut returned_fx_clap = Vec::new();
 
-    let dry_buf: Option<Arc<StereoBuffer>> = match &node {
+    let mut dry_buf: Option<Arc<StereoBuffer>> = match &node {
         NodeId::Track(id) => {
             let need_dry_buf = dag.needs_dry(&node) || (task.need_fx && task.cached_node.is_none());
             if !need_dry_buf {
@@ -765,16 +846,18 @@ fn execute_node_task(
         NodeId::Bus(_) | NodeId::Master => {
             let need_sum = dag.needs_dry(&node) || (task.need_fx && task.cached_node.is_none());
             if need_sum {
-                let sum = sum_incoming_edges(
-                    dag,
-                    pdc,
-                    &node,
-                    node_outputs,
-                    window.sim_start,
-                    window.sim_len + node_pdc.dry_delay,
-                    sr,
-                    &ir.tempo_map,
-                );
+                let sum = task.input_sum.take().unwrap_or_else(|| {
+                    sum_incoming_edges(
+                        dag,
+                        pdc,
+                        &node,
+                        node_outputs,
+                        window.sim_start,
+                        window.sim_len + node_pdc.dry_delay,
+                        sr,
+                        &ir.tempo_map,
+                    )
+                });
                 Some(Arc::new(sum))
             } else {
                 None
@@ -791,12 +874,15 @@ fn execute_node_task(
         counters.node_misses.fetch_add(1, Ordering::Relaxed);
         let (fx_list, gain, pan) = node_strip_spec(ir, &node);
         let target_len = window.sim_len + node_pdc.postfader_delay;
-        let mut buf = StereoBuffer::zeros(target_len, sr);
-        if let Some(dry) = &dry_buf {
-            let copy_n = dry.len().min(target_len);
-            buf.left[..copy_n].copy_from_slice(&dry.left[..copy_n]);
-            buf.right[..copy_n].copy_from_slice(&dry.right[..copy_n]);
-        }
+        // Most sources need no separate dry tap. Transfer their buffer to
+        // the strip instead of copying an entire song for every fader.
+        let mut buf = if dag.needs_dry(&node) {
+            dry_buf.as_deref().expect("required dry tap").clone()
+        } else {
+            Arc::unwrap_or_clone(dry_buf.take().expect("uncached FX input"))
+        };
+        buf.left.resize(target_len, 0.0);
+        buf.right.resize(target_len, 0.0);
 
         let mut tele_list = Vec::with_capacity(fx_list.len());
         let preroll = (window.render_start - window.sim_start) as usize;

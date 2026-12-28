@@ -7,9 +7,9 @@ use std::sync::Arc;
 
 use stemdesk_dsp::inst::AssetBank;
 use stemdesk_schema::{
-    AudioEdgeKind, AudioProcessor, AudioSource, BlockNoteEvent, CanonicalFx, CanonicalNoteBend,
-    CanonicalSource, NodeId, NoteEventKind, Param, ProcessContext, ProcessorTelemetry,
-    StereoBuffer, TapKind, TempoMap, db_to_amp,
+    AudioEdge, AudioEdgeKind, AudioProcessor, AudioSource, BlockNoteEvent, CanonicalFx,
+    CanonicalNoteBend, CanonicalSource, NodeId, NoteEventKind, Param, ProcessContext,
+    ProcessorTelemetry, StereoBuffer, TapKind, TempoMap, db_to_amp,
 };
 
 use crate::EngineError;
@@ -227,51 +227,66 @@ pub(crate) fn sum_incoming_edges(
         let Some(up) = outputs.get(&edge.from) else {
             continue;
         };
-        let Some(src) = (match edge.from_tap {
-            TapKind::Dry => up.dry.as_ref(),
-            TapKind::PreFader => up.pre_fader.as_ref(),
-            TapKind::PostFader => up.post_fader.as_ref(),
-        }) else {
-            continue;
-        };
-
-        let comp = pdc.audio_edge_delays[edge_idx];
-        if comp >= out_len {
-            continue;
-        }
-        let max_i = src.len().min(out_len - comp);
-        let d_src = pdc.tap_delay(&edge.from, edge.from_tap);
-
-        match (edge.kind, &edge.send_gain) {
-            (AudioEdgeKind::Send, Some(gain_param)) => {
-                if let Some(const_db) = gain_param.as_constant() {
-                    let amp = db_to_amp(const_db.clamp(-120.0, 24.0));
-                    for i in 0..max_i {
-                        sum.left[comp + i] += src.left[i] * amp;
-                        sum.right[comp + i] += src.right[i] * amp;
-                    }
-                } else {
-                    for i in 0..max_i {
-                        let m_frame = (sim_start as i64 + i as i64 - d_src as i64).max(0) as u64;
-                        let secs = tempo_map.frame_to_seconds(m_frame, sample_rate);
-                        let beat = tempo_map.seconds_to_beat(secs);
-                        let db = gain_param.eval_at(beat, secs, (-120.0, 24.0));
-                        let amp = db_to_amp(db);
-                        sum.left[comp + i] += src.left[i] * amp;
-                        sum.right[comp + i] += src.right[i] * amp;
-                    }
-                }
-            }
-            _ => {
-                for i in 0..max_i {
-                    sum.left[comp + i] += src.left[i];
-                    sum.right[comp + i] += src.right[i];
-                }
-            }
-        }
+        add_audio_edge(&mut sum, edge_idx, edge, up, pdc, sim_start, tempo_map);
     }
 
     sum
+}
+
+/// Full renders and incremental preview sums must perform exactly the same additions.
+pub(crate) fn add_audio_edge(
+    sum: &mut StereoBuffer,
+    edge_idx: usize,
+    edge: &AudioEdge,
+    up: &NodeOutputs,
+    pdc: &PdcPlan,
+    sim_start: u64,
+    tempo_map: &TempoMap,
+) {
+    let sample_rate = sum.sample_rate;
+    let out_len = sum.len();
+    let Some(src) = (match edge.from_tap {
+        TapKind::Dry => up.dry.as_ref(),
+        TapKind::PreFader => up.pre_fader.as_ref(),
+        TapKind::PostFader => up.post_fader.as_ref(),
+    }) else {
+        return;
+    };
+
+    let comp = pdc.audio_edge_delays[edge_idx];
+    if comp >= out_len {
+        return;
+    }
+    let max_i = src.len().min(out_len - comp);
+    let d_src = pdc.tap_delay(&edge.from, edge.from_tap);
+
+    match (edge.kind, &edge.send_gain) {
+        (AudioEdgeKind::Send, Some(gain_param)) => {
+            if let Some(const_db) = gain_param.as_constant() {
+                let amp = db_to_amp(const_db.clamp(-120.0, 24.0));
+                for i in 0..max_i {
+                    sum.left[comp + i] += src.left[i] * amp;
+                    sum.right[comp + i] += src.right[i] * amp;
+                }
+            } else {
+                for i in 0..max_i {
+                    let m_frame = (sim_start as i64 + i as i64 - d_src as i64).max(0) as u64;
+                    let secs = tempo_map.frame_to_seconds(m_frame, sample_rate);
+                    let beat = tempo_map.seconds_to_beat(secs);
+                    let db = gain_param.eval_at(beat, secs, (-120.0, 24.0));
+                    let amp = db_to_amp(db);
+                    sum.left[comp + i] += src.left[i] * amp;
+                    sum.right[comp + i] += src.right[i] * amp;
+                }
+            }
+        }
+        _ => {
+            for i in 0..max_i {
+                sum.left[comp + i] += src.left[i];
+                sum.right[comp + i] += src.right[i];
+            }
+        }
+    }
 }
 
 /// Applies strip gain (dB) and equal-power pan law (`sqrt(1 - pan)` L, `sqrt(1 + pan)` R,

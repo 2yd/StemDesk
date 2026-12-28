@@ -397,6 +397,8 @@ impl CacheStore {
 
     // Cap new writes even before post-render eviction. Workers share the
     // allowance, so oversize entries never hit disk just to be deleted.
+    // Rust 1.93 lacks the newer AtomicU64::try_update spelling.
+    #[allow(deprecated)]
     fn reserve(&self, bytes: u64) -> bool {
         self.enabled
             && self
