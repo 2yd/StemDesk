@@ -5,10 +5,13 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use chrono::Utc;
 use serde::Serialize;
+use serde_json::json;
 use similar::TextDiff;
 use stemdesk_engine::DefaultAssetValidator;
 use stemdesk_schema::{ProjectDocument, compile_project};
 use tempfile::NamedTempFile;
+
+use crate::diagnostic::failure;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct SnapshotEntry {
@@ -91,27 +94,23 @@ pub fn save_snapshot(project_path: &Path, payload: &str, tag: &str) -> Result<St
     let dir = history_dir(project_path)?;
     fs::create_dir_all(&dir)?;
 
-    // Ensure unique timestamp even under rapid consecutive calls within the same microsecond
+    // Ensure unique timestamp even under rapid consecutive calls within the same microsecond,
+    // and publish via atomic persist_noclobber so interrupted writes never leave corrupt JSON.
     let mut attempts = 0u32;
     loop {
         let stamp = Utc::now().format("%Y%m%dT%H%M%S.%6fZ").to_string();
         let stem = format!("{stamp}-{tag}");
         let dest = dir.join(format!("{stem}.json"));
-        match fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&dest)
-        {
-            Ok(mut f) => {
-                f.write_all(payload.as_bytes())?;
-                f.flush()?;
-                return Ok(stem);
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && attempts < 10 => {
+        let mut tmp = NamedTempFile::new_in(&dir)?;
+        tmp.write_all(payload.as_bytes())?;
+        tmp.flush()?;
+        match tmp.persist_noclobber(&dest) {
+            Ok(_) => return Ok(stem),
+            Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists && attempts < 10 => {
                 attempts += 1;
                 std::thread::sleep(std::time::Duration::from_micros(50));
             }
-            Err(e) => return Err(e.into()),
+            Err(e) => return Err(e.error.into()),
         }
     }
 }
@@ -181,12 +180,42 @@ pub fn load_revision(project_path: &Path, query: &str) -> Result<(String, String
             let doc = read_snapshot_doc(&dir.join(format!("{id}.json")))?;
             Ok((id, doc))
         }
-        0 => bail!("Revision or tag not found: {query:?}"),
-        n => bail!(
-            "Ambiguous revision prefix {query:?} matched {n} snapshots: {:?}",
-            prefix_matches.iter().map(|e| &e.id).collect::<Vec<_>>()
-        ),
+        0 => Err(failure(
+            "REVISION_NOT_FOUND",
+            json!({"revision": query}),
+            format!("Revision or tag not found: {query:?}"),
+        )),
+        n => Err(failure(
+            "AMBIGUOUS_REVISION",
+            json!({
+                "revision": query,
+                "matches": prefix_matches.iter().map(|e| &e.id).collect::<Vec<_>>(),
+            }),
+            format!(
+                "Ambiguous revision prefix {query:?} matched {n} snapshots: {:?}",
+                prefix_matches.iter().map(|e| &e.id).collect::<Vec<_>>()
+            ),
+        )),
     }
+}
+
+/// Loads the most recent automatic pre-mutation snapshot (`before_*`) for `desk undo`.
+pub fn latest_undo_snapshot(project_path: &Path) -> Result<(String, String)> {
+    let dir = history_dir(project_path)?;
+    let all = list_snapshots(project_path)?;
+    let found = all
+        .iter()
+        .rev()
+        .find(|e| e.tag.starts_with("before_"))
+        .ok_or_else(|| {
+            failure(
+                "NO_SNAPSHOT",
+                json!({}),
+                "No automatic backup snapshot found to undo",
+            )
+        })?;
+    let doc = read_snapshot_doc(&dir.join(format!("{}.json", found.id)))?;
+    Ok((found.id.clone(), doc))
 }
 
 fn read_snapshot_doc(path: &Path) -> Result<String> {

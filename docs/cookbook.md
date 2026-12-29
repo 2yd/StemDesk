@@ -44,9 +44,9 @@ desk report pump-a --track Pad --fx pump
 
 For richer automation, inspect `desk describe AutomationCurve`, `desk describe Breakpoint`, and `desk describe LfoSpec`. Replacing a filter `hz` value with `{"lfo":{"shape":"sine","rate":{"beats":2},"center":800,"depth":300}}` sweeps continuously between 500 and 1100 Hz.
 
-## 4. Reusable Subgraphs, Expressive Lead, and Pure-Synthesis DrumRack
+## 4. Reusable Subgraphs, Expressive Lead (`slide`, `bend`, `diffuser`), and Pure-Synthesis DrumRack
 
-Combine top-level `subgraphs` (expanded at compile time), expressive modular nodes (`velocity`, `key_track`, `Osc.sync_in`, per-note `slide` with `slide_only`), and a multi-pad `drum_rack` with cross-pad `choke_group` and named step-grid lanes:
+Combine top-level `subgraphs` (expanded at compile time), expressive modular nodes (`velocity`, `key_track`, `Osc.sync_in`, per-note `slide` with `slide_only`, per-note `bend` curves), mono-safe stereo phase widening (`diffuser`), and a multi-pad `drum_rack` with cross-pad `choke_group` and named step-grid lanes:
 
 ```json
 {
@@ -104,8 +104,11 @@ Combine top-level `subgraphs` (expanded at compile time), expressive modular nod
       },
       "notes": [
         { "beat": 0, "dur": 1, "key": "D4", "vel": 0.7 },
-        { "beat": 1, "dur": 1, "key": "F4", "vel": 0.85 },
+        { "beat": 1, "dur": 1, "key": "F4", "vel": 0.85, "bend": [[0, -120], [0.06, 0]] },
         { "beat": 2, "dur": 2, "key": "A4", "vel": 1.0, "slide": true }
+      ],
+      "fx": [
+        { "id": "spread", "type": "diffuser", "stages": 6, "low_hz": 180, "freq_hz": 1200, "spread": 0.65 }
       ]
     },
     "Kit": {
@@ -168,4 +171,4 @@ Combine top-level `subgraphs` (expanded at compile time), expressive modular nod
 }
 ```
 
-Inspect individual node and pad fields at any time with `desk describe node.velocity`, `desk describe node.key_track`, `desk describe node.subgraph`, and `desk describe DrumRackPadSpec`.
+Inspect individual node, FX, note bend, and pad fields at any time with `desk describe node.velocity`, `desk describe node.key_track`, `desk describe node.subgraph`, `desk describe diffuser`, `desk describe NoteBendInput`, and `desk describe DrumRackPadSpec`.

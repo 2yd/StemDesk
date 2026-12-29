@@ -251,6 +251,26 @@ pub fn batch(args: Batch) -> Result<Value> {
         let text = mutate::edited_text(&original, edits).with_context(|| name.clone())?;
         let (doc, ir) = compile(&file, &text).with_context(|| name.clone())?;
         let opts = take.options(&ir, root.join(&name))?;
+        let (start, end, len) = if let Some(range) = opts.bar_range {
+            let frame = |bar| ir.tempo_map.bar_to_frame(bar, ir.sample_rate);
+            (
+                range.start_bar,
+                range.end_bar,
+                frame(range.end_bar) - frame(range.start_bar),
+            )
+        } else {
+            (1, ir.total_bars + 1, ir.total_frames)
+        };
+        delta::check_window(
+            &base,
+            ir.sample_rate,
+            ir.tempo_map.initial_bpm(),
+            start,
+            end,
+            len,
+            false,
+        )
+        .with_context(|| name.clone())?;
         let mut report = render_with_reuse(&file, &doc, &ir, &opts, &mut reuse)?;
         let change = delta::compare(&base, &report, take.focus.as_deref(), None)?;
         let pair = format!("{name}.wav");

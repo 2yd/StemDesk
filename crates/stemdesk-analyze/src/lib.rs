@@ -164,8 +164,35 @@ pub fn detect_masking(
     masking::detect_masking(stems, tempo, bar_range)
 }
 
+pub fn slice_buffer(
+    buf: &StereoBuffer,
+    start_frame: usize,
+    end_frame: usize,
+) -> Result<StereoBuffer, AnalyzeError> {
+    if start_frame >= end_frame || end_frame > buf.len() {
+        return Err(AnalyzeError::Message(format!(
+            "Invalid audio slice [{start_frame}..{end_frame}) for buffer of {} frames",
+            buf.len()
+        )));
+    }
+    Ok(StereoBuffer::from_vecs(
+        buf.left[start_frame..end_frame].to_vec(),
+        buf.right[start_frame..end_frame].to_vec(),
+        buf.sample_rate,
+    ))
+}
+
 pub fn compare_reference(mix: &AudioAnalysis, reference: &AudioAnalysis) -> RefDiffReport {
     ref_diff::compare_reference(mix, reference)
+}
+
+pub fn compare_reference_by_bar(
+    mix_buf: &StereoBuffer,
+    ref_buf: &StereoBuffer,
+    tempo: &TempoMap,
+    start_bar: u32,
+) -> Result<RefDiffReport, AnalyzeError> {
+    ref_diff::compare_reference_by_bar(mix_buf, ref_buf, tempo, start_bar)
 }
 
 #[cfg(test)]
@@ -370,5 +397,139 @@ mod edge_tests {
         assert_eq!(rep.per_bar.len(), 2);
         assert_eq!(rep.per_bar[0].bar, 1);
         assert_eq!(rep.per_bar[1].bar, 2);
+    }
+
+    #[test]
+    fn mono_loss_db_and_sub_warning_min_correlation() {
+        let n = 48_000;
+        let mut mono = StereoBuffer::zeros(n, 48_000);
+        let mut hard_pan = StereoBuffer::zeros(n, 48_000);
+        let mut anti = StereoBuffer::zeros(n, 48_000);
+        let mut mixed_low = StereoBuffer::zeros(n, 48_000);
+
+        for i in 0..n {
+            let t = (i as f64) / 48_000.0;
+            let s = 0.5 * (std::f64::consts::TAU * 1000.0 * t).sin();
+            mono.left[i] = s;
+            mono.right[i] = s;
+
+            hard_pan.left[i] = s;
+            hard_pan.right[i] = 0.0;
+
+            anti.left[i] = s;
+            anti.right[i] = -s;
+
+            // Out-of-phase 40 Hz sub + strong mono 90 Hz bass: sub fails while low120 is mostly mono.
+            let sub = 0.12 * (std::f64::consts::TAU * 40.0 * t).sin();
+            let bass90 = 0.5 * (std::f64::consts::TAU * 90.0 * t).sin();
+            mixed_low.left[i] = bass90 + sub;
+            mixed_low.right[i] = bass90 - sub;
+        }
+
+        let am = analyze_audio(&mono, None, None, None, false).unwrap();
+        assert_eq!(am.bands.mid.mono_loss_db, Some(0.0));
+        assert_eq!(am.bands.air.mono_loss_db, None);
+
+        let ah = analyze_audio(&hard_pan, None, None, None, false).unwrap();
+        let loss = ah.bands.mid.mono_loss_db.unwrap();
+        assert!(
+            (loss - 3.01).abs() < 0.05,
+            "expected ~3.01 dB loss, got {loss}"
+        );
+
+        let aa = analyze_audio(&anti, None, None, None, false).unwrap();
+        assert!(aa.bands.mid.mono_loss_db.unwrap() >= 59.9);
+
+        let ax = analyze_audio(&mixed_low, None, None, None, false).unwrap();
+        assert!(!ax.sub_mono_safe);
+        let warn = ax
+            .warnings
+            .iter()
+            .find(|w| w.contains("Sub/low-end"))
+            .expect("sub warning");
+        assert!(
+            warn.contains("correlation=-"),
+            "warning should report negative sub correlation, got: {warn}"
+        );
+    }
+
+    #[test]
+    fn masking_overlap_catches_downbeat_transients_96khz_and_phase_cancellation() {
+        let tm = TempoMap::constant(120.0, TimeSig::default()).unwrap();
+        let br = BarRange::full(2);
+        let sr = 96_000_u32;
+        let total = tm.bar_to_frame(3, sr) as usize;
+        let mut kick = StereoBuffer::zeros(total, sr);
+        let mut bass = StereoBuffer::zeros(total, sr);
+
+        // 30 ms bursts at every downbeat/beat (0.0s, 0.5s, 1.0s, ...) in opposite phase at 120 Hz.
+        // The old zero-overlap 100ms hop @ 96kHz skipped 57.3% of frames and nulled beat onsets.
+        let burst = (sr as usize * 35) / 1000;
+        for beat in 0..8 {
+            let start = (beat * sr as usize) / 2;
+            for j in 0..burst {
+                let idx = start + j;
+                if idx < total {
+                    let t = (idx as f64) / (sr as f64);
+                    let v = 0.4 * (std::f64::consts::TAU * 120.0 * t).sin();
+                    kick.left[idx] = v;
+                    kick.right[idx] = v;
+                    bass.left[idx] = -v;
+                    bass.right[idx] = -v;
+                }
+            }
+        }
+
+        let stems = [("Kick", &kick), ("Bass", &bass)];
+        let clashes = detect_masking(&stems, &tm, br);
+        let bass_clash = clashes
+            .iter()
+            .find(|c| c.band == "bass")
+            .expect("expected bass clash at 96 kHz downbeats");
+        let corr = bass_clash
+            .phase_correlation
+            .expect("expected phase_correlation");
+        assert!(
+            corr < -0.95,
+            "expected destructive phase correlation ~ -1.0, got {corr}"
+        );
+    }
+
+    #[test]
+    fn ref_diff_floor_gates_silent_bands_and_supports_by_bar_windows() {
+        let tm = TempoMap::constant(120.0, TimeSig::default()).unwrap();
+        let sr = 48_000_u32;
+        let bar_frames = tm.bar_to_frame(2, sr) as usize;
+        let total = bar_frames * 2;
+
+        // Pure 1 kHz sines differing by 6 dB: all non-mid bands are silent and must not trigger false alerts.
+        let mut mix = StereoBuffer::zeros(total, sr);
+        let mut reference = StereoBuffer::zeros(total, sr);
+        for i in 0..total {
+            let t = (i as f64) / (sr as f64);
+            let s = (std::f64::consts::TAU * 1000.0 * t).sin();
+            // Bar 1: mix louder; Bar 2: mix quieter (averages cancel globally, visible per-bar).
+            let gm = if i < bar_frames { 0.4 } else { 0.1 };
+            mix.left[i] = gm * s;
+            mix.right[i] = gm * s;
+            reference.left[i] = 0.25 * s;
+            reference.right[i] = 0.25 * s;
+        }
+
+        let report = compare_reference_by_bar(&mix, &reference, &tm, 1).unwrap();
+        let air = report.bands.iter().find(|b| b.band == "air").unwrap();
+        assert_eq!(air.level_delta_db, 0.0);
+        assert!(
+            !report.diagnostics.iter().any(|d| d.starts_with("air")),
+            "silent air band should not emit diagnostic: {:?}",
+            report.diagnostics
+        );
+
+        let windows = report.windows.expect("expected by-bar windows");
+        assert_eq!(windows.len(), 2);
+        assert_eq!(windows[0].bar, Some(1));
+        assert_eq!(windows[1].bar, Some(2));
+        assert!(windows[0].lufs_delta.unwrap() > 3.0);
+        assert!(windows[1].lufs_delta.unwrap() < -6.0);
     }
 }

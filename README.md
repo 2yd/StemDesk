@@ -44,20 +44,21 @@ All built-in synthesis and processing primitives are aesthetic-neutral and white
 
 - **Instruments (`desk list instruments`)**:
   - `file` / `clips`: audio stem and clip placement with trim, fades, pitch, reverse, and varispeed.
-  - `stack`: multi-voice harmonic/wavetable synth stack with detune, spread, glide, and filter.
-  - `sampler`: multi-zone sample instrument with velocity layers, choke groups, envelopes, and filter.
-  - `modular`: audio-rate modular synth DAG (`poly`, `mono`, `drone`) with per-note `slide` (`slide_only` opt-in), internal PDC alignment, and reusable project-level `subgraphs`.
-  - `drum_rack`: multi-pad pure-synthesis drum kit where each pad hosts its own `modular` graph, with automatic cross-pad PDC alignment, anti-click `choke_group` fading, and named step-grid lanes.
+  - `stack`: multi-voice harmonic/wavetable synth stack with detune, spread, glide, filter, and per-note `bend` curves.
+  - `sampler`: multi-zone sample instrument with velocity layers, choke groups, envelopes, filter, and per-note `bend` curves.
+  - `modular`: audio-rate modular synth DAG (`poly`, `mono`, `drone`) with per-note `slide` (`slide_only` opt-in), per-note `bend` curves (`NoteBendInput`), internal PDC alignment, and reusable project-level `subgraphs`.
+  - `drum_rack`: multi-pad pure-synthesis drum kit where each pad hosts its own `modular` graph, with automatic cross-pad PDC alignment, anti-click `choke_group` fading, per-note `bend` curves, and named step-grid lanes.
   - `clap`: headless cross-platform CLAP plugin host (including Surge XT `.fxp` preset support).
 - **Modular Nodes (`desk list nodes`)**: `pitch`, `osc` (`sine`, `saw`, `square`, `tri`, `super_saw`, `super_pulse`, `white_noise`, `pink_noise`, `pulse_width`, `retrigger`, and `sync_in` hard sync), `fm_osc`, `adsr`, `env_curve`, `lfo`, `velocity`, `key_track`, `math`, `mix`, `stereo_pair`, `svf`, `formant_sweep`, `comb`, `bandshape`, `split_drive`, `saturate`, `width`, `modal_bank`, and `subgraph`.
 - **Built-in FX (`desk list fx`)**: `hp`, `lp`, `bp`, `notch`, `bell`, `low_shelf`, `high_shelf`, `allpass`, `eq`, `sweep`, `gain`, `width`, `image`, `dc_block`, `saturate`, `bitcrush`, `ott`, `transient`, `clipper`, `chorus`, `phaser`, `diffuser`, `multiband_drive`, `compress`, `duck`, `limit`, `delay`, `room`, and `clap`.
 - **Reusable `subgraphs`**: define top-level `"subgraphs": { "<name>": { "inputs": [...], "params": {...}, "nodes": {...}, "output": "..." } }` and instantiate them with `{"type": "subgraph", "name": "...", "inputs": {...}, "params": {...}}` in any `modular` track or `drum_rack` pad. Subgraphs expand recursively at compile time with cycle detection and zero runtime overhead, and `params` overrides accept scalars, automation curves, LFOs, or audio-rate node IDs.
+- **Per-note pitch bend (`note.bend`)**: rich notes (`{"beat": ..., "dur": ..., "key": ..., "vel": ..., "bend": ...}`) accept compact `[[seconds, cents], ...]` or detailed `{"unit": "seconds"|"beats", "points": [{"time": ..., "cents": ..., "curve": ..., "tension": ...}]}` curves (`-4800..4800` cents, 1–256 points) across `stack`, `sampler`, `modular`, and `drum_rack` (`desk describe NoteBendInput`).
 
 ## Interactive Project View
 
-`./desk view song.json` renders the project and writes a self-contained `song.html` next to it. Open it in a browser to audition the master and individual tracks/buses offline, switch between note roll and waveform views, and inspect sources, FX chains, and routing. Shortcuts: `Space` play/pause, `L` loop, `Esc` return to master.
+`./desk view song.json` renders the project and writes a lightweight lazy-loading directory bundle (`song-view/index.html` plus separate FLAC stem files) next to it. Open `song-view/index.html` in a browser to audition the master and individual tracks/buses offline, zoom vertically/horizontally, focus piano rolls with pitch-bend and unified automation lanes, and inspect sources, modular graphs, FX chains, and routing in the visual inspector. Shortcuts: `Space` play/pause, `L` loop, `Esc` return to master.
 
-Use `desk view song.json --only Lead,Room` to embed only selected tracks/buses alongside the full master (`--only master` embeds master only). Routing is still rendered in full. Use `-o views/song.html` to choose the output path. Re-running updates an existing StemDesk viewer file while refusing to overwrite unrelated HTML files. Supports `--no-cache`, `--cache-mib`, and `--clap-path`. Viewing requires no StemDesk installation; note that files embed a 24-bit master WAV plus 16-bit FLAC stems, so large projects produce larger HTML files. If a soloed stem exceeds 0 dBTP, its audition trim is displayed in the channel details.
+Use `--single-file` (or `-o views/song.html`) to write a single self-contained HTML file instead of a directory bundle. Use `desk view song.json --only Lead,Room` to package only selected audition channels alongside the full master, or `--mix-only` to package only master audio while keeping full arrangement/waveform views. Routing is still rendered in full. Re-running updates an existing StemDesk viewer output while refusing to overwrite unrelated files/directories. Supports `--no-cache`, `--cache-mib`, and `--clap-path`. Viewing requires no StemDesk installation; both master and stem audition tracks are encoded as 16-bit FLAC (so bundles stay compact and stems load lazily). If a soloed stem exceeds 0 dBTP, its audition trim is displayed in the channel details.
 
 ## Fast Iteration and Batch A/B
 
@@ -101,14 +102,14 @@ cp examples/showcase-v2.json song.json
 
 | Command | Behavior |
 |---|---|
-| `check FILE` | Validate project schema, assets, and DAG acyclicity; return tracks, buses, sections, and duration |
+| `check FILE` | Validate project schema, assets, and DAG acyclicity; return `rev`, tracks, buses, sections, duration, source types, routing/sends, FX IDs, `patterns`, and `subgraphs` |
 | `get FILE PATH...` | Return `result.values` and content revision `result.rev` for paths present in the file |
 | `show FILE [--track ID \| --bus ID]` | Print authoring JSON, or compiled canonical IR with `--ir` |
-| `schema --type duck` | Emit JSON Schema for one FX type or schema definition (e.g. `TrackSpec`, `DrumRackSpec`); use `schema -o project.schema.json` for the full schema |
+| `schema --type NAME` | Emit JSON Schema for one FX type, modular node, instrument, or schema definition (e.g. `duck`, `fm_osc`, `node.width`, `instrument.drum_rack`, `TrackSpec`); use `schema -o project.schema.json` for the full schema |
 | `set FILE PATH VALUE` | Update a single path with a JSON value (keep quotes for strings); can create leaf keys |
-| `edit FILE --ops JSON` | Apply a JSON object of dot-path assignments atomically; targets resolve against pre-edit state and overlapping paths are rejected |
+| `edit FILE [--ops JSON] [--delete PATH]... [--dry-run]` | Apply dot-path assignments and/or deletions atomically; targets resolve against pre-edit state and overlapping paths are rejected; `--dry-run` validates and returns a unified diff without writing |
 | `patch FILE --ops JSON` | Apply RFC 6902 JSON Patch (JSON Pointer + array indices), or RFC 7396 Merge Patch with `--merge` |
-| `save / history / diff / restore` | Save immutable snapshots, list history, view unified diffs, or restore by tag or snapshot ID |
+| `save / history / diff / restore / undo` | Save immutable snapshots, list history, view unified diffs, restore by tag/ID, or `undo` the most recent automatic backup |
 
 - `edit` and `patch` also accept `--file edits.json` or `--file -` (stdin), recommended for complex strings or nested JSON.
 - Dot paths support numeric array indices and named FX IDs. Format 2 FX slots without an explicit `id` can be addressed by their compiler-generated name (e.g. `hp_0`); the first edit writes that ID into the file. Use JSON Patch when a key contains literal dots.
@@ -126,9 +127,10 @@ cp examples/showcase-v2.json song.json
 | `--section NAME` / `--bars START..END` | Render a bar range (1-based, end exclusive, e.g. `3..5` renders bars 3 and 4) |
 | `--full` / `--verbose-report` | `--full` prints the complete report to stdout; `--verbose-report` adds per-channel per-bar stats to `report.json` |
 | `--no-cache` | Bypass cache reads, writes, and eviction (use `freeze` for deterministic third-party plugins) |
-| `report DIR [--track ID] [--fx FX_ID]` | Read saved summary, channel analysis, single FX telemetry, `--timing`, or `--compare DIR` deltas |
-| `analyze FILE [--full]` | Standalone BS.1770-4 loudness, 4x true peak, 7-band spectrum, stereo width, and warnings |
-| `ref-diff MIX REF` / `ab A B -o OUT` | Loudness-matched reference comparison and A/B WAV export |
+| `report DIR [--track ID] [--fx FX_ID]` | Read saved summary, channel analysis, single FX telemetry, `--timing`, `--masking`, `--peaks`, `--bars`, `--tracks-summary`, or `--compare DIR` deltas |
+| `analyze FILE [--full] [--start-sec S] [--duration-sec D] [--bpm B --bars S..E] [--detailed-bars]` | Standalone BS.1770-4 loudness, 4x true peak, stereo correlation, and warnings at native sample rate; pass `--full` for the 7-band spectrum (`width`, `mono_loss_db`, `correlation`) |
+| `ref-diff MIX REF [--mix-start S] [--ref-start S] [--seconds D] [--bpm B --bars S..E] [--by-bar]` | Loudness-matched reference comparison (with silent-band floor gating, native sample-rate preservation, excerpt slicing, and optional per-bar windows) |
+| `ab A B -o OUT [--a-start S] [--b-start S] [--seconds D] [--bpm B --bars S..E]` | Loudness-matched A/B WAV export at native sample rate with optional aligned excerpt slicing |
 | `freeze FILE -o DIR` | Bounce selected or all track sources to portable F32 WAVs plus `frozen.json` |
 | `plugin list` / `plugin inspect` / `doctor` | Inspect installed CLAP plugins, parameters, and host environment |
 

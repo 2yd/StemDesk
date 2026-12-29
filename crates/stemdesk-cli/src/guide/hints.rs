@@ -81,6 +81,16 @@ pub fn bounds(kind: &str, name: &str, k: &str) -> &'static str {
         (_, "DrumRackPadSpec", "choke_fade_ms") => "0.2..200 ms",
         (_, "DrumRackPadSpec", "gain_db") => "-120..36 dB",
         (_, "DrumRackPadSpec", "pan") => "-1..1",
+        (_, "NoteBendPoint", "time") => "0..1e6 (strictly increasing)",
+        (_, "NoteBendPoint", "cents") => "-4800..4800 ct",
+        (_, "NoteBendPoint", "tension") => "0.25..16",
+        (_, "RichNoteSpec", "beat") => "0..1e6",
+        (_, "RichNoteSpec", "dur") => "1e-5..1e6",
+        (_, "RichNoteSpec", "vel") => "1e-5..1",
+        (_, "RichNoteSpec", "pitch_cents") => "-1200..1200 ct",
+        (_, "RichNoteSpec", "pan") => "-1..1",
+        (_, "RichNoteSpec", "probability") => "0..1",
+        (_, "RichNoteSpec", "channel") => "0..15",
         ("node", "fm_osc", "index") => "0..64",
         ("node", "fm_osc", "ratio") => "0.01..32",
         ("node", "fm_osc", "warp") => "-16..16",
@@ -104,7 +114,8 @@ pub fn bounds(kind: &str, name: &str, k: &str) -> &'static str {
         (_, "multiband_drive" | "split_drive", "drive") => "0.05..32 linear",
         (_, "multiband_drive" | "split_drive", "gain") => "0..8 linear",
         (_, "multiband_drive" | "split_drive", "high_hz") => "low_hz+10..20000 Hz",
-        (_, "multiband_drive" | "split_drive" | "width", "low_hz") => "20..10000 Hz",
+        (_, "multiband_drive" | "split_drive", "low_hz") => "20..10000 Hz",
+        ("node", "width", "low_hz") => "20..4000 Hz",
         (_, "saturate", "drive" | "drive_db") | ("fx", _, "makeup_db" | "drive_db") => "-24..36 dB",
         (_, "saturate", "trim" | "trim_db") => "-96..24 dB",
         (_, _, "oversample") => "1|2|4",
@@ -127,12 +138,23 @@ pub fn tip(kind: &str, name: &str) -> &'static str {
             "Connect nodes by ID. Supports slide_only per-note glide, per-note MPE bend curves (note.bend), and reusable project subgraphs. See examples neuro-bass."
         }
         (_, "drum_rack") => {
-            "Multi-pad pure-synthesis drum kit with per-pad modular graphs, choke_group, and step-grid pad lane names. See describe DrumRackPadSpec."
+            "Multi-pad pure-synthesis drum kit with per-pad modular graphs, choke_group, per-note bend curves, and step-grid pad lanes. See describe DrumRackPadSpec."
         }
         (_, "file") => {
             "Use tracks.ID.file for a single file. These fields describe placed audio in tracks.ID.clips[]."
         }
-        (_, "sampler") => "Map local files to note keys. See describe SamplerZoneSpec.",
+        (_, "sampler") => {
+            "Map local files to note keys with per-note bend curves. See describe SamplerZoneSpec."
+        }
+        (_, "RichNoteSpec") => {
+            "Expressive note event supporting key names, pitch_cents, pan, probability, slide (with modular slide_only), and per-note bend curves."
+        }
+        (_, "NoteBendInput") => {
+            "Compact [[seconds,cents],...] or {unit:'seconds'|'beats',points:[{time,cents,curve?,tension?}]} (1..=256 pts, cents -4800..4800)."
+        }
+        (_, "NoteBendDetailedSpec") => {
+            "Per-note pitch bend curve relative to note onset (unit: seconds or beats, 1..=256 strictly increasing points)."
+        }
         (_, "compress") => {
             "Above threshold, ratio sets compression and depth caps reduction. Start at 2:1 for a bus. Use makeup_db to match loudness."
         }
@@ -240,6 +262,15 @@ pub fn example(kind: &str, name: &str) -> Option<Value> {
             | "allpass" | "image",
         ) => json!({"type":name,"hz":320}),
         ("fx", "eq" | "clap") => return None,
+        ("type", "RichNoteSpec") => {
+            json!({"beat":0,"dur":1,"key":"A3","vel":0.9,"bend":[[0,0],[0.08,150],[0.25,0]]})
+        }
+        ("type", "NoteBendInput") => {
+            json!({"unit":"beats","points":[{"time":0,"cents":0},{"time":0.5,"cents":-200,"curve":"exp"}]})
+        }
+        ("type", "NoteBendDetailedSpec") => {
+            json!({"unit":"seconds","points":[{"time":0,"cents":0},{"time":0.1,"cents":100}]})
+        }
         ("fx", _) => json!({"type":name}),
         _ => return None,
     })

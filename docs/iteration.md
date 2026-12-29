@@ -23,7 +23,9 @@ desk report driven --compare dry --track Bass --fx grit
 
 Passing a saved take directory or `report.json` to `--compare` renders only the new version. Without `--compare`, `iterate` returns a standard summary. The special value `--compare previous` renders the pre-edit project on disk for comparison (it does not search for a previous output directory). Add `--mix-only` when you need per-track analysis without stem WAVs; use `render` for final exports.
 
-`iterate` holds the project edit lock, validates and renders the candidate, and only then saves a snapshot and replaces the project file. Failed validations or renders leave the project untouched. Undo with `desk restore FILE BACKUP --if-rev REV`. External editors do not participate in the lock, so `iterate` re-checks the file before committing. Output publication and project commit are two separate steps; a commit-stage conflict or failure can leave the already-rendered audition directory on disk.
+`iterate` holds the project edit lock, validates and renders the candidate, and only then saves a snapshot and replaces the project file. Failed validations or renders leave the project untouched. Undo with `desk undo FILE --if-rev REV` or `desk restore FILE BACKUP --if-rev REV`. Preview an edit without mutating via `desk edit FILE --ops JSON --dry-run` (or remove keys/FX slots with `--delete PATH`). External editors do not participate in the lock, so `iterate` re-checks the file before committing. Output publication and project commit are two separate steps; a commit-stage conflict or failure can leave the already-rendered audition directory on disk.
+
+Query specific diagnostic views from any saved take without loading raw `report.json`: `desk report DIR --masking`, `--peaks`, `--bars`, `--tracks-summary`, or `--timing`.
 
 ## Reading Deltas
 
@@ -39,6 +41,6 @@ desk batch-ab bass.json --variants '[{"tracks.Bass.fx.grit.drive":5},{"tracks.Ba
 desk report sweep/v2 --compare sweep/base --track Bass
 ```
 
-- `sweep/base`, `sweep/v1`, `sweep/v2`, ... hold raw previews, settings, and reports. `sweep/batch.json` records all variant edit objects and summaries. `sweep/v1.wav`, `sweep/v2.wav`, ... each play the baseline, a 0.5-second pause, and the variant using the same loudness and true-peak matching as `desk ab` (loudness is matched within each pair; separate pair files may play at different levels).
+- `sweep/base`, `sweep/v1`, `sweep/v2`, ... hold raw previews, settings, and reports. `sweep/batch.json` records all variant edit objects and summaries. `sweep/v1.wav`, `sweep/v2.wav`, ... each play the baseline, a 0.5-second pause, and the variant at the project's native sample rate using the same loudness and true-peak matching as `desk ab` (loudness is matched within each pair; separate pair files may play at different levels).
 - Within a batch, baseline audio and loudness are reused, and up to 256 MiB of processed PCM node references are kept in memory until the batch ends (this bound does not cap total process memory). Passing `--no-cache` skips node reuse. The default disk cache budget remains 1024 MiB per directory (see [docs/cache.md](cache.md)).
-- Batches stage into a temporary directory and abort publication if any variant is invalid (already-computed cache entries may still be reused). Freeze nondeterministic third-party plugins beforehand when strict A/B repeatability matters. Once you pick a winner, pass its edit object from `batch.json` to `iterate` or `edit` together with the returned `rev`.
+- Variants are pre-checked for compatible BPM, bar range, frame count, and sample rate before rendering. Batches stage into a temporary directory and abort publication if any variant is invalid (already-computed cache entries may still be reused). Freeze nondeterministic third-party plugins beforehand when strict A/B repeatability matters. Once you pick a winner, pass its edit object from `batch.json` to `iterate` or `edit` together with the returned `rev`.

@@ -46,8 +46,8 @@ pub fn guide() -> Value {
     json!({
         "start":["desk examples neuro-bass -o song.json","desk check song.json","desk render song.json --preview -o take1"],
         "discover":"list fx|nodes|instruments|examples|types → describe NAME [FIELD]. Use node.NAME or instrument.NAME for collisions. schema --type TYPE for full syntax.",
-        "edit":"get FILE paths... → edit FILE --if-rev REV --ops '{\"tracks.Bass.gain\":-9}' → render to a new directory → report DIR --track Bass. Restore with restore FILE BACKUP.",
-        "time":"Format 2. Notes [beat,dur,MIDI,vel] or {beat,dur,key,vel,slide?} from beat 0. Bars from 1, end exclusive. Gains dB. Param accepts scalar, [[beat,value],...] or LFO.",
+        "edit":"get FILE paths... → edit FILE --if-rev REV --ops JSON [--delete PATH] [--dry-run] → render → report DIR. Undo with undo FILE or restore FILE BACKUP.",
+        "time":"Format 2. Notes [beat,dur,MIDI,vel] or {beat,dur,key,vel,slide?,bend?} from beat 0. Bars from 1, end exclusive. Gains dB. Param: scalar, [[beat,val],...] or LFO.",
         "repeat":"iterate FILE --edit JSON --compare DIR -o NEXT. report NEXT --compare DIR for deltas. batch-ab FILE --variants '[{...},{...}]' -o PAIRS leaves FILE unchanged.",
         "cost":"--preview --focus ID. Limit an excerpt with --bars 1..3. Avoid full schema, show --ir and --full unless needed. explain-cache FILE --changed ID."
     })
@@ -200,7 +200,15 @@ pub fn describe(query: &str, field: Option<&str>) -> Result<Value> {
                 json!({"name":name,"variants":variants(defs,name).iter().map(|s|s["$ref"].as_str().or_else(||s["properties"]["type"]["const"].as_str()).unwrap_or("?")).collect::<Vec<_>>() }),
             );
         }
-        return Ok(json!({"name":name,"shape":shape(obj,defs),"description":obj["description"]}));
+        let mut res = json!({"name":name,"shape":shape(obj,defs),"description":obj["description"]});
+        let tip = hints::tip(kind, name);
+        if !tip.is_empty() {
+            res["use"] = json!(tip);
+        }
+        if let Some(example) = hints::example(kind, name) {
+            res["example"] = example;
+        }
+        return Ok(res);
     };
     let mut fields = serde_json::Map::new();
     for (k, v) in props {

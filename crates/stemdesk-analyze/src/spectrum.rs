@@ -13,8 +13,17 @@ pub const BAND_DEFS: [(&str, f64, f64); 7] = [
     ("air", 8000.0, 20000.0),
 ];
 
-const FFT_SIZE: usize = 4096;
-const HOP_SIZE: usize = 2048;
+/// Scale FFT size with sample rate so sub-bass frequency resolution stays <= ~12 Hz/bin
+/// (4096 @ <=48 kHz, 8192 @ 88.2/96 kHz, 16384 @ >96 kHz).
+pub(crate) fn fft_size_for_sr(sample_rate: u32) -> usize {
+    if sample_rate <= 48_000 {
+        4096
+    } else if sample_rate <= 96_000 {
+        8192
+    } else {
+        16384
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct SpectralAnalysis {
@@ -76,6 +85,13 @@ impl BandAccum {
         } else {
             None
         };
+        let mono_loss_db = if rms_dbfs > -90.0 && mean_p > 1e-18 {
+            Some(round2(
+                (10.0 * (mean_p / em.max(1e-18)).log10()).clamp(0.0, 60.0),
+            ))
+        } else {
+            None
+        };
 
         BandMetrics {
             hz_low,
@@ -85,6 +101,7 @@ impl BandAccum {
             width: round3(width),
             side_to_mid_db: round2(side_to_mid_db),
             correlation: correlation.map(round3),
+            mono_loss_db,
         }
     }
 }
@@ -106,20 +123,28 @@ pub fn analyze_spectrum(
     total_rms_dbfs: f64,
 ) -> SpectralAnalysis {
     let n = left.len().min(right.len());
+    let fft_size = fft_size_for_sr(sample_rate);
+    let hop_size = fft_size / 2;
+    let win_len = n.clamp(1, fft_size);
     let mut planner = RealFftPlanner::<f64>::new();
-    let r2c = planner.plan_fft_forward(FFT_SIZE);
+    let r2c = planner.plan_fft_forward(fft_size);
 
-    let mut window = vec![0.0_f64; FFT_SIZE];
+    let mut window = vec![0.0_f64; win_len];
     let mut win_pow = 0.0;
-    for (i, w) in window.iter_mut().enumerate() {
-        let v = 0.5 * (1.0 - (TAU * (i as f64) / (FFT_SIZE as f64)).cos());
-        *w = v;
-        win_pow += v * v;
+    if win_len == 1 {
+        window[0] = 1.0;
+        win_pow = 1.0;
+    } else {
+        for (i, w) in window.iter_mut().enumerate() {
+            let v = 0.5 * (1.0 - (TAU * (i as f64) / (win_len as f64)).cos());
+            *w = v;
+            win_pow += v * v;
+        }
     }
-    let scale = 1.0 / ((FFT_SIZE as f64) * win_pow);
+    let scale = 1.0 / ((fft_size as f64) * win_pow);
 
-    let bin_hz = (sample_rate as f64) / (FFT_SIZE as f64);
-    let num_bins = FFT_SIZE / 2 + 1;
+    let bin_hz = (sample_rate as f64) / (fft_size as f64);
+    let num_bins = fft_size / 2 + 1;
 
     let mut bin_band = vec![None::<usize>; num_bins];
     let mut bin_is_low120 = vec![false; num_bins];
@@ -152,19 +177,24 @@ pub fn analyze_spectrum(
     let mut out_r = r2c.make_output_vec();
     let mut scratch = r2c.make_scratch_vec();
 
-    let num_frames = if n <= FFT_SIZE {
+    let num_frames = if n <= fft_size {
         1
     } else {
-        (n - FFT_SIZE) / HOP_SIZE + 1
+        (n - fft_size) / hop_size + 1
     };
 
     for frame in 0..num_frames {
-        let offset = frame * HOP_SIZE;
-        for i in 0..FFT_SIZE {
-            let idx = offset + i;
-            let w = window[i];
-            in_l[i] = if idx < n { left[idx] * w } else { 0.0 };
-            in_r[i] = if idx < n { right[idx] * w } else { 0.0 };
+        let offset = frame * hop_size;
+        for i in 0..fft_size {
+            if i < win_len {
+                let idx = offset + i;
+                let w = window[i];
+                in_l[i] = if idx < n { left[idx] * w } else { 0.0 };
+                in_r[i] = if idx < n { right[idx] * w } else { 0.0 };
+            } else {
+                in_l[i] = 0.0;
+                in_r[i] = 0.0;
+            }
         }
         let _ = r2c.process_with_scratch(&mut in_l, &mut out_l, &mut scratch);
         let _ = r2c.process_with_scratch(&mut in_r, &mut out_r, &mut scratch);
@@ -228,7 +258,11 @@ pub fn analyze_spectrum(
     let sub_mono_safe = !(sub_bad || low120_bad);
 
     let sub_mono_warning = if !sub_mono_safe {
-        let corr = low120_m.correlation.or(m[0].correlation).unwrap_or(0.0);
+        let corr = match (low120_m.correlation, m[0].correlation) {
+            (Some(a), Some(b)) => a.min(b),
+            (Some(a), None) | (None, Some(a)) => a,
+            (None, None) => 0.0,
+        };
         let width = low120_m.width.max(m[0].width);
         Some(format!(
             "Sub/low-end (<120 Hz) stereo phase/width risk: correlation={corr:.3}, width={width:.3} (recommend mono below 120 Hz)"
