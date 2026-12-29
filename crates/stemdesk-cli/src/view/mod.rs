@@ -107,6 +107,12 @@ pub fn export(cfg: ExportOptions) -> Result<Value> {
             id == "master" || ir.tracks.contains_key(id) || ir.buses.contains_key(id),
             "Unknown audition channel {id}"
         );
+        if let Some(t) = ir.tracks.get(id) {
+            ensure!(!t.mute, "Cannot audition muted track {id} with --only");
+        }
+        if let Some(b) = ir.buses.get(id) {
+            ensure!(!b.mute, "Cannot audition muted bus {id} with --only");
+        }
     }
     let raw = fs::read_to_string(&path)?;
     let layout: Layout = serde_json::from_str(&raw)?;
@@ -120,19 +126,31 @@ pub fn export(cfg: ExportOptions) -> Result<Value> {
     opts.extra_clap_paths = cfg.clap_paths;
     let report = render_project(&path, &doc, &ir, &opts)?;
 
+    for id in &cfg.only {
+        ensure!(
+            id == "master" || report.tracks.contains_key(id) || report.buses.contains_key(id),
+            "No audio rendered for {id}"
+        );
+    }
+
     let parent = target_html
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
     fs::create_dir_all(parent)?;
 
+    // Stage bundle audio files into a sibling temporary directory and swap atomically
+    // only after all encoding and HTML serialization succeed.
     let audio_dir = bundle_dir.as_ref().map(|d| d.join("audio"));
-    if let Some(ref adir) = audio_dir {
-        if adir.exists() {
-            fs::remove_dir_all(adir)?;
-        }
-        fs::create_dir_all(adir)?;
-    }
+    let staged_audio_dir = if let Some(ref d) = bundle_dir {
+        Some(
+            tempfile::Builder::new()
+                .prefix(".audio-staging-")
+                .tempdir_in(d)?,
+        )
+    } else {
+        None
+    };
 
     let title = cfg
         .file
@@ -145,9 +163,9 @@ pub fn export(cfg: ExportOptions) -> Result<Value> {
     let mut html = NamedTempFile::new_in(parent)?;
     let mut writer = BufWriter::new(html.as_file_mut());
     let csp = if single_file {
-        "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'"
+        "default-src 'none'; base-uri 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'"
     } else {
-        "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline' 'self' file:"
+        "default-src 'none'; base-uri 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline' 'self' file:"
     };
     writeln!(
         writer,
@@ -167,7 +185,11 @@ pub fn export(cfg: ExportOptions) -> Result<Value> {
         wav: PathBuf,
         lufs: Option<f64>,
         peak: f64,
+        peak_dbfs: f64,
         rms: f64,
+        corr: Option<f64>,
+        sub_mono_safe: bool,
+        peak_sec: f64,
         include_audio: bool,
     }
     let mut tasks = vec![ChannelTask {
@@ -176,7 +198,11 @@ pub fn export(cfg: ExportOptions) -> Result<Value> {
         wav: opts.output_dir.join("mix.wav"),
         lufs: report.mix.lufs_i,
         peak: report.mix.true_peak_dbtp,
+        peak_dbfs: report.mix.peak_dbfs,
         rms: report.mix.rms_dbfs,
+        corr: report.mix.correlation,
+        sub_mono_safe: report.mix.sub_mono_safe,
+        peak_sec: report.mix.peak_location.seconds,
         include_audio: true,
     }];
     for (dir, reports) in [("tracks", &report.tracks), ("buses", &report.buses)] {
@@ -190,7 +216,11 @@ pub fn export(cfg: ExportOptions) -> Result<Value> {
                 wav: opts.output_dir.join(dir).join(format!("{id}.wav")),
                 lufs: a.lufs_i,
                 peak: a.true_peak_dbtp,
+                peak_dbfs: a.peak_dbfs,
                 rms: a.rms_dbfs,
+                corr: a.correlation,
+                sub_mono_safe: a.sub_mono_safe,
+                peak_sec: a.peak_location.seconds,
                 include_audio: !cfg.mix_only,
             });
         }
@@ -200,9 +230,14 @@ pub fn export(cfg: ExportOptions) -> Result<Value> {
         index: usize,
         id: String,
         wave: Vec<u8>,
+        wave_peak: f64,
         lufs: Option<f64>,
         peak: f64,
+        peak_dbfs: f64,
         rms: f64,
+        corr: Option<f64>,
+        sub_mono_safe: bool,
+        peak_sec: f64,
         trim: f64,
         flac: Option<Vec<u8>>,
         offset_sec: f64,
@@ -218,7 +253,7 @@ pub fn export(cfg: ExportOptions) -> Result<Value> {
             } else {
                 -(t.peak + 0.1).max(0.0)
             };
-            let wave = peaks(&buf);
+            let (wave, wave_peak) = peaks(&buf);
             let mut flac_bytes = None;
             let mut offset_sec = 0.0;
             let mut active_sec = 0.0;
@@ -240,9 +275,14 @@ pub fn export(cfg: ExportOptions) -> Result<Value> {
                 index: t.index,
                 id: t.id,
                 wave,
+                wave_peak,
                 lufs: t.lufs,
                 peak: t.peak,
+                peak_dbfs: t.peak_dbfs,
                 rms: t.rms,
+                corr: t.corr,
+                sub_mono_safe: t.sub_mono_safe,
+                peak_sec: t.peak_sec,
                 trim,
                 flac: flac_bytes,
                 offset_sec,
@@ -259,15 +299,20 @@ pub fn export(cfg: ExportOptions) -> Result<Value> {
         let mut meta = serde_json::Map::new();
         meta.insert("index".into(), json!(ch.index));
         meta.insert("wave".into(), json!(STANDARD.encode(&ch.wave)));
+        meta.insert("wavePeak".into(), json!(ch.wave_peak));
         meta.insert("lufs".into(), json!(ch.lufs));
         meta.insert("peak".into(), json!(ch.peak));
+        meta.insert("peakDbfs".into(), json!(ch.peak_dbfs));
         meta.insert("rms".into(), json!(ch.rms));
+        meta.insert("corr".into(), json!(ch.corr));
+        meta.insert("subMonoSafe".into(), json!(ch.sub_mono_safe));
+        meta.insert("peakSec".into(), json!(ch.peak_sec));
         meta.insert("trim".into(), json!(ch.trim));
 
         if let Some(ref flac_slice) = ch.flac {
-            if let Some(ref adir) = audio_dir {
+            if let Some(ref staged) = staged_audio_dir {
                 let rel = format!("audio/{}.js", ch.index);
-                let file_path = adir.join(format!("{}.js", ch.index));
+                let file_path = staged.path().join(format!("{}.js", ch.index));
                 let mut af = BufWriter::new(File::create(&file_path)?);
                 write!(af, r#"window.__sdAudio({},"audio/flac",""#, ch.index)?;
                 {
@@ -308,6 +353,46 @@ pub fn export(cfg: ExportOptions) -> Result<Value> {
         ensure!(channels.contains_key(id), "No audio rendered for {id}");
     }
 
+    let fx_tel: serde_json::Map<String, Value> = report
+        .fx_telemetry
+        .iter()
+        .filter(|(id, _)| {
+            cfg.only.is_empty() || id.as_str() == "master" || cfg.only.iter().any(|s| s == *id)
+        })
+        .map(|(k, v)| (k.clone(), json!(v)))
+        .collect();
+    let per_bar: Vec<Value> = report
+        .mix
+        .per_bar
+        .iter()
+        .map(|b| {
+            json!({
+                "bar": b.bar,
+                "lufs": b.lufs,
+                "rms": b.rms_dbfs,
+                "peak": b.peak_dbfs,
+                "tp": b.true_peak_dbtp,
+                "corr": b.correlation,
+            })
+        })
+        .collect();
+    let telemetry = json!({
+        "peakLocation": report.mix.peak_location,
+        "perBar": per_bar,
+        "subMonoSafe": report.mix.sub_mono_safe,
+        "correlation": report.mix.correlation,
+        "lra": report.mix.lra_lu,
+        "crest": report.mix.crest_db,
+        "plr": report.mix.plr_db,
+        "pdc": {
+            "samples": report.pdc.total_samples,
+            "ms": report.pdc.total_ms,
+            "nodes": report.pdc.node_latencies,
+        },
+        "fx": fx_tel,
+        "warnings": report.warnings,
+    });
+
     let mut data = json!({
         "title": title,
         "duration": report.mix.frames as f64 / ir.sample_rate as f64,
@@ -320,6 +405,7 @@ pub fn export(cfg: ExportOptions) -> Result<Value> {
         "buses": ir.buses,
         "master": ir.master,
         "audio": channels,
+        "telemetry": telemetry,
     });
     if !cfg.only.is_empty() {
         for group in ["tracks", "buses"] {
@@ -352,7 +438,39 @@ pub fn export(cfg: ExportOptions) -> Result<Value> {
     drop(writer);
 
     let html_bytes = html.as_file().metadata()?.len();
-    if replace_html {
+    if let (Some(adir), Some(staged)) = (audio_dir, staged_audio_dir) {
+        let staged_path = staged.keep();
+        let backup_path = adir.with_file_name(format!(".audio-backup-{}", std::process::id()));
+        if backup_path.exists() {
+            let _ = fs::remove_dir_all(&backup_path);
+        }
+        let had_old = adir.exists();
+        if had_old {
+            fs::rename(&adir, &backup_path)?;
+        }
+        if let Err(err) = fs::rename(&staged_path, &adir) {
+            let _ = fs::remove_dir_all(&staged_path);
+            if had_old {
+                let _ = fs::rename(&backup_path, &adir);
+            }
+            return Err(err.into());
+        }
+        let persist_res = if replace_html {
+            html.persist(&target_html).map(|_| ())
+        } else {
+            html.persist_noclobber(&target_html).map(|_| ())
+        };
+        if let Err(err) = persist_res {
+            let _ = fs::remove_dir_all(&adir);
+            if had_old {
+                let _ = fs::rename(&backup_path, &adir);
+            }
+            return Err(err.into());
+        }
+        if had_old {
+            let _ = fs::remove_dir_all(&backup_path);
+        }
+    } else if replace_html {
         html.persist(&target_html)?;
     } else {
         html.persist_noclobber(&target_html)?;
@@ -405,9 +523,9 @@ fn strip_paths(value: &mut Value) {
     }
 }
 
-fn peaks(buf: &StereoBuffer) -> Vec<u8> {
+fn peaks(buf: &StereoBuffer) -> (Vec<u8>, f64) {
     if buf.is_empty() {
-        return Vec::new();
+        return (Vec::new(), 0.0);
     }
     let bins = buf.len().min(PEAK_BINS);
     let mut p = vec![0.0_f64; bins];
@@ -415,10 +533,13 @@ fn peaks(buf: &StereoBuffer) -> Vec<u8> {
         let b = i * bins / buf.len();
         p[b] = p[b].max(l.abs()).max(r.abs());
     }
-    let max = p.iter().copied().fold(1e-9, f64::max);
-    p.into_iter()
+    let raw_max = p.iter().copied().fold(0.0_f64, f64::max);
+    let max = raw_max.max(1e-9);
+    let encoded = p
+        .into_iter()
         .map(|x| (255.0 * (x / max).powf(0.72)).round() as u8)
-        .collect()
+        .collect();
+    (encoded, raw_max)
 }
 
 fn active_bounds(buf: &StereoBuffer) -> (usize, usize) {

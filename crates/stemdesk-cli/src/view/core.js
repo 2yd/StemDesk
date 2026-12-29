@@ -45,13 +45,22 @@ function slope(s) {
     ? (s.bpm_end - s.bpm_start) / (s.beat_end - s.beat_start)
     : 0;
 }
+const singleConstTempo = segments.length === 1 && Math.abs(slope(segments[0])) < 1e-12;
+const seg0Bpm = segments[0].bpm_start;
+const seg0Beat = segments[0].beat_start;
+const seg0Time = segments[0].time_start_sec;
+
 function seconds(beat) {
+  if (singleConstTempo) return seg0Time + ((beat - seg0Beat) * 60) / seg0Bpm;
   const s = segments.findLast((v) => v.beat_start <= beat) || segments[0],
     m = slope(s),
     x = (beat - s.beat_start) / s.bpm_start;
   return s.time_start_sec + 60 * (Math.abs(m) < 1e-12 ? x : Math.log1p(m * x) / m);
 }
 function musical(time) {
+  if (singleConstTempo) {
+    return { beat: seg0Beat + ((time - seg0Time) * seg0Bpm) / 60, bpm: seg0Bpm };
+  }
   const s = segments.findLast((v) => v.time_start_sec <= time) || segments[0],
     m = slope(s),
     x = (time - s.time_start_sec) / 60;
@@ -64,7 +73,8 @@ const escapeText = (value) =>
     .replaceAll("&", "&amp;")
     .replaceAll("<", "&lt;")
     .replaceAll(">", "&gt;")
-    .replaceAll('"', "&quot;");
+    .replaceAll('"', "&quot;")
+    .replaceAll("'", "&#39;");
 const pad = (n) => String(n).padStart(2, "0");
 const clock = (t) =>
   pad(Math.floor(t / 60)) +
@@ -78,35 +88,69 @@ function bar(b) {
     ? "尾音"
     : pad(1 + Math.floor(beats / num)) + "." + pad(1 + Math.floor(beats % num));
 }
-const pitch = (x) =>
-  ["C", "C♯", "D", "D♯", "E", "F", "F♯", "G", "G♯", "A", "A♯", "B"][x % 12] + (Math.floor(x / 12) - 1);
+const pitch = (x) => {
+  const k = Math.max(0, Math.min(127, Math.round(x)));
+  return ["C", "C♯", "D", "D♯", "E", "F", "F♯", "G", "G♯", "A", "A♯", "B"][k % 12] + (Math.floor(k / 12) - 1);
+};
 const fixed = (n, digits = 2) => (Number.isFinite(n) ? n.toFixed(digits) : "—");
 const compact = (n) => (Number.isFinite(n) ? String(+n.toFixed(4)) : "自动化");
 
 const AUTO_COLORS = ["#f4be64", "#67e8f9", "#c084fc", "#6ee7b7", "#fb7185", "#7dd3fc"];
 const PARAM_UNITS = {
   gain: "dB",
+  gain_db: "dB",
   db: "dB",
   drive: "dB",
   drive_db: "dB",
   trim: "dB",
+  trim_db: "dB",
   makeup_db: "dB",
+  threshold: "dB",
   threshold_db: "dB",
+  ceiling_db: "dB",
+  ceiling_dbtp: "dBTP",
+  in_gain_db: "dB",
+  out_gain_db: "dB",
+  attack_db: "dB",
+  sustain_db: "dB",
+  knee_db: "dB",
+  max_up_db: "dB",
   hz: "Hz",
+  freq_hz: "Hz",
   cutoff: "Hz",
   damping_hz: "Hz",
   hp_hz: "Hz",
   lp_hz: "Hz",
+  low_hz: "Hz",
+  high_hz: "Hz",
+  min_hz: "Hz",
+  max_hz: "Hz",
+  sc_hp_hz: "Hz",
+  tone_hz: "Hz",
   rate_hz: "Hz",
+  mod_rate_hz: "Hz",
   delay_ms: "ms",
+  max_delay_ms: "ms",
   depth_ms: "ms",
+  mod_depth_ms: "ms",
   attack_ms: "ms",
   decay_ms: "ms",
   release_ms: "ms",
   pre_delay_ms: "ms",
+  lookahead_ms: "ms",
+  haas_ms: "ms",
+  glide_ms: "ms",
+  choke_fade_ms: "ms",
+  fade_in_ms: "ms",
+  fade_out_ms: "ms",
   seconds: "s",
   bits: "bit",
   ratio: ":1",
+  semitones: "st",
+  pitch_semitones: "st",
+  cents: "ct",
+  detune_cents: "ct",
+  tune_cents: "ct",
 };
 const paramUnit = (k) => PARAM_UNITS[k] || "";
 function fmtAutoVal(v, unit) {
@@ -123,12 +167,22 @@ function fmtAutoVal(v, unit) {
   return unit ? clean + " " + unit : clean;
 }
 
-function hashStep(step, seed) {
-  let x = (step * 374761393 + ((seed || 0) | 0) * 668265263) | 0;
-  x = Math.imul(x ^ (x >>> 13), 1274126177);
-  x = x ^ (x >>> 16);
-  return ((x >>> 0) / 4294967295) * 2 - 1;
+// Exact bit-for-bit parity with Rust `stemdesk_schema::param::splitmix64`
+const U64_MASK = 0xffffffffffffffffn;
+function splitmix64(x) {
+  x = (x + 0x9e3779b97f4a7c15n) & U64_MASK;
+  x = ((x ^ (x >> 30n)) * 0xbf58476d1ce4e5b9n) & U64_MASK;
+  x = ((x ^ (x >> 27n)) * 0x94d049bb133111ebn) & U64_MASK;
+  return (x ^ (x >> 31n)) & U64_MASK;
 }
+function hashStep(step, seed) {
+  const s = BigInt.asUintN(64, BigInt(Math.trunc(step)));
+  const sd = BigInt.asUintN(64, BigInt(Math.trunc(seed || 0)));
+  const h = splitmix64((sd ^ ((s * 0x9e3779b97f4a7c15n) & U64_MASK)) & U64_MASK);
+  const unit = Number(h >> 11n) / 9007199254740992;
+  return 2 * unit - 1;
+}
+
 function evalLfoUnit(lfo, beat, sec) {
   const cycles =
     (lfo.rate?.beats != null
@@ -454,27 +508,55 @@ function extractChannelAutomations(chId, ch) {
   return out;
 }
 
-function extractModularNoteCurves(ch) {
-  const src = ch.source;
-  if (!src || src.kind !== "modular" || !src.spec?.nodes) return { pitchBend: null, noteEnvs: [] };
-  const nodes = src.spec.nodes;
+function extractNodeMapNoteCurves(nodes) {
+  if (!nodes || typeof nodes !== "object") return { pitchBend: null, noteEnvs: [] };
   let pitchBend = null;
   const usedAsPitch = new Set();
+
+  const resolvePitchEnv = (modRef) => {
+    const target = nodes[modRef];
+    if (!target) return null;
+    if (target.type === "env_curve" && target.mode === "note_time" && target.points?.length) {
+      return { env: target, nodeId: modRef, mul: 1, off: 0 };
+    }
+    if (target.type === "math") {
+      const tryRef = (r, gain, offset) => {
+        if (typeof r === "string" && nodes[r]?.type === "env_curve" && nodes[r].mode === "note_time" && nodes[r].points?.length) {
+          return { env: nodes[r], nodeId: r, mul: gain, off: offset };
+        }
+        return null;
+      };
+      if (target.op === "scale_offset") {
+        return tryRef(target.a, target.scale ?? 1, target.offset ?? 0);
+      }
+      if (target.op === "mul") {
+        if (typeof target.b === "number") return tryRef(target.a, target.b, 0);
+        if (typeof target.a === "number") return tryRef(target.b, target.a, 0);
+      }
+      if (target.op === "add") {
+        if (typeof target.b === "number") return tryRef(target.a, 1, target.b);
+        if (typeof target.a === "number") return tryRef(target.b, 1, target.a);
+      }
+    }
+    return null;
+  };
+
   for (const nd of Object.values(nodes)) {
-    if (nd?.type === "pitch" && nd.mod_in && nodes[nd.mod_in]?.type === "env_curve") {
-      const env = nodes[nd.mod_in];
-      if (env.mode === "note_time" && env.points?.length) {
-        const scale = (nd.mod_semitones ?? 1) * 100;
-        const pts = env.points.map((pt) => ({
+    if (nd?.type === "pitch" && nd.mod_in && !pitchBend) {
+      const resolved = resolvePitchEnv(nd.mod_in);
+      if (resolved) {
+        const modSemis = nd.mod_semitones ?? 0;
+        const scale = modSemis * 100;
+        const pts = resolved.env.points.map((pt) => ({
           time: pt.beat,
-          cents: pt.value * scale,
+          cents: (pt.value * resolved.mul + resolved.off) * scale,
           curve: pt.curve || "linear",
           tension: pt.tension ?? null,
         }));
         const first = pts[0].cents;
         if (pts.some((pt) => Math.abs(pt.cents - first) > 1e-3)) {
-          pitchBend = { unit: "seconds", points: pts, nodeId: nd.mod_in };
-          usedAsPitch.add(nd.mod_in);
+          pitchBend = { unit: "seconds", points: pts, nodeId: resolved.nodeId };
+          usedAsPitch.add(resolved.nodeId);
         }
       }
     }
@@ -494,6 +576,77 @@ function extractModularNoteCurves(ch) {
   return { pitchBend, noteEnvs };
 }
 
+function extractModularNoteCurves(ch) {
+  const src = ch.source;
+  if (!src) return { pitchBend: null, noteEnvs: [], padCurves: null };
+  if (src.kind === "modular" && src.spec?.nodes) {
+    const res = extractNodeMapNoteCurves(src.spec.nodes);
+    return { ...res, padCurves: null };
+  }
+  if (src.kind === "drum_rack" && Array.isArray(src.spec?.pads)) {
+    const padCurves = new Map();
+    const noteEnvs = [];
+    src.spec.pads.forEach((pad, pi) => {
+      if (!pad?.modular?.nodes) return;
+      const res = extractNodeMapNoteCurves(pad.modular.nodes);
+      if (res.pitchBend) padCurves.set(pi, res.pitchBend);
+      const padLbl = pad.name || "pad_" + pi;
+      for (const env of res.noteEnvs) {
+        noteEnvs.push({ ...env, id: pi + ":" + env.id, label: padLbl + " · " + env.label, padIdx: pi });
+      }
+    });
+    return { pitchBend: null, noteEnvs, padCurves: padCurves.size ? padCurves : null };
+  }
+  return { pitchBend: null, noteEnvs: [], padCurves: null };
+}
+
+function buildDrumKeyMetadata(ch) {
+  const src = ch.source;
+  if (!src?.spec) return;
+  const keyMap = new Map();
+  if (src.kind === "drum_rack" && Array.isArray(src.spec.pads)) {
+    src.spec.pads.forEach((pad, pi) => {
+      const name = pad.name || "pad_" + pi;
+      const lo = pad.key_lo ?? 0,
+        hi = pad.key_hi ?? lo;
+      const pitchBend = ch._padCurves?.get(pi) || null;
+      for (let k = lo; k <= hi; k++) {
+        if (!keyMap.has(k)) {
+          keyMap.set(k, {
+            key: k,
+            name: lo === hi ? name : name + " (" + pitch(k) + ")",
+            choke: pad.choke_group || null,
+            padIdx: pi,
+            pitchBend,
+          });
+        }
+      }
+    });
+  } else if (src.kind === "sampler" && Array.isArray(src.spec.zones)) {
+    const isOneShotKit = src.spec.zones.every((z) => z.key_lo === z.key_hi);
+    if (isOneShotKit && src.spec.zones.length > 0) {
+      src.spec.zones.forEach((z, zi) => {
+        const name = z.name || String(z.file || "zone_" + zi).replace(/\.[^.]+$/, "");
+        if (!keyMap.has(z.key_lo)) {
+          keyMap.set(z.key_lo, {
+            key: z.key_lo,
+            name,
+            choke: z.choke_group || null,
+            padIdx: zi,
+            pitchBend: null,
+          });
+        }
+      });
+    }
+  }
+  if (!keyMap.size) return;
+  const usedKeys = new Set(keyMap.keys());
+  for (const v of src.notes || []) usedKeys.add(v.key);
+  ch._keyMap = keyMap;
+  ch._drumKeys = [...usedKeys].sort((a, b) => a - b);
+  ch._isDrumMode = true;
+}
+
 // Channel registry & precomputed metadata
 const colors = ["#fb9274", "#5eead4", "#a78bfa", "#60a5fa", "#f4be64", "#f472b6"];
 const channels = new Map([
@@ -501,15 +654,28 @@ const channels = new Map([
   ...Object.entries(p.buses),
   ["master", p.master],
 ]);
+const hasChannel = (id) => channels.has(id);
 const audio = new Map(Object.entries(p.audio));
+const telemetry = p.telemetry || null;
 const outputs = [...Object.keys(p.buses), "master"];
 const groups = new Map();
-const destination = (ch) => ch.output?.id ?? "master";
+const destination = (ch) => ch?.output?.id ?? "master";
 const label = (n) => (n === "master" ? "Master" : n);
 const playable = (n) => {
   const a = audio.get(n);
   return !!(a && a.playable !== false);
 };
+
+function fxTelemetryFor(chId, fxId, fxIdx) {
+  const list = telemetry?.fx?.[chId];
+  if (!Array.isArray(list)) return null;
+  return list.find((t) => t && t.fx_id === fxId) || list[fxIdx] || null;
+}
+function barMetricsFor(barNum) {
+  const list = telemetry?.perBar;
+  if (!Array.isArray(list)) return null;
+  return list.find((b) => b.bar === barNum) || null;
+}
 
 let noteCount = 0,
   clipCount = 0,
@@ -520,31 +686,37 @@ for (const [cid, ch] of channels) {
   const mc = extractModularNoteCurves(ch);
   ch._modPitchBend = mc.pitchBend;
   ch._noteEnvs = mc.noteEnvs;
+  ch._padCurves = mc.padCurves;
+  buildDrumKeyMetadata(ch);
 }
 for (const name of p.order) {
   const t = channels.get(name);
+  if (!t) continue;
   const id = destination(t);
   if (!groups.has(id)) groups.set(id, []);
   groups.get(id).push(name);
-  const ns = t.source.notes;
+  const ns = t.source?.notes;
   if (ns?.length) {
     noteCount += ns.length;
     let lo = 127,
       hi = 0,
       maxDur = 0;
     for (const v of ns) {
-      if (v.key < lo) lo = v.key;
-      if (v.key > hi) hi = v.key;
+      const baseKey = v.key + (v.pitch_offset_cents || 0) / 100;
+      lo = Math.min(lo, Math.max(0, Math.floor(baseKey)));
+      hi = Math.max(hi, Math.min(127, Math.ceil(baseKey)));
       if (v.duration_beats > maxDur) maxDur = v.duration_beats;
       if (Math.abs(v.pan || 0) > 1e-3) t._hasPan = true;
       if (v.bend?.points?.length) {
         t._hasBend = true;
         for (const pt of v.bend.points) {
           const semi = pt.cents / 100;
-          if (Math.abs(semi) <= 6) {
-            lo = Math.min(lo, Math.max(0, Math.floor(v.key + semi)));
-            hi = Math.max(hi, Math.min(127, Math.ceil(v.key + semi)));
+          const clampedSemi = Math.max(-24, Math.min(24, semi));
+          if (Math.abs(semi) > 24 || baseKey + semi < 0 || baseKey + semi > 127) {
+            t._bendOverflow = true;
           }
+          lo = Math.min(lo, Math.max(0, Math.floor(baseKey + clampedSemi)));
+          hi = Math.max(hi, Math.min(127, Math.ceil(baseKey + clampedSemi)));
         }
       }
     }
@@ -552,11 +724,9 @@ for (const name of p.order) {
       let bLo = 0,
         bHi = 0;
       for (const pt of t._modPitchBend.points) {
-        const s = pt.cents / 100;
-        if (Math.abs(s) <= 6) {
-          if (s < bLo) bLo = s;
-          if (s > bHi) bHi = s;
-        }
+        const s = Math.max(-24, Math.min(24, pt.cents / 100));
+        if (s < bLo) bLo = s;
+        if (s > bHi) bHi = s;
       }
       if (bLo < 0) lo = Math.max(0, Math.floor(lo + bLo));
       if (bHi > 0) hi = Math.min(127, Math.ceil(hi + bHi));
@@ -565,7 +735,7 @@ for (const name of p.order) {
     t._noteHi = hi;
     t._maxDur = maxDur;
   }
-  clipCount += t.source.clips?.length || 0;
+  clipCount += t.source?.clips?.length || 0;
 }
 
 const names = [...groups.values()].flat();
@@ -574,8 +744,9 @@ const tracksByBus = [...groups.keys()];
 const returnBuses = Object.keys(p.buses).filter((id) => !groups.has(id));
 const color = (n) => channels.get(n)?.color ?? "#8791a6";
 for (const [i, name] of allNames.entries()) {
-  const ch = channels.get(name),
-    idx = tracksByBus.indexOf(ch.source ? destination(ch) : name);
+  const ch = channels.get(name);
+  if (!ch) continue;
+  const idx = tracksByBus.indexOf(ch.source ? destination(ch) : name);
   ch.color =
     name === "master" ? "#5eead4" : colors[(idx < 0 || groups.size === 1 ? i : idx) % colors.length];
   const a = audio.get(name);
@@ -598,7 +769,20 @@ const sectionList = (() => {
 let viewStart = 0,
   viewSpan = D;
 const minSpan = Math.min(D, Math.max(0.4, seconds(barSize) * 0.5));
+let loopStart = 0,
+  loopEnd = D;
+const hasLoopRegion = () => loopStart > 1e-4 || loopEnd < D - 1e-4;
+function snapTimeToBar(t, freeSnap = false) {
+  const clamped = Math.max(0, Math.min(D, t));
+  if (freeSnap) return clamped;
+  const b = musical(clamped).beat;
+  const step = viewSpan < seconds(barSize) * 4 ? 4 / den : barSize;
+  const snappedBeat = Math.max(0, Math.min(p.bars * barSize, Math.round(b / step) * step));
+  return Math.max(0, Math.min(D, seconds(snappedBeat)));
+}
+
 let followHead = true;
+let waveDbMode = false;
 const MIN_ROW_H = 24,
   MAX_ROW_H = 260,
   MAX_CUSTOM_H = 540;

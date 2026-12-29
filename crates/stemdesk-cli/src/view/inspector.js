@@ -1,4 +1,4 @@
-// Visual human-friendly inspector: signal chain, micro-meters, ADSR/harmonics/FX/CLAP cards, and raw disclosure.
+// Visual human-friendly inspector: signal chain, telemetry/micro-meters, EQ/ADSR/LFO/harmonics/FX/CLAP/DrumRack/Sampler cards, and raw disclosure.
 const kv = (k, v) =>
   '<div class="kv"><span>' +
   escapeText(k) +
@@ -40,13 +40,24 @@ function autoPinButton(chId, autoId, compactLabel = false) {
   );
 }
 
+function paramPreviewNum(v, fallback = 0) {
+  if (typeof v === "number" && Number.isFinite(v)) return v;
+  if (Array.isArray(v) && v.length && Array.isArray(v[0]) && Number.isFinite(v[0][1])) return v[0][1];
+  if (v && typeof v === "object") {
+    if (Array.isArray(v.points) && v.points.length && Number.isFinite(v.points[0]?.value)) return v.points[0].value;
+    if (v.lfo && Number.isFinite(v.lfo.center)) return v.lfo.center;
+  }
+  return fallback;
+}
+
 function renderLfoSvg(lfo, h = 58, cls = "plot") {
   const pts = [];
   const mid = h * 0.5;
   const amp = h * 0.36;
+  const spec = { ...(lfo || {}), rate: { beats: 0.5 } };
   for (let i = 0; i <= 64; i++) {
     const f = i / 64;
-    const u = evalLfoUnit({ ...lfo, rate: { beats: 0.5 } }, f, f);
+    const u = evalLfoUnit(spec, f, f);
     pts.push((4 + 252 * f).toFixed(1) + "," + (mid - amp * u).toFixed(1));
   }
   return (
@@ -62,25 +73,46 @@ function renderLfoSvg(lfo, h = 58, cls = "plot") {
   );
 }
 
+function sampleCurvePoints(rawPts, samples = 72) {
+  const pts = rawPts.map((pt) =>
+    Array.isArray(pt) ? { beat: pt[0], value: pt[1], curve: "linear", tension: null } : pt,
+  );
+  if (!pts.length) return { xs: [], low: 0, high: 1 };
+  const first = pts[0].beat,
+    last = pts[pts.length - 1].beat;
+  const span = Math.max(1e-9, last - first);
+  const posList = [];
+  for (let i = 0; i <= samples; i++) posList.push(first + (i / samples) * span);
+  for (let j = 0; j < pts.length; j++) {
+    if (j > 0 && pts[j - 1].curve === "step") posList.push(Math.max(first, pts[j].beat - 1e-6));
+    posList.push(pts[j].beat);
+  }
+  posList.sort((a, b) => a - b);
+  let low = Infinity,
+    high = -Infinity;
+  const xs = [];
+  let prev = -Infinity;
+  for (const pos of posList) {
+    if (pos - prev < 1e-8) continue;
+    prev = pos;
+    const val = evalBreakpointsBinary(pts, pos);
+    if (val < low) low = val;
+    if (val > high) high = val;
+    xs.push([pos, val]);
+  }
+  return { xs, first, last, low, high };
+}
+
 function renderMiniAutoSvg(auto) {
   if (auto.lfo && !auto.points) return renderLfoSvg(auto.lfo, 24, "mini-plot");
   const rawPts = auto.points || [];
   if (!rawPts.length) return "";
-  const points = rawPts.map((pt) => (Array.isArray(pt) ? pt : [pt.beat, pt.value]));
-  let low = Infinity,
-    high = -Infinity;
-  for (const [, y] of points) {
-    if (y < low) low = y;
-    if (y > high) high = y;
-  }
-  const first = points[0][0],
-    last = points.at(-1)[0];
-  const xy = points
+  const { xs, first, last, low, high } = sampleCurvePoints(rawPts, 56);
+  const xSpan = last - first || 1;
+  const ySpan = high - low || 1;
+  const xy = xs
     .map(([x, y]) =>
-      [
-        3 + (254 * (x - first)) / (last - first || 1),
-        20 - (16 * (y - low)) / (high - low || 1),
-      ].join(","),
+      [(3 + (254 * (x - first)) / xSpan).toFixed(1), (20 - (16 * (y - low)) / ySpan).toFixed(1)].join(","),
     )
     .join(" ");
   return (
@@ -143,24 +175,178 @@ function renderHarmonicsSvg(harmonics) {
   return `<svg class="plot" viewBox="0 0 260 58" preserveAspectRatio="none"><path d="M0 52H260" stroke="rgba(255,255,255,0.08)"/>${bars}</svg>`;
 }
 
-function renderPointsSparkline(k, rawPts, mode, chId, pinId, accent, unit = "") {
-  const points = rawPts.map((pt) => (Array.isArray(pt) ? pt : [pt.beat, pt.value]));
-  let low = Infinity,
-    high = -Infinity;
-  for (const [, y] of points) {
-    if (y < low) low = y;
-    if (y > high) high = y;
+// Audio EQ Cookbook biquad frequency response for filter & EQ FX cards
+function biquadMagDb(mode, f0, q, gainDb, slopeDb, freq, fs) {
+  const fc = Math.max(10, Math.min(fs * 0.49, f0));
+  const w0 = (2 * Math.PI * fc) / fs;
+  const cosW0 = Math.cos(w0);
+  const sinW0 = Math.sin(w0);
+  const Q = Math.max(0.1, q || 0.7071);
+  const alpha = sinW0 / (2 * Q);
+  const A = Math.pow(10, (gainDb || 0) / 40);
+  let b0 = 1,
+    b1 = 0,
+    b2 = 0,
+    a0 = 1,
+    a1 = 0,
+    a2 = 0;
+
+  if (mode === "lp" || mode === "sweep") {
+    b0 = (1 - cosW0) / 2;
+    b1 = 1 - cosW0;
+    b2 = (1 - cosW0) / 2;
+    a0 = 1 + alpha;
+    a1 = -2 * cosW0;
+    a2 = 1 - alpha;
+  } else if (mode === "hp") {
+    b0 = (1 + cosW0) / 2;
+    b1 = -(1 + cosW0);
+    b2 = (1 + cosW0) / 2;
+    a0 = 1 + alpha;
+    a1 = -2 * cosW0;
+    a2 = 1 - alpha;
+  } else if (mode === "bp") {
+    b0 = alpha;
+    b1 = 0;
+    b2 = -alpha;
+    a0 = 1 + alpha;
+    a1 = -2 * cosW0;
+    a2 = 1 - alpha;
+  } else if (mode === "notch") {
+    b0 = 1;
+    b1 = -2 * cosW0;
+    b2 = 1;
+    a0 = 1 + alpha;
+    a1 = -2 * cosW0;
+    a2 = 1 - alpha;
+  } else if (mode === "bell") {
+    b0 = 1 + alpha * A;
+    b1 = -2 * cosW0;
+    b2 = 1 - alpha * A;
+    a0 = 1 + alpha / A;
+    a1 = -2 * cosW0;
+    a2 = 1 - alpha / A;
+  } else if (mode === "low_shelf") {
+    const sqA = 2 * Math.sqrt(A) * alpha;
+    b0 = A * (A + 1 - (A - 1) * cosW0 + sqA);
+    b1 = 2 * A * (A - 1 - (A + 1) * cosW0);
+    b2 = A * (A + 1 - (A - 1) * cosW0 - sqA);
+    a0 = A + 1 + (A - 1) * cosW0 + sqA;
+    a1 = -2 * (A - 1 + (A + 1) * cosW0);
+    a2 = A + 1 + (A - 1) * cosW0 - sqA;
+  } else if (mode === "high_shelf") {
+    const sqA = 2 * Math.sqrt(A) * alpha;
+    b0 = A * (A + 1 + (A - 1) * cosW0 + sqA);
+    b1 = -2 * A * (A - 1 + (A + 1) * cosW0);
+    b2 = A * (A + 1 + (A - 1) * cosW0 - sqA);
+    a0 = A + 1 - (A - 1) * cosW0 + sqA;
+    a1 = 2 * (A - 1 - (A + 1) * cosW0);
+    a2 = A + 1 - (A - 1) * cosW0 - sqA;
+  } else {
+    return 0;
   }
-  const first = points[0][0],
-    last = points.at(-1)[0];
-  const xy = points
+
+  const w = (2 * Math.PI * freq) / fs;
+  const c1 = Math.cos(w),
+    s1 = Math.sin(w),
+    c2 = Math.cos(2 * w),
+    s2 = Math.sin(2 * w);
+  const nr = b0 + b1 * c1 + b2 * c2;
+  const ni = -b1 * s1 - b2 * s2;
+  const dr = a0 + a1 * c1 + a2 * c2;
+  const di = -a1 * s1 - a2 * s2;
+  const magSq = (nr * nr + ni * ni) / Math.max(1e-24, dr * dr + di * di);
+  const stages = (mode === "lp" || mode === "hp") && slopeDb > 12 ? Math.max(1, Math.round(slopeDb / 12)) : 1;
+  return stages * 10 * Math.log10(Math.max(1e-12, magSq));
+}
+
+function renderEqResponseSvg(fx) {
+  const k = fx?.kind;
+  if (!k || typeof k !== "object") return "";
+  const type = k.kind || fx.fx_type;
+  const bands = [];
+  if (type === "eq" && Array.isArray(k.bands)) {
+    for (const b of k.bands) {
+      if (!b || !b.mode) continue;
+      bands.push({
+        mode: b.mode,
+        hz: paramPreviewNum(b.hz, 1000),
+        q: paramPreviewNum(b.q, 0.707),
+        db: paramPreviewNum(b.db, 0),
+        slope: b.slope_db || 12,
+      });
+    }
+  } else if (["lp", "hp", "bp", "notch", "bell", "low_shelf", "high_shelf", "sweep"].includes(type)) {
+    bands.push({
+      mode: type,
+      hz: paramPreviewNum(k.hz, 1000),
+      q: paramPreviewNum(k.q, 0.707),
+      db: paramPreviewNum(k.db, 0),
+      slope: k.slope_db || 12,
+    });
+  } else {
+    return "";
+  }
+  if (!bands.length) return "";
+
+  const fs = p.sampleRate || 48000;
+  const fMin = 20,
+    fMax = 20000;
+  const logMin = Math.log10(fMin),
+    logSpan = Math.log10(fMax) - logMin;
+  const freqToX = (f) => 4 + (252 * (Math.log10(Math.max(fMin, Math.min(fMax, f))) - logMin)) / logSpan;
+  const dbToY = (db) => 33 - (Math.max(-18, Math.min(18, db)) / 18) * 26;
+
+  const pts = [];
+  for (let i = 0; i <= 84; i++) {
+    const f = Math.pow(10, logMin + (i / 84) * logSpan);
+    let totalDb = 0;
+    for (const b of bands) totalDb += biquadMagDb(b.mode, b.hz, b.q, b.db, b.slope, f, fs);
+    pts.push(freqToX(f).toFixed(1) + "," + dbToY(totalDb).toFixed(1));
+  }
+  const gridX = [100, 1000, 10000]
+    .map((f) => {
+      const x = freqToX(f).toFixed(1);
+      return `<path d="M${x} 4V62" stroke="rgba(255,255,255,0.06)"/>`;
+    })
+    .join("");
+  const dots = bands
+    .map((b) => {
+      const cx = freqToX(b.hz).toFixed(1);
+      let dbAtF = 0;
+      for (const bb of bands) dbAtF += biquadMagDb(bb.mode, bb.hz, bb.q, bb.db, bb.slope, b.hz, fs);
+      const cy = dbToY(dbAtF).toFixed(1);
+      return `<circle cx="${cx}" cy="${cy}" r="2.6" fill="var(--c)" stroke="#0d1017" stroke-width="1.2"/>`;
+    })
+    .join("");
+
+  return (
+    '<svg class="plot eq-plot" viewBox="0 0 260 66" preserveAspectRatio="none">' +
+    gridX +
+    '<path d="M0 33H260" stroke="rgba(255,255,255,0.14)"/><path d="M0 15.7H260M0 50.3H260" stroke="rgba(255,255,255,0.05)"/>' +
+    '<polygon points="4,33 ' +
+    pts.join(" ") +
+    ' 256,33" fill="var(--c)" opacity=".14"/>' +
+    '<polyline points="' +
+    pts.join(" ") +
+    '" stroke="var(--c)" stroke-width="1.65" fill="none"/>' +
+    dots +
+    '<text x="58" y="63" fill="#6f798f" font-size="8" font-family="monospace">100</text>' +
+    '<text x="142" y="63" fill="#6f798f" font-size="8" font-family="monospace">1k</text>' +
+    '<text x="225" y="63" fill="#6f798f" font-size="8" font-family="monospace">10k</text></svg>'
+  );
+}
+
+function renderPointsSparkline(k, rawPts, mode, chId, pinId, accent, unit = "") {
+  const { xs, first, last, low, high } = sampleCurvePoints(rawPts, 72);
+  const xSpan = last - first || 1;
+  const ySpan = high - low || 1;
+  const xy = xs
     .map(([x, y]) =>
-      [
-        4 + (252 * (x - first)) / (last - first || 1),
-        52 - (44 * (y - low)) / (high - low || 1),
-      ].join(","),
+      [(4 + (252 * (x - first)) / xSpan).toFixed(1), (52 - (44 * (y - low)) / ySpan).toFixed(1)].join(","),
     )
     .join(" ");
+  const rawPairs = rawPts.map((pt) => (Array.isArray(pt) ? pt : [pt.beat, pt.value]));
   const pin = chId ? autoPinButton(chId, pinId) : "";
   const stroke = accent || "var(--c)";
   const rangeTxt = unit ? fmtAutoVal(low, unit) + " ~ " + fmtAutoVal(high, unit) : compact(low) + " ~ " + compact(high);
@@ -186,7 +372,7 @@ function renderPointsSparkline(k, rawPts, mode, chId, pinId, accent, unit = "") 
     block(
       "控制点",
       rawPts.length,
-      points
+      rawPairs
         .slice(0, 120)
         .map(([x, y], i) =>
           kv(
@@ -196,21 +382,58 @@ function renderPointsSparkline(k, rawPts, mode, chId, pinId, accent, unit = "") 
           ),
         )
         .join("") +
-        (points.length > 120 ? kv("其余控制点", "共 " + points.length + " 点，可在时间轴查看") : ""),
+        (rawPairs.length > 120 ? kv("其余控制点", "共 " + rawPairs.length + " 点，可在时间轴查看") : ""),
     )
   );
 }
 
 function knobFrac(k, v) {
   if (!Number.isFinite(v)) return null;
-  if (k === "wet" || k === "sustain" || k === "feedback" || k === "mix" || k === "depth" || k === "pulse_width") {
+  if (
+    k === "wet" ||
+    k === "sustain" ||
+    k === "feedback" ||
+    k === "mix" ||
+    k === "depth" ||
+    k === "pulse_width" ||
+    k === "spread"
+  ) {
     return Math.max(0, Math.min(1, v));
   }
-  if (k === "hz" || k === "cutoff" || k === "hp_hz" || k === "lp_hz" || k === "damping_hz" || k === "low_hz" || k === "high_hz" || k === "sc_hp_hz") {
+  if (
+    k === "hz" ||
+    k === "freq_hz" ||
+    k === "cutoff" ||
+    k === "hp_hz" ||
+    k === "lp_hz" ||
+    k === "damping_hz" ||
+    k === "low_hz" ||
+    k === "high_hz" ||
+    k === "min_hz" ||
+    k === "max_hz" ||
+    k === "tone_hz" ||
+    k === "sc_hp_hz"
+  ) {
     return Math.max(0, Math.min(1, (Math.log10(Math.max(20, v)) - Math.log10(20)) / (Math.log10(20000) - Math.log10(20))));
   }
-  if (k === "db" || k === "gain" || k === "trim" || k === "trim_db") return Math.max(0, Math.min(1, (v + 24) / 48));
+  if (
+    k === "db" ||
+    k === "gain" ||
+    k === "gain_db" ||
+    k === "trim" ||
+    k === "trim_db" ||
+    k === "in_gain_db" ||
+    k === "out_gain_db" ||
+    k === "attack_db" ||
+    k === "sustain_db"
+  ) {
+    return Math.max(0, Math.min(1, (v + 24) / 48));
+  }
+  if (k === "ceiling_db" || k === "ceiling_dbtp" || k === "threshold" || k === "threshold_db") {
+    return Math.max(0, Math.min(1, (v + 48) / 48));
+  }
   if (k === "drive" || k === "drive_db") return Math.max(0, Math.min(1, v / 24));
+  if (k === "haas_ms" || k === "lookahead_ms" || k === "delay_ms") return Math.max(0, Math.min(1, v / 30));
   if (k === "bits") return Math.max(0, Math.min(1, v / 16));
   if (k === "q") return Math.max(0, Math.min(1, Math.log10(1 + v) / Math.log10(16)));
   if (v >= 0 && v <= 1) return v;
@@ -249,7 +472,6 @@ const DEFAULT_NOISE = {
   semitones: 0,
   cents: 0,
   detune_cents: 0,
-  spread: 0,
   mod_semitones: 0,
 };
 
@@ -263,6 +485,9 @@ const WIRING_KEYS = new Set([
   "freq",
   "mod_in",
   "mod",
+  "sync_in",
+  "mid",
+  "side",
   "gate",
   "trig",
   "trigger",
@@ -279,6 +504,35 @@ function isBoilerplateField(k, v) {
 
 function baseName(str) {
   return String(str || "").split(/[\\/]/).pop() || String(str || "");
+}
+
+function extractPresetInfo(preset) {
+  if (!preset || preset === "Default") return null;
+  if (typeof preset === "string") {
+    return { kind: "Preset", path: preset, name: baseName(preset), macros: null };
+  }
+  if (typeof preset === "object") {
+    if (preset.SurgeFxp && typeof preset.SurgeFxp === "object") {
+      const pth = preset.SurgeFxp.path || "";
+      return {
+        kind: "SurgeFXP",
+        path: pth,
+        name: baseName(pth),
+        macros: preset.SurgeFxp.macros && typeof preset.SurgeFxp.macros === "object" ? preset.SurgeFxp.macros : null,
+      };
+    }
+    if (preset.ClapState && typeof preset.ClapState === "object") {
+      const pth = preset.ClapState.path || "";
+      return { kind: "ClapState", path: pth, name: baseName(pth), macros: null };
+    }
+    for (const [k, v] of Object.entries(preset)) {
+      if (typeof v === "string") return { kind: k, path: v, name: baseName(v), macros: null };
+      if (v && typeof v === "object" && typeof v.path === "string") {
+        return { kind: k, path: v.path, name: baseName(v.path), macros: v.macros || null };
+      }
+    }
+  }
+  return null;
 }
 
 function renderInlineAuto(chId, autoId, trimPrefix = "") {
@@ -327,6 +581,20 @@ function renderStructuredParam(k, v) {
         .join("");
       return '<div class="sub-block"><div class="sub-title">' + escapeText(k) + '</div><div class="arr-bars">' + cols + "</div></div>";
     }
+    // Mixed numeric + automated Param arrays (e.g. multiband_drive.drive / split_drive.gain)
+    if (v.some((x) => typeof x === "number" || parseTimelineParam(x)) && !v.every((x) => x && typeof x === "object" && !Array.isArray(x) && !parseTimelineParam(x))) {
+      const unit = paramUnit(k);
+      const cells = v
+        .map((el, idx) => {
+          if (parseTimelineParam(el)) {
+            return '<span class="sub-cell auto"><span>#' + (idx + 1) + "</span><em>AUTO</em></span>";
+          }
+          const txt = typeof el === "number" ? fmtAutoVal(el, unit) : String(el);
+          return '<span class="sub-cell"><span>#' + (idx + 1) + "</span><b>" + escapeText(txt) + "</b></span>";
+        })
+        .join("");
+      return '<div class="sub-block"><div class="sub-title">' + escapeText(k) + '</div><div class="sub-row"><div class="sub-cells">' + cells + "</div></div></div>";
+    }
     if (v.every((x) => x && typeof x === "object" && !Array.isArray(x))) {
       const rows = v
         .map((item, idx) => {
@@ -341,7 +609,7 @@ function renderStructuredParam(k, v) {
             }
           }
           if (!cells.length) return "";
-          return '<div class="sub-row"><small>#' + (idx + 1) + "</small><div class=\"sub-cells\">" + cells.join("") + "</div></div>";
+          return '<div class="sub-row"><small>#' + (idx + 1) + '</small><div class="sub-cells">' + cells.join("") + "</div></div>";
         })
         .filter(Boolean)
         .join("");
@@ -360,104 +628,148 @@ function renderStructuredParam(k, v) {
   return '<div class="sub-block"><div class="sub-title">' + escapeText(k) + '</div><div class="knob-grid">' + knobs.join("") + "</div></div>";
 }
 
-function renderModularCards(chId, spec) {
-  const nodes = spec.nodes || {};
-  const cards = [];
+function renderSingleModularNodeCard(chId, nid, displayId, nd, allNodes, nodePrefix) {
+  const type = nd.type;
+  const prefix = nodePrefix + nid;
+  const nodeAutos = (channels.get(chId)?._autos || []).filter(
+    (a) => a.id === prefix || a.id.startsWith(prefix + "."),
+  );
+  if (type === "adsr") {
+    return (
+      '<div class="vis-card"><div class="vis-head"><strong>' +
+      escapeText(displayId) +
+      '</strong><span class="vis-tag accent">ADSR</span></div>' +
+      renderAdsrSvg(nd.attack_ms, nd.decay_ms, nd.sustain, nd.release_ms) +
+      '<div class="knob-grid" style="margin-top:6px">' +
+      renderKnob("attack_ms", nd.attack_ms) +
+      renderKnob("decay_ms", nd.decay_ms) +
+      renderKnob("sustain", nd.sustain) +
+      renderKnob("release_ms", nd.release_ms) +
+      "</div></div>"
+    );
+  }
+  if (type === "env_curve") {
+    const pinId = nd.mode === "beat_time" ? prefix : null;
+    return (
+      '<div class="vis-card"><div class="vis-head"><strong>' +
+      escapeText(displayId) +
+      '</strong><span class="vis-tag">' +
+      escapeText(nd.mode === "note_time" ? "note_time" : "beat_time") +
+      "</span></div>" +
+      renderPointsSparkline("curve", nd.points || [], nd.mode, chId, pinId) +
+      "</div>"
+    );
+  }
+  if (type === "lfo") {
+    const lfoSpec = nd.spec || nd;
+    const rateTxt =
+      lfoSpec.rate?.beats != null
+        ? compact(lfoSpec.rate.beats) + " beats"
+        : lfoSpec.rate?.hz != null
+          ? fmtAutoVal(lfoSpec.rate.hz, "Hz")
+          : "—";
+    return (
+      '<div class="vis-card"><div class="vis-head"><strong>' +
+      escapeText(displayId) +
+      '</strong><span class="vis-tag accent">LFO</span><span class="vis-tag">' +
+      escapeText(lfoSpec.shape || "sine") +
+      "</span></div>" +
+      renderLfoSvg(lfoSpec) +
+      '<div class="knob-grid" style="margin-top:6px">' +
+      renderKnob("rate", rateTxt) +
+      renderKnob("depth", lfoSpec.depth ?? 1) +
+      (lfoSpec.center ? renderKnob("center", lfoSpec.center) : "") +
+      (lfoSpec.phase ? renderKnob("phase", lfoSpec.phase) : "") +
+      (lfoSpec.retrigger ? renderKnob("retrigger", "on") : "") +
+      "</div></div>"
+    );
+  }
+
+  const wires = [];
+  const knobs = [];
+  const nested = [];
+  for (const [k, v] of Object.entries(nd)) {
+    if (k === "type" || v == null || isBoilerplateField(k, v)) continue;
+    if (typeof v === "string" && (WIRING_KEYS.has(k) || Object.hasOwn(allNodes, v))) {
+      wires.push(k === "input" || k === "in" ? "← " + v : k + ": " + v);
+      continue;
+    }
+    if (typeof v === "object") {
+      const sub = renderStructuredParam(k, v);
+      if (sub) nested.push(sub);
+      continue;
+    }
+    knobs.push(renderKnob(k, v));
+  }
+  const autoBlocks = nodeAutos.map((a) => renderInlineAuto(chId, a.id, nid + " · ")).join("");
+  return (
+    '<div class="vis-card"><div class="vis-head"><strong>' +
+    escapeText(displayId) +
+    '</strong><span class="vis-tag accent">' +
+    escapeText(type) +
+    "</span>" +
+    (wires.length
+      ? '<span class="vis-wire" title="' + escapeText(wires.join(" · ")) + '">' + escapeText(wires.join(" · ")) + "</span>"
+      : "") +
+    "</div>" +
+    (knobs.length ? '<div class="knob-grid">' + knobs.join("") + "</div>" : "") +
+    nested.join("") +
+    autoBlocks +
+    "</div>"
+  );
+}
+
+function renderModularCards(chId, spec, nodePrefix = "src.node.") {
+  const nodes = spec?.nodes || {};
+  const topCards = [];
+  const subGroups = new Map();
   const plumbing = [];
+
   for (const [nid, nd] of Object.entries(nodes)) {
     if (!nd || typeof nd !== "object") continue;
-    const type = nd.type;
-    const prefix = "src.node." + nid;
+    const prefix = nodePrefix + nid;
     const nodeAutos = (channels.get(chId)?._autos || []).filter(
       (a) => a.id === prefix || a.id.startsWith(prefix + "."),
     );
-    if (type === "adsr") {
-      cards.push(
-        '<div class="vis-card"><div class="vis-head"><strong>' +
-          escapeText(nid) +
-          '</strong><span class="vis-tag accent">ADSR</span></div>' +
-          renderAdsrSvg(nd.attack_ms, nd.decay_ms, nd.sustain, nd.release_ms) +
-          '<div class="knob-grid" style="margin-top:6px">' +
-          renderKnob("attack_ms", nd.attack_ms) +
-          renderKnob("decay_ms", nd.decay_ms) +
-          renderKnob("sustain", nd.sustain) +
-          renderKnob("release_ms", nd.release_ms) +
-          "</div></div>",
-      );
+    if (nd.type === "pitch" && !nodeAutos.length && !nd.octave && !nd.semitones && !nd.cents && !nd.mod_in) {
+      plumbing.push(nid + " (pitch)");
       continue;
     }
-    if (type === "env_curve") {
-      const pinId = nd.mode === "beat_time" ? prefix : null;
-      cards.push(
-        '<div class="vis-card"><div class="vis-head"><strong>' +
-          escapeText(nid) +
-          '</strong><span class="vis-tag">' +
-          escapeText(nd.mode === "note_time" ? "note_time" : "beat_time") +
-          "</span></div>" +
-          renderPointsSparkline("curve", nd.points || [], nd.mode, chId, pinId) +
-          "</div>",
-      );
-      continue;
+    const splitIdx = nid.indexOf("__");
+    if (splitIdx > 0) {
+      const sgName = nid.slice(0, splitIdx);
+      const innerName = nid.slice(splitIdx + 2);
+      if (!subGroups.has(sgName)) subGroups.set(sgName, []);
+      subGroups
+        .get(sgName)
+        .push(renderSingleModularNodeCard(chId, nid, innerName, nd, nodes, nodePrefix));
+    } else {
+      topCards.push(renderSingleModularNodeCard(chId, nid, nid, nd, nodes, nodePrefix));
     }
-    if (type === "lfo" && nd.spec) {
-      cards.push(
-        '<div class="vis-card"><div class="vis-head"><strong>' +
-          escapeText(nid) +
-          '</strong><span class="vis-tag">LFO</span></div>' +
-          renderLfoSvg(nd.spec) +
-          "</div>",
-      );
-      continue;
-    }
-    if ((type === "math" || type === "mix" || type === "pitch") && !nodeAutos.length) {
-      const hasPitchOffset = type === "pitch" && (nd.octave || nd.semitones || nd.cents || nd.mod_in);
-      if (!hasPitchOffset) {
-        plumbing.push(nid + " (" + type + ")");
-        continue;
-      }
-    }
-    const wires = [];
-    const knobs = [];
-    const nested = [];
-    for (const [k, v] of Object.entries(nd)) {
-      if (k === "type" || v == null || isBoilerplateField(k, v)) continue;
-      if (typeof v === "string" && WIRING_KEYS.has(k)) {
-        wires.push(k === "input" || k === "in" ? "← " + v : k + ": " + v);
-        continue;
-      }
-      if (typeof v === "object") {
-        const sub = renderStructuredParam(k, v);
-        if (sub) nested.push(sub);
-        continue;
-      }
-      knobs.push(renderKnob(k, v));
-    }
-    const autoBlocks = nodeAutos.map((a) => renderInlineAuto(chId, a.id, nid + " · ")).join("");
-    cards.push(
-      '<div class="vis-card"><div class="vis-head"><strong>' +
-        escapeText(nid) +
-        '</strong><span class="vis-tag accent">' +
-        escapeText(type) +
-        "</span>" +
-        (wires.length
-          ? '<span class="vis-wire" title="' + escapeText(wires.join(" · ")) + '">' + escapeText(wires.join(" · ")) + "</span>"
-          : "") +
-        "</div>" +
-        (knobs.length ? '<div class="knob-grid">' + knobs.join("") + "</div>" : "") +
-        nested.join("") +
-        autoBlocks +
-        "</div>",
-    );
   }
+
+  let sgHtml = "";
+  for (const [sgName, sgCards] of subGroups) {
+    sgHtml +=
+      '<details class="sg-group" open><summary><span class="vis-tag accent">SUBGRAPH</span><strong>' +
+      escapeText(sgName) +
+      "</strong><small>" +
+      sgCards.length +
+      ' 节点</small></summary><div class="sg-body">' +
+      sgCards.join("") +
+      "</div></details>";
+  }
+
   const metaLine =
     '<div class="chain" style="margin:0 0 9px"><span class="chain-chip src">' +
     escapeText(spec.polyphony || "poly") +
     (spec.polyphony === "poly" ? " · " + (spec.max_voices || 8) + "v" : "") +
     "</span>" +
     (spec.glide_ms ? '<span class="chain-chip">glide ' + compact(spec.glide_ms) + " ms</span>" : "") +
+    (spec.output ? '<span class="chain-chip">out: ' + escapeText(spec.output) + "</span>" : "") +
     (plumbing.length ? '<span class="chain-chip">' + escapeText(plumbing.join(" · ")) + "</span>" : "") +
     "</div>";
-  return metaLine + cards.join("");
+  return metaLine + sgHtml + topCards.join("");
 }
 
 function renderStackCards(chId, spec) {
@@ -487,6 +799,14 @@ function renderStackCards(chId, spec) {
     })
     .filter(Boolean)
     .join("");
+  const filterCard = spec.filter
+    ? '<div class="vis-card"><div class="vis-head"><strong>Filter</strong><span class="vis-tag accent">LP</span></div><div class="knob-grid">' +
+      renderKnob("hz", spec.filter.hz) +
+      renderKnob("q", spec.filter.q) +
+      (spec.filter.env_amount ? renderKnob("env_amount", spec.filter.env_amount) : "") +
+      (spec.filter.decay_ms ? renderKnob("decay_ms", spec.filter.decay_ms) : "") +
+      "</div></div>"
+    : "";
   return (
     '<div class="vis-card"><div class="vis-head"><strong>Harmonics</strong><span class="vis-tag accent">' +
     (spec.harmonics?.length || 0) +
@@ -501,6 +821,7 @@ function renderStackCards(chId, spec) {
     renderKnob("sustain", spec.sustain) +
     renderKnob("release_ms", spec.release) +
     "</div></div>" +
+    filterCard +
     '<div class="vis-card"><div class="vis-head"><strong>Voices</strong><span class="vis-tag">' +
     (spec.voices?.length || 0) +
     " layers</span></div>" +
@@ -508,24 +829,85 @@ function renderStackCards(chId, spec) {
     '<div class="knob-grid" style="margin-top:6px">' +
     (typeof spec.spread === "number" ? renderKnob("spread", spec.spread) : "") +
     (spec.drift ? renderKnob("drift", spec.drift) : "") +
-    (spec.glide ? renderKnob("glide", spec.glide) : "") +
+    (spec.glide ? renderKnob("glide_ms", spec.glide) : "") +
+    (spec.bend ? renderKnob("bend", spec.bend + " st") : "") +
     "</div>" +
     (spreadAuto ? renderInlineAuto(chId, spreadAuto.id) : "") +
     "</div>"
   );
 }
 
+function renderSamplerCards(chId, spec) {
+  const zones = spec?.zones || [];
+  const chips = zones
+    .map((z, i) => {
+      const keyTag = z.key_lo === z.key_hi ? pitch(z.key_lo) : pitch(z.key_lo) + "–" + pitch(z.key_hi);
+      const zName = z.name || baseName(z.file);
+      return (
+        '<button class="pad-chip" data-jumppad="' +
+        i +
+        '" title="展开 ' +
+        escapeText(zName) +
+        '"><span>' +
+        escapeText(keyTag) +
+        "</span>" +
+        escapeText(zName) +
+        "</button>"
+      );
+    })
+    .join("");
+  const cards = zones
+    .map((z, i) => {
+      const keyTag = z.key_lo === z.key_hi ? pitch(z.key_lo) : pitch(z.key_lo) + "–" + pitch(z.key_hi);
+      const tag = z.choke_group ? keyTag + " · " + z.choke_group : keyTag;
+      const body =
+        '<div class="vis-card" style="margin-bottom:6px"><div class="vis-head"><strong>' +
+        escapeText(baseName(z.file)) +
+        '</strong><span class="vis-tag accent">' +
+        escapeText(z.mode || "one_shot") +
+        "</span>" +
+        (z.reverse ? '<span class="vis-tag">REV</span>' : "") +
+        (z.loop_sample ? '<span class="vis-tag">LOOP</span>' : "") +
+        '</div><div class="knob-grid">' +
+        renderKnob("gain_db", z.gain_db ?? 0) +
+        renderKnob("pan", z.pan ?? 0) +
+        (z.tune_cents ? renderKnob("tune_cents", z.tune_cents) : "") +
+        renderKnob("root", pitch(z.root_key ?? z.key_lo)) +
+        "</div>" +
+        (z.amp_env
+          ? '<div class="sub-block"><div class="sub-title">Amp ADSR</div>' +
+            renderAdsrSvg(z.amp_env.attack_ms, z.amp_env.decay_ms, z.amp_env.sustain, z.amp_env.release_ms) +
+            "</div>"
+          : "") +
+        (z.filter
+          ? '<div class="sub-block"><div class="sub-title">Filter · ' +
+            escapeText(z.filter.mode) +
+            '</div><div class="knob-grid">' +
+            renderKnob("hz", z.filter.hz) +
+            renderKnob("q", z.filter.q) +
+            "</div></div>"
+          : "") +
+        "</div>";
+      return block(z.name || baseName(z.file), tag, body, i === 0, "pad-detail-" + i);
+    })
+    .join("");
+  return (
+    '<div class="pad-map">' +
+    chips +
+    "</div>" +
+    cards +
+    '<details class="raw-disclosure"><summary>查看完整原始参数</summary><div class="params">' +
+    params(spec, chId, "src") +
+    "</div></details>"
+  );
+}
+
 function renderClapCard(chId, spec) {
   const fullPlugin = spec.plugin || spec.plugin_path || "CLAP";
   const shortPlugin = baseName(fullPlugin).split(".").pop() || baseName(fullPlugin);
-  let presetFull = "";
-  if (typeof spec.preset === "string") presetFull = spec.preset;
-  else if (spec.preset && typeof spec.preset === "object") {
-    const firstStr = Object.values(spec.preset).find((v) => typeof v === "string");
-    if (firstStr) presetFull = firstStr;
-  }
-  const presetName = presetFull ? baseName(presetFull) : "";
-  const macroKnobs = Object.entries(spec.macros || {})
+  const presetInfo = extractPresetInfo(spec.preset);
+  const mergedMacros = { ...(presetInfo?.macros || {}), ...(spec.macros || {}) };
+  const macroKnobs = Object.entries(mergedMacros)
     .filter(([, v]) => v != null && typeof v !== "object")
     .map(([k, v]) => renderKnob(k, v));
   const staticParams = [];
@@ -539,9 +921,15 @@ function renderClapCard(chId, spec) {
     escapeText(fullPlugin) +
     '">' +
     escapeText(shortPlugin) +
-    '</strong><span class="vis-tag accent">CLAP</span></div>' +
-    (presetName
-      ? '<div class="kv"><span>Preset</span><b title="' + escapeText(presetFull) + '">' + escapeText(presetName) + "</b></div>"
+    '</strong><span class="vis-tag accent">CLAP</span>' +
+    (presetInfo ? '<span class="vis-tag">' + escapeText(presetInfo.kind) + "</span>" : "") +
+    "</div>" +
+    (presetInfo?.name
+      ? '<div class="kv"><span>Preset</span><b title="' +
+        escapeText(presetInfo.path) +
+        '">' +
+        escapeText(presetInfo.name) +
+        "</b></div>"
       : "") +
     (macroKnobs.length
       ? '<div class="sub-block"><div class="sub-title">Macros</div><div class="knob-grid">' + macroKnobs.join("") + "</div></div>"
@@ -556,17 +944,78 @@ function renderClapCard(chId, spec) {
   );
 }
 
+function renderFxTelemetryStrip(tel) {
+  if (!tel) return "";
+  const badges = [];
+  if (Number.isFinite(tel.max_gr_db) && tel.max_gr_db > 0.05) {
+    const avgTxt = Number.isFinite(tel.avg_gr_db) ? " / avg -" + tel.avg_gr_db.toFixed(1) : "";
+    badges.push(
+      '<span class="tel-chip gr" title="最大/平均增益衰减 (Gain Reduction)">GR -' +
+        tel.max_gr_db.toFixed(1) +
+        " dB" +
+        avgTxt +
+        "</span>",
+    );
+  }
+  if (Number.isFinite(tel.ceiling_hits) && tel.ceiling_hits > 0) {
+    badges.push('<span class="tel-chip warn">' + tel.ceiling_hits + " ceiling hits</span>");
+  }
+  if (Number.isFinite(tel.clipped_samples) && tel.clipped_samples > 0) {
+    badges.push('<span class="tel-chip hot">' + tel.clipped_samples + " clipped</span>");
+  }
+  if (Number.isFinite(tel.input_true_peak_dbtp) && Number.isFinite(tel.output_true_peak_dbtp)) {
+    badges.push(
+      '<span class="tel-chip">' +
+        tel.input_true_peak_dbtp.toFixed(1) +
+        " → " +
+        tel.output_true_peak_dbtp.toFixed(1) +
+        " dBTP</span>",
+    );
+  }
+  if (tel.latency_samples > 0) {
+    const ms = (tel.latency_samples * 1000) / (p.sampleRate || 48000);
+    badges.push('<span class="tel-chip">PDC ' + ms.toFixed(1) + " ms</span>");
+  }
+  return badges.length ? '<div class="fx-tel-row">' + badges.join("") + "</div>" : "";
+}
+
 function renderFxCard(chId, fx, fi) {
   const prefix = "fx:" + fi;
   const fxLabel = fx.id || fx.fx_type || "fx" + fi;
   const fxAutos = (channels.get(chId)?._autos || []).filter(
     (a) => a.id === prefix || a.id.startsWith(prefix + "."),
   );
+  const tel = fxTelemetryFor(chId, fx.id, fi);
+  const eqSvg = renderEqResponseSvg(fx);
   const knobs = [];
   const nested = [];
+  let presetHtml = "";
   if (typeof fx.wet === "number" && fx.wet < 0.999) knobs.push(renderKnob("wet", fx.wet));
   for (const [k, v] of Object.entries(fx.kind || {})) {
     if (k === "kind" || v == null || isBoilerplateField(k, v)) continue;
+    if (k === "preset") {
+      const pi = extractPresetInfo(v);
+      if (pi) {
+        presetHtml +=
+          '<div class="kv"><span>Preset</span><b title="' +
+          escapeText(pi.path) +
+          '">' +
+          escapeText(pi.name || pi.kind) +
+          "</b></div>";
+        if (pi.macros && Object.keys(pi.macros).length) {
+          const mKnobs = Object.entries(pi.macros)
+            .filter(([, mv]) => typeof mv === "number")
+            .map(([mk, mv]) => renderKnob(mk, mv));
+          if (mKnobs.length) {
+            presetHtml +=
+              '<div class="sub-block"><div class="sub-title">Macros</div><div class="knob-grid">' +
+              mKnobs.join("") +
+              "</div></div>";
+          }
+        }
+      }
+      continue;
+    }
     if (typeof v === "object") {
       const sub = renderStructuredParam(k, v);
       if (sub) nested.push(sub);
@@ -578,6 +1027,7 @@ function renderFxCard(chId, fx, fi) {
       knobs.push(renderKnob(k, v));
     }
   }
+  const scSource = fx.sidechain?.source?.id || fx.sidechain?.source?.kind || null;
   const autoHtml = fxAutos.map((a) => renderInlineAuto(chId, a.id, fxLabel + " · ")).join("");
   return (
     '<div class="vis-card ' +
@@ -590,8 +1040,11 @@ function renderFxCard(chId, fx, fi) {
     escapeText(fx.fx_type) +
     "</span>" +
     (fx.bypass ? '<span class="vis-tag">旁通</span>' : "") +
-    (fx.sidechain ? '<span class="vis-tag">SC · ' + escapeText(fx.sidechain.source.id) + "</span>" : "") +
+    (scSource ? '<span class="vis-tag">SC · ' + escapeText(scSource) + "</span>" : "") +
     "</div>" +
+    renderFxTelemetryStrip(tel) +
+    eqSvg +
+    presetHtml +
     (knobs.length ? '<div class="knob-grid">' + knobs.join("") + "</div>" : "") +
     nested.join("") +
     autoHtml +
@@ -679,21 +1132,43 @@ function renderSignalChain(ch) {
   }
   for (let t = ch; t?.output; t = channels.get(destination(t))) {
     const d = destination(t);
-    chips.push(
-      '<button class="chain-chip bus" data-pick="' + escapeText(d) + '" title="查看 ' + escapeText(label(d)) + '">' + escapeText(label(d)) + "</button>",
-    );
+    if (hasChannel(d)) {
+      chips.push(
+        '<button class="chain-chip bus" data-pick="' +
+          escapeText(d) +
+          '" title="查看 ' +
+          escapeText(label(d)) +
+          '">' +
+          escapeText(label(d)) +
+          "</button>",
+      );
+    } else {
+      chips.push(
+        '<span class="chain-chip bus off" title="' +
+          escapeText(label(d)) +
+          '（未包含在 --only 导出中）">' +
+          escapeText(label(d)) +
+          "</span>",
+      );
+      break;
+    }
   }
   const sendChips = Object.entries(ch.sends || {}).map(([sid, s]) => {
     const gTxt = typeof s?.gain === "number" ? " " + compact(s.gain) + " dB" : " AUTO";
+    if (hasChannel(sid)) {
+      return (
+        '<button class="chain-chip send" data-pick="' +
+        escapeText(sid) +
+        '" title="发送 · ' +
+        escapeText(s?.tap || "post_fader") +
+        '">Send → ' +
+        escapeText(label(sid)) +
+        escapeText(gTxt) +
+        "</button>"
+      );
+    }
     return (
-      '<button class="chain-chip send" data-pick="' +
-      escapeText(sid) +
-      '" title="发送 · ' +
-      escapeText(s?.tap || "post_fader") +
-      '">Send → ' +
-      escapeText(label(sid)) +
-      escapeText(gTxt) +
-      "</button>"
+      '<span class="chain-chip send off">Send → ' + escapeText(label(sid)) + escapeText(gTxt) + "</span>"
     );
   });
   return (
@@ -705,10 +1180,11 @@ function renderSignalChain(ch) {
 }
 
 function info(n) {
+  const ch = channels.get(n);
+  if (!ch) return;
   chosen = n;
   showAllNotes = false;
-  const ch = channels.get(n),
-    a = audio.get(n),
+  const a = audio.get(n),
     src = ch.source,
     ix = names.indexOf(n);
   $("aside").style.setProperty("--c", color(n));
@@ -760,6 +1236,47 @@ function info(n) {
         "</span>"
       : "";
 
+  // Diagnostic sub-pills (RMS, Correlation, Sub-Mono, Trim, PDC, Peak Hotspot)
+  const diagPills = [];
+  if (Number.isFinite(a?.rms)) {
+    diagPills.push('<span class="tel-chip">RMS ' + fixed(a.rms, 1) + " dBFS</span>");
+  }
+  if (Number.isFinite(a?.corr)) {
+    const cCls = a.corr < 0 ? "hot" : a.corr < 0.3 ? "warn" : "";
+    diagPills.push('<span class="tel-chip ' + cCls + '">Corr ' + (a.corr >= 0 ? "+" : "") + a.corr.toFixed(2) + "</span>");
+  }
+  if (a && a.subMonoSafe === false) {
+    diagPills.push('<span class="tel-chip warn" title="低频存在立体声相位抵消风险">Sub Wide</span>');
+  }
+  if (Number.isFinite(a?.trim) && a.trim < -0.05) {
+    diagPills.push(
+      '<span class="tel-chip warn" title="试听防削波自动衰减">Audition ' + a.trim.toFixed(1) + " dB</span>",
+    );
+  }
+  const nodePdc = n === "master" ? telemetry?.pdc?.samples : telemetry?.pdc?.nodes?.[n];
+  if (nodePdc > 0) {
+    const ms = (nodePdc * 1000) / (p.sampleRate || 48000);
+    diagPills.push('<span class="tel-chip">PDC ' + ms.toFixed(1) + " ms</span>");
+  }
+  let peakSpotHtml = "";
+  if (n === "master" && telemetry?.peakLocation && Number.isFinite(telemetry.peakLocation.seconds)) {
+    const pl = telemetry.peakLocation;
+    const contrib = (pl.top_contributors || [])
+      .slice(0, 3)
+      .map((c) => c.track + " " + Math.round((c.projected_share || 0) * 100) + "%")
+      .join(" · ");
+    peakSpotHtml =
+      '<button class="peak-jump" data-seeksec="' +
+      pl.seconds +
+      '" title="点击跳转到最高真峰值位置"><span>Peak ' +
+      fixed(pl.value_dbtp, 2) +
+      " dBTP @ " +
+      escapeText(pl.bar_beat || clock(pl.seconds)) +
+      "</span>" +
+      (contrib ? "<small>" + escapeText(contrib) + "</small>" : "") +
+      "</button>";
+  }
+
   $("#summary").innerHTML =
     '<div class="flex between" style="gap:6px"><select id="select" aria-label="选择轨道">' +
     allNames
@@ -787,7 +1304,9 @@ function info(n) {
     fixed(lufsVal, 1) +
     ' <span class="m-unit">LUFS</span></strong><div class="meter-bar"><i style="width:' +
     Math.round(lufsFrac * 100) +
-    '%"></i></div></div></div>';
+    '%"></i></div></div></div>' +
+    (diagPills.length ? '<div class="fx-tel-row" style="margin-top:7px">' + diagPills.join("") + "</div>" : "") +
+    peakSpotHtml;
 
   $("#select").onchange = (e) => info(e.target.value);
   const tabs = [];
@@ -804,8 +1323,9 @@ function info(n) {
 }
 
 function details() {
-  const ch = channels.get(chosen),
-    src = ch.source;
+  const ch = channels.get(chosen);
+  if (!ch) return;
+  const src = ch.source;
   all("#detailtabs [data-tab]").forEach((el) => el.classList.toggle("on", el.dataset.tab === tab));
   let html = "";
   if (tab === "autos") {
@@ -865,14 +1385,16 @@ function details() {
         );
       })
       .join("");
-  } else if (tab === "events") {
+  } else if (tab === "events" && src?.notes?.length) {
     const cap = showAllNotes ? src.notes.length : 400;
     const slice = src.notes.slice(0, cap);
     html =
       '<div class="note h"><span>音高</span><span>起始拍</span><span>长度</span><span>力度</span></div>' +
       slice
-        .map(
-          (v) =>
+        .map((v) => {
+          const padMeta = ch._keyMap?.get(v.key);
+          const lbl = padMeta ? padMeta.name : pitch(v.key);
+          return (
             '<button class="note" title="' +
             bar(v.beat) +
             " · Ch " +
@@ -882,7 +1404,7 @@ function details() {
             '" data-b="' +
             v.beat +
             '"><span>' +
-            pitch(v.key) +
+            escapeText(lbl) +
             (v.bend ? " ~" : v.slide ? " ↗" : "") +
             "</span><span>" +
             compact(v.beat) +
@@ -890,13 +1412,14 @@ function details() {
             compact(v.duration_beats) +
             "</span><span>" +
             compact(v.velocity) +
-            "</span></button>",
-        )
+            "</span></button>"
+          );
+        })
         .join("") +
       (src.notes.length > cap
         ? '<button class="note-more" data-allnotes="1">展开剩余 ' + (src.notes.length - cap) + " 个音符</button>"
         : "");
-  } else if (tab === "source") {
+  } else if (tab === "source" && src) {
     if (src.clips) {
       html = src.clips
         .map((v, i) =>
@@ -916,7 +1439,7 @@ function details() {
           .map(([k, { type, ...v }]) => block(k, type, params(v, chosen, "src.node." + k), hasAutoUnder(chosen, "src.node." + k)))
           .join("");
       html =
-        renderModularCards(chosen, src.spec) +
+        renderModularCards(chosen, src.spec, "src.node.") +
         '<details class="raw-disclosure"><summary>查看完整原始参数 <small>' +
         Object.keys(nodes).length +
         " 节点</small></summary>" +
@@ -928,6 +1451,8 @@ function details() {
         '<details class="raw-disclosure"><summary>查看完整原始参数</summary><div class="params">' +
         params(src.spec, chosen, "src") +
         "</div></details>";
+    } else if (src.kind === "sampler" && src.spec?.zones) {
+      html = renderSamplerCards(chosen, src.spec);
     } else if (src.kind === "clap" && src.spec) {
       html =
         renderClapCard(chosen, src.spec) +
@@ -943,6 +1468,7 @@ function details() {
             i +
             '" title="展开 ' +
             escapeText(pad.name || "pad_" + i) +
+            (pad.choke_group ? " · Choke " + escapeText(pad.choke_group) : "") +
             '"><span>' +
             escapeText(keyTag) +
             "</span>" +
@@ -960,19 +1486,25 @@ function details() {
             const { name, modular, ...meta } = pad;
             const keyTag = pad.key_lo === pad.key_hi ? pitch(pad.key_lo) : pitch(pad.key_lo) + "–" + pitch(pad.key_hi);
             const tag = pad.choke_group ? keyTag + " · " + pad.choke_group : keyTag;
-            const body =
+            const padPrefix = "src.pads." + i + ".modular.nodes.";
+            const padKnobs =
+              '<div class="knob-grid" style="margin-bottom:8px">' +
+              renderKnob("gain_db", pad.gain_db ?? 0) +
+              renderKnob("pan", pad.pan ?? 0) +
+              (pad.choke_group ? renderKnob("choke", pad.choke_group) : "") +
+              (pad.choke_group && pad.choke_fade_ms ? renderKnob("choke_fade_ms", pad.choke_fade_ms) : "") +
+              "</div>";
+            const visualModular = modular?.nodes ? renderModularCards(chosen, modular, padPrefix) : "";
+            const rawPad =
+              '<details class="raw-disclosure"><summary>原始 Pad 参数</summary>' +
               params(meta, chosen, "src.pads." + i) +
               Object.entries(modular?.nodes || {})
                 .map(([k, { type, ...v }]) =>
-                  block(
-                    k,
-                    type,
-                    params(v, chosen, "src.pads." + i + ".modular.nodes." + k),
-                    hasAutoUnder(chosen, "src.pads." + i + ".modular.nodes." + k),
-                  ),
+                  block(k, type, params(v, chosen, padPrefix + k), hasAutoUnder(chosen, padPrefix + k)),
                 )
-                .join("");
-            return block(name || "pad_" + i, tag, body, i === 0, "pad-detail-" + i);
+                .join("") +
+              "</details>";
+            return block(name || "pad_" + i, tag, padKnobs + visualModular + rawPad, i === 0, "pad-detail-" + i);
           })
           .join("");
     } else {
@@ -1008,7 +1540,10 @@ function details() {
       html += route(id, "发送 · " + send.tap) + params({ gain: send.gain }, chosen, "send:" + id);
     }
     for (const fx of ch.fx) {
-      if (fx.sidechain) html += route(fx.sidechain.source.id, "侧链 · " + fx.id + " · " + fx.sidechain.tap);
+      if (fx.sidechain) {
+        const scId = fx.sidechain.source?.id || fx.sidechain.source?.kind || "master";
+        html += route(scId, "侧链 · " + fx.id + " · " + fx.sidechain.tap);
+      }
     }
     for (const [id, t] of channels) {
       if (t.output && destination(t) === chosen) html += route(id, "输入");
