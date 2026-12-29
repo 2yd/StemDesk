@@ -134,6 +134,22 @@ impl AudioProcessor for DelayFx {
         let block_bpm = ctx
             .tempo_map
             .tempo_at_beat(ctx.tempo_map.frame_to_beat(start_frame, ctx.sample_rate));
+        let damp_const = damp_b.is_constant();
+        let hp_const = hp_b.is_constant();
+        if damp_const {
+            let hz = damp_b.at(0);
+            if hz < 19_500.0 {
+                self.lp_l.set_params(SvfMode::Lp, hz, q, 0.0, self.sr);
+                self.lp_r.set_params(SvfMode::Lp, hz, q, 0.0, self.sr);
+            }
+        }
+        if hp_const {
+            let hz = hp_b.at(0);
+            if hz > 25.0 {
+                self.hp_l.set_params(SvfMode::Hp, hz, q, 0.0, self.sr);
+                self.hp_r.set_params(SvfMode::Hp, hz, q, 0.0, self.sr);
+            }
+        }
 
         for i in 0..n {
             let il = io.left[i];
@@ -168,22 +184,28 @@ impl AudioProcessor for DelayFx {
             let mut fb_l = tap_l;
             let mut fb_r = tap_r;
             if damp_hz < 19_500.0 {
-                self.lp_l.set_params(SvfMode::Lp, damp_hz, q, 0.0, self.sr);
-                self.lp_r.set_params(SvfMode::Lp, damp_hz, q, 0.0, self.sr);
+                if !damp_const {
+                    self.lp_l.set_params(SvfMode::Lp, damp_hz, q, 0.0, self.sr);
+                    self.lp_r.set_params(SvfMode::Lp, damp_hz, q, 0.0, self.sr);
+                }
                 fb_l = self.lp_l.process(fb_l);
                 fb_r = self.lp_r.process(fb_r);
             }
             if hp_hz > 25.0 {
-                self.hp_l.set_params(SvfMode::Hp, hp_hz, q, 0.0, self.sr);
-                self.hp_r.set_params(SvfMode::Hp, hp_hz, q, 0.0, self.sr);
+                if !hp_const {
+                    self.hp_l.set_params(SvfMode::Hp, hp_hz, q, 0.0, self.sr);
+                    self.hp_r.set_params(SvfMode::Hp, hp_hz, q, 0.0, self.sr);
+                }
                 fb_l = self.hp_l.process(fb_l);
                 fb_r = self.hp_r.process(fb_r);
             }
 
             let fb = fb_b.at(i);
             if self.pingpong {
-                self.del_l.push(ir + fb_r * fb);
-                self.del_r.push(il + fb_l * fb);
+                // True mono-summed ping-pong so centered/mono signals bounce L -> R -> L -> R
+                let mono_in = 0.5 * (il + ir);
+                self.del_l.push(mono_in + fb_r * fb);
+                self.del_r.push(fb_l * fb);
             } else {
                 self.del_l.push(il + fb_l * fb);
                 self.del_r.push(ir + fb_r * fb);

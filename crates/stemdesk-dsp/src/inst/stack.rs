@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::f64::consts::TAU;
 use std::sync::Arc;
 
@@ -16,6 +15,7 @@ use crate::dsp_core::TptSvf;
 use crate::param::ParamEvaluator;
 
 const TABLE_SIZE: usize = 4096;
+const MAX_STACK_VOICES: usize = 64;
 
 struct StackVoice {
     key: u8,
@@ -36,14 +36,15 @@ struct StackVoice {
     filt_r: Option<TptSvf>,
 }
 
-/// Upgraded streaming band-limited wavetable unison synth (`motion.py:stack` parity +
-/// empty-slice fix + overlapping/adjacent legato glide fix + optional v2 filter envelope).
+/// Upgraded streaming band-limited wavetable unison synth with prebuilt half-octave
+/// mipmapped wavetables (click-free pitch bends/glides, zero RT FFT allocations).
 pub struct StackSource {
     spec: CanonicalStack,
     sr: f64,
     rng: ChaCha8Rng,
     drift_phases: Vec<f64>,
-    tables: HashMap<usize, Vec<f64>>,
+    mip_harmonics: Vec<usize>,
+    mip_tables: Vec<Vec<f64>>,
     voices: Vec<StackVoice>,
     last_note_start: Option<i64>,
     last_note_end: Option<i64>,
@@ -58,7 +59,8 @@ impl StackSource {
             sr: sr as f64,
             rng: ChaCha8Rng::seed_from_u64(0),
             drift_phases: Vec::new(),
-            tables: HashMap::new(),
+            mip_harmonics: Vec::new(),
+            mip_tables: Vec::new(),
             voices: Vec::new(),
             last_note_start: None,
             last_note_end: None,
@@ -69,22 +71,91 @@ impl StackSource {
         s
     }
 
-    fn get_or_build_table(&mut self, k: usize) -> &[f64] {
-        if !self.tables.contains_key(&k) {
-            let mut planner = RealFftPlanner::<f64>::new();
-            let c2r = planner.plan_fft_inverse(TABLE_SIZE);
-            let mut spec = c2r.make_input_vec();
-            for (bin, &amp) in spec[1..=k].iter_mut().zip(&self.spec.harmonics) {
+    fn build_mipmaps(&mut self) {
+        self.mip_harmonics.clear();
+        self.mip_tables.clear();
+        let max_h = self.spec.harmonics.len();
+        if max_h == 0 {
+            return;
+        }
+        // Half-octave spaced harmonic mip levels [1, 2, 3, 4, 6, 8, 11, ..., max_h]
+        let mut ks = Vec::new();
+        let mut k = 1usize;
+        while k < max_h {
+            ks.push(k);
+            let next = ((k as f64) * std::f64::consts::SQRT_2).round() as usize;
+            k = next.max(k + 1);
+        }
+        ks.push(max_h);
+
+        let mut planner = RealFftPlanner::<f64>::new();
+        let c2r = planner.plan_fft_inverse(TABLE_SIZE);
+        let mut spec_buf = c2r.make_input_vec();
+        let mut scratch = c2r.make_scratch_vec();
+
+        for &kh in &ks {
+            spec_buf.fill(Complex64::new(0.0, 0.0));
+            for (bin, &amp) in spec_buf[1..=kh].iter_mut().zip(&self.spec.harmonics) {
                 // Unnormalized C2R: bins[h] = -0.5j * A_h -> sum A_h * sin(2*pi*h*n/N)
                 *bin = Complex64::new(0.0, -0.5 * amp);
             }
             let mut wave = c2r.make_output_vec();
-            let mut scratch = c2r.make_scratch_vec();
-            let _ = c2r.process_with_scratch(&mut spec, &mut wave, &mut scratch);
+            let _ = c2r.process_with_scratch(&mut spec_buf, &mut wave, &mut scratch);
             wave.push(wave[0]); // guard sample for linear wrap interpolation
-            self.tables.insert(k, wave);
+            self.mip_harmonics.push(kh);
+            self.mip_tables.push(wave);
         }
-        &self.tables[&k]
+    }
+
+    #[inline]
+    fn sample_table(table: &[f64], ph: f64) -> f64 {
+        let fidx = ph * (TABLE_SIZE as f64);
+        let idx = (fidx as usize).min(TABLE_SIZE - 1);
+        let frac = fidx - (idx as f64);
+        table[idx] + frac * (table[idx + 1] - table[idx])
+    }
+
+    /// Samples the prebuilt mipmap pyramid with continuous alias-free crossfading across
+    /// harmonic boundaries (never switches discontinuously during pitch bends or glides).
+    #[inline]
+    fn sample_mipmapped(
+        mip_harmonics: &[usize],
+        mip_tables: &[Vec<f64>],
+        sr: f64,
+        ph: f64,
+        hz: f64,
+    ) -> f64 {
+        let m = mip_harmonics.len();
+        if m == 0 {
+            return 0.0;
+        }
+        let k_max = (0.49 * sr) / hz.max(1.0);
+        if k_max < 1.0 {
+            return 0.0;
+        }
+        if m == 1 {
+            return Self::sample_table(&mip_tables[0], ph);
+        }
+        // Largest mip index `hi` whose harmonic count <= k_max (strictly alias-free)
+        let hi = mip_harmonics
+            .partition_point(|&kh| (kh as f64) <= k_max)
+            .saturating_sub(1);
+        if hi == 0 {
+            return Self::sample_table(&mip_tables[0], ph);
+        }
+        let k_hi = mip_harmonics[hi] as f64;
+        let k_next = if hi + 1 < m {
+            mip_harmonics[hi + 1] as f64
+        } else {
+            k_hi * 1.25
+        };
+        if k_max >= k_next {
+            return Self::sample_table(&mip_tables[hi], ph);
+        }
+        let u = ((k_max - k_hi) / (k_next - k_hi).max(1e-9)).clamp(0.0, 1.0);
+        let z_lo = Self::sample_table(&mip_tables[hi - 1], ph);
+        let z_hi = Self::sample_table(&mip_tables[hi], ph);
+        z_lo + u * (z_hi - z_lo)
     }
 }
 
@@ -95,6 +166,7 @@ impl AudioSource for StackSource {
         self.drift_phases = (0..self.spec.voices.len())
             .map(|_| self.rng.random::<f64>())
             .collect();
+        self.build_mipmaps();
         self.voices.clear();
         self.last_note_start = None;
         self.last_note_end = None;
@@ -110,14 +182,13 @@ impl AudioSource for StackSource {
     ) {
         out.fill_zero();
         let n = ctx.block_len;
-        if n == 0 || self.spec.voices.is_empty() || self.spec.harmonics.is_empty() {
+        if n == 0 || self.spec.voices.is_empty() || self.mip_tables.is_empty() {
             return;
         }
 
         let spread_b = self
             .ev_spread
             .eval_block(&self.spec.spread, ctx, (0.0, 3.0));
-        let spread_vals: Vec<f64> = (0..n).map(|i| spread_b.at(i)).collect();
 
         let att_s = (self.spec.attack * 0.001).max(1e-5);
         let dec_s = (self.spec.decay * 0.001).max(1e-5);
@@ -126,11 +197,11 @@ impl AudioSource for StackSource {
         let glide_s = (self.spec.glide * 0.001).max(0.0);
         let bend = self.spec.bend;
         let drift = self.spec.drift;
-        let max_harmonics = self.spec.harmonics.len();
         let legato_gap_frames = (0.035 * self.sr).round() as i64;
 
         let mut ev_idx = 0usize;
-        for (i, spread) in spread_vals.into_iter().enumerate() {
+        for i in 0..n {
+            let spread = spread_b.at(i);
             let global_frame = ctx.musical_start_frame + i as i64;
 
             while ev_idx < events.len() && (events[ev_idx].sample_offset as usize) == i {
@@ -151,60 +222,81 @@ impl AudioSource for StackSource {
                         let duration_frames = *duration_frames;
                         let pitch_offset_cents = *pitch_offset_cents;
                         let pan = *pan;
-                        if duration_frames > 0 {
-                            // Legato glide fix: trigger for BOTH overlapping notes and <35ms gaps!
-                            let glide_cents = if glide_s > 0.0 {
-                                if let (Some(prev_s), Some(prev_e), Some(prev_k)) =
-                                    (self.last_note_start, self.last_note_end, self.last_key)
+                        let eff_dur = if duration_frames == 0 {
+                            u64::MAX
+                        } else {
+                            duration_frames
+                        };
+                        // Legato glide: trigger for strictly subsequent overlapping or <35ms-gap
+                        // notes, avoiding accidental glides between simultaneous chord tones.
+                        let glide_cents = if glide_s > 0.0 {
+                            if let (Some(prev_s), Some(prev_e), Some(prev_k)) =
+                                (self.last_note_start, self.last_note_end, self.last_key)
+                            {
+                                if global_frame > prev_s
+                                    && global_frame <= prev_e + legato_gap_frames
                                 {
-                                    if global_frame >= prev_s
-                                        && global_frame <= prev_e + legato_gap_frames
-                                    {
-                                        100.0 * ((prev_k as f64) - (key as f64))
-                                    } else {
-                                        0.0
-                                    }
+                                    100.0 * ((prev_k as f64) - (key as f64))
                                 } else {
                                     0.0
                                 }
                             } else {
                                 0.0
-                            };
+                            }
+                        } else {
+                            0.0
+                        };
 
-                            self.last_note_start = Some(global_frame);
-                            self.last_note_end = Some(global_frame + duration_frames as i64);
-                            self.last_key = Some(key);
+                        self.last_note_start = Some(global_frame);
+                        self.last_note_end =
+                            Some(global_frame.saturating_add(duration_frames as i64));
+                        self.last_key = Some(key);
 
-                            let osc_phases = (0..self.spec.voices.len())
-                                .map(|_| self.rng.random::<f64>())
-                                .collect();
-                            let (fl, fr) = if self.spec.filter.is_some() {
-                                (Some(TptSvf::new()), Some(TptSvf::new()))
-                            } else {
-                                (None, None)
-                            };
-                            let note_start_beat = ctx
-                                .tempo_map
-                                .frame_to_beat(global_frame.max(0) as u64, ctx.sample_rate);
-                            self.voices.push(StackVoice {
-                                key,
-                                channel,
-                                velocity,
-                                base_freq: 440.0 * 2.0_f64.powf(((key as f64) - 69.0) / 12.0),
-                                age_samples: 0,
-                                dur_samples: duration_frames,
-                                released: false,
-                                release_start: duration_frames,
-                                glide_cents_init: glide_cents,
-                                pitch_offset_cents,
-                                note_start_beat,
-                                bend: bend.clone(),
-                                note_pan: pan,
-                                osc_phases,
-                                filt_l: fl,
-                                filt_r: fr,
-                            });
+                        let osc_phases = (0..self.spec.voices.len())
+                            .map(|_| self.rng.random::<f64>())
+                            .collect();
+                        let (fl, fr) = if self.spec.filter.is_some() {
+                            (Some(TptSvf::new()), Some(TptSvf::new()))
+                        } else {
+                            (None, None)
+                        };
+                        let note_start_beat = ctx
+                            .tempo_map
+                            .frame_to_beat(global_frame.max(0) as u64, ctx.sample_rate);
+                        if self.voices.len() >= MAX_STACK_VOICES {
+                            let steal_idx = self
+                                .voices
+                                .iter()
+                                .enumerate()
+                                .filter(|(_, v)| v.released)
+                                .max_by_key(|(_, v)| v.age_samples)
+                                .or_else(|| {
+                                    self.voices
+                                        .iter()
+                                        .enumerate()
+                                        .max_by_key(|(_, v)| v.age_samples)
+                                })
+                                .map_or(0, |(idx, _)| idx);
+                            self.voices.swap_remove(steal_idx);
                         }
+                        self.voices.push(StackVoice {
+                            key,
+                            channel,
+                            velocity,
+                            base_freq: 440.0 * 2.0_f64.powf(((key as f64) - 69.0) / 12.0),
+                            age_samples: 0,
+                            dur_samples: eff_dur,
+                            released: false,
+                            release_start: eff_dur,
+                            glide_cents_init: glide_cents,
+                            pitch_offset_cents,
+                            note_start_beat,
+                            bend: bend.clone(),
+                            note_pan: pan,
+                            osc_phases,
+                            filt_l: fl,
+                            filt_r: fr,
+                        });
                     }
                     NoteEventKind::NoteOff { key, channel } => {
                         let key = *key;
@@ -228,7 +320,11 @@ impl AudioSource for StackSource {
             let mut vi = 0usize;
             while vi < self.voices.len() {
                 let t = (self.voices[vi].age_samples as f64) / self.sr;
-                let rel_t = (self.voices[vi].release_start as f64) / self.sr;
+                let rel_t = if self.voices[vi].release_start == u64::MAX {
+                    f64::INFINITY
+                } else {
+                    (self.voices[vi].release_start as f64) / self.sr
+                };
 
                 if t >= rel_t + rel_s {
                     self.voices.swap_remove(vi);
@@ -237,7 +333,11 @@ impl AudioSource for StackSource {
 
                 let att_env = (t / att_s).min(1.0);
                 let dec_env = sus + (1.0 - sus) * (-(t - att_s).max(0.0) / dec_s).exp();
-                let rel_factor = (1.0 - (t - rel_t) / rel_s).clamp(0.0, 1.0);
+                let rel_factor = if rel_t.is_finite() {
+                    (1.0 - (t - rel_t) / rel_s).clamp(0.0, 1.0)
+                } else {
+                    1.0
+                };
                 let env = att_env * dec_env * rel_factor * rel_factor;
 
                 let mut pitch_cents =
@@ -271,20 +371,17 @@ impl AudioSource for StackSource {
                         * (TAU * (u_sec * (0.87 + 0.19 * (j as f64)) + self.drift_phases[j])).sin();
                     let hz = base_freq
                         * 2.0_f64.powf((pitch_cents + cents * spread + drift_mod) / 1200.0);
-                    let k = max_harmonics.min(((0.475 * self.sr) / hz.max(1.0)).floor() as usize);
-                    if k == 0 {
-                        continue;
-                    }
                     // Advance phase
                     let ph = (self.voices[vi].osc_phases[j] + hz / self.sr).rem_euclid(1.0);
                     self.voices[vi].osc_phases[j] = ph;
 
-                    // Ensure wavetable exists and sample with linear wrap interpolation
-                    let table = self.get_or_build_table(k);
-                    let fidx = ph * (TABLE_SIZE as f64);
-                    let idx = (fidx as usize).min(TABLE_SIZE - 1);
-                    let frac = fidx - (idx as f64);
-                    let z = table[idx] + frac * (table[idx + 1] - table[idx]);
+                    let z = Self::sample_mipmapped(
+                        &self.mip_harmonics,
+                        &self.mip_tables,
+                        self.sr,
+                        ph,
+                        hz,
+                    );
 
                     let pan = (v_pan + note_pan).clamp(-1.0, 1.0);
                     let amp = z * env * gain * velocity;

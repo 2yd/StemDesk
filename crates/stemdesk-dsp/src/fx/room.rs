@@ -11,7 +11,7 @@ use stemdesk_schema::{
     SvfMode,
 };
 
-use crate::dsp_core::{StereoIntDelay, TptSvf};
+use crate::dsp_core::{StereoIntDelay, TptSvf, flush_denormal};
 use crate::fx::filter::RmsStats;
 use crate::param::ParamEvaluator;
 
@@ -403,7 +403,7 @@ impl AllpassDiffuser {
     #[inline]
     fn process(&mut self, x: f64) -> f64 {
         let delayed = self.buf[self.pos];
-        let v = x + self.gain * delayed;
+        let v = flush_denormal(x + self.gain * delayed);
         self.buf[self.pos] = v;
         self.pos += 1;
         if self.pos == self.buf.len() {
@@ -612,7 +612,7 @@ impl AudioProcessor for FdnRoomFx {
                 let idx1 = (self.line_pos[ch] + cap - (d_int + 1)) % cap;
                 let raw = buf[idx0] + (buf[idx1] - buf[idx0]) * frac;
 
-                let lp = (1.0 - damp_a) * raw + damp_a * self.damp_state[ch];
+                let lp = flush_denormal((1.0 - damp_a) * raw + damp_a * self.damp_state[ch]);
                 self.damp_state[ch] = lp;
                 taps[ch] = lp * line_gains[ch];
             }

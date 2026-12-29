@@ -5,7 +5,7 @@ use stemdesk_schema::{
     SvfMode, amp_to_db, db_to_amp,
 };
 
-use crate::dsp_core::{Lr4Crossover3, StereoIntDelay, StreamingTruePeak, TptSvf};
+use crate::dsp_core::{Lr4Crossover3, StereoIntDelay, StreamingTruePeak, TptSvf, flush_denormal};
 use crate::fx::filter::{RmsStats, round2};
 use crate::param::ParamEvaluator;
 
@@ -161,6 +161,17 @@ impl AudioProcessor for DynamicsFx {
 
         let rms_len_f = self.rms_ring.len() as f64;
         let half_knee = 0.5 * self.knee;
+        let const_att_rel = att_b.is_constant() && rel_b.is_constant();
+        let (a_att_const, a_rel_const) = if const_att_rel {
+            let att_s = (att_b.at(0) * 0.001).max(1e-5);
+            let rel_s = (rel_b.at(0) * 0.001).max(1e-5);
+            (
+                (-1.0 / (self.sr * att_s)).exp(),
+                (-1.0 / (self.sr * rel_s)).exp(),
+            )
+        } else {
+            (0.0, 0.0)
+        };
 
         for i in 0..n {
             let in_l = io.left[i];
@@ -188,21 +199,30 @@ impl AudioProcessor for DynamicsFx {
                     self.rms_pos += 1;
                     if self.rms_pos == self.rms_ring.len() {
                         self.rms_pos = 0;
+                        // Periodic exact refresh to eliminate floating-point drift
+                        self.rms_sum = self.rms_ring.iter().sum::<f64>().max(0.0);
+                    } else {
+                        self.rms_sum = (self.rms_sum + sq - old).max(0.0);
                     }
-                    self.rms_sum = (self.rms_sum + sq - old).max(0.0);
                     (self.rms_sum / rms_len_f).sqrt()
                 }
             };
 
             // Giannoulis-Massberg-Reiss smooth decoupled peak/envelope detector:
             // Holds peaks on transients and decays strictly with `release_ms` (zero release collapse).
-            let att_s = (att_b.at(i) * 0.001).max(1e-5);
-            let rel_s = (rel_b.at(i) * 0.001).max(1e-5);
-            let a_att = (-1.0 / (self.sr * att_s)).exp();
-            let a_rel = (-1.0 / (self.sr * rel_s)).exp();
+            let (a_att, a_rel) = if const_att_rel {
+                (a_att_const, a_rel_const)
+            } else {
+                let att_s = (att_b.at(i) * 0.001).max(1e-5);
+                let rel_s = (rel_b.at(i) * 0.001).max(1e-5);
+                (
+                    (-1.0 / (self.sr * att_s)).exp(),
+                    (-1.0 / (self.sr * rel_s)).exp(),
+                )
+            };
 
-            self.y_rel = raw_det.max(a_rel * self.y_rel + (1.0 - a_rel) * raw_det);
-            self.y_env = a_att * self.y_env + (1.0 - a_att) * self.y_rel;
+            self.y_rel = flush_denormal(raw_det.max(a_rel * self.y_rel + (1.0 - a_rel) * raw_det));
+            self.y_env = flush_denormal(a_att * self.y_env + (1.0 - a_att) * self.y_rel);
 
             let level_db = 20.0 * (self.y_env + 1e-10).log10();
             let thresh = th_b.at(i);
@@ -398,11 +418,15 @@ impl AudioProcessor for OttFx {
             self.stats.record_in(dry_l, dry_r);
 
             let ig = db_to_amp(ig_b.at(i));
+            let inv_ig = 1.0 / ig;
             let in_l = dry_l * ig;
             let in_r = dry_r * ig;
 
             let (lo_l, mid_l, hi_l) = self.xover_l.split(in_l);
             let (lo_r, mid_r, hi_r) = self.xover_r.split(in_r);
+            // Phase-matched dry reference through the same LR4 crossover (zero crossover comb notches)
+            let dry_aligned_l = (lo_l + mid_l + hi_l) * inv_ig;
+            let dry_aligned_r = (lo_r + mid_r + hi_r) * inv_ig;
             let bl = [lo_l, mid_l, hi_l];
             let br = [lo_r, mid_r, hi_r];
 
@@ -416,7 +440,7 @@ impl AudioProcessor for OttFx {
                 } else {
                     a_rel[b]
                 };
-                self.env[b] = coeff * self.env[b] + (1.0 - coeff) * det;
+                self.env[b] = flush_denormal(coeff * self.env[b] + (1.0 - coeff) * det);
 
                 let lvl_db = 20.0 * (self.env[b] + 1e-10).log10();
                 let mut g_db = 0.0;
@@ -441,8 +465,8 @@ impl AudioProcessor for OttFx {
             wet_r *= og;
 
             let d = dep_b.at(i).clamp(0.0, 1.0);
-            let out_l = dry_l + (wet_l - dry_l) * d;
-            let out_r = dry_r + (wet_r - dry_r) * d;
+            let out_l = dry_aligned_l + (wet_l - dry_aligned_l) * d;
+            let out_r = dry_aligned_r + (wet_r - dry_aligned_r) * d;
             io.left[i] = out_l;
             io.right[i] = out_r;
             self.stats.record_out(out_l, out_r);
@@ -551,8 +575,8 @@ impl AudioProcessor for TransientFx {
             } else {
                 a_slow_rel
             };
-            self.fast_env = cf * self.fast_env + (1.0 - cf) * det;
-            self.slow_env = cs * self.slow_env + (1.0 - cs) * det;
+            self.fast_env = flush_denormal(cf * self.fast_env + (1.0 - cf) * det);
+            self.slow_env = flush_denormal(cs * self.slow_env + (1.0 - cs) * det);
 
             // Normalized transient contrast in [-1, 1]: positive = attack spike, negative = sustain tail
             let denom = self.fast_env + self.slow_env + 1e-6;

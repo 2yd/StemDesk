@@ -241,6 +241,14 @@ struct HeldMonoNote {
     slide: bool,
     bend: Option<Arc<CanonicalNoteBend>>,
     note_start_beat: f64,
+    note_start_frame: i64,
+}
+
+struct StealFade {
+    left: f64,
+    right: f64,
+    gain: f64,
+    step: f64,
 }
 
 struct ModularVoice {
@@ -250,14 +258,19 @@ struct ModularVoice {
     channel: u8,
     velocity: f64,
     pan: f64,
-    curr_freq: f64,
+    curr_log_freq: f64,
+    target_log_freq: f64,
     target_freq: f64,
     has_last_freq: bool,
     note_age_samples: u64,
     note_start_beat: f64,
     bend: Option<Arc<CanonicalNoteBend>>,
     release_tail_samples: u64,
+    silent_tail_samples: u64,
     has_adsr: bool,
+    has_resonant_tail: bool,
+    last_out_l: f64,
+    last_out_r: f64,
     nodes: Vec<ModularNodeRuntime>,
     bufs: Vec<SignalBuf>,
 }
@@ -265,6 +278,7 @@ struct ModularVoice {
 impl ModularVoice {
     fn new(spec: &ModularSpec, plan: &CompiledGraphPlan, sr: u32, mbs: usize) -> Self {
         let mut has_adsr = false;
+        let mut has_resonant_tail = false;
         let nodes: Vec<ModularNodeRuntime> = plan
             .order
             .iter()
@@ -273,6 +287,12 @@ impl ModularVoice {
                 let nspec = &spec.nodes[id];
                 if matches!(nspec, ModularNodeSpec::Adsr { .. }) {
                     has_adsr = true;
+                }
+                if matches!(
+                    nspec,
+                    ModularNodeSpec::ModalBank { .. } | ModularNodeSpec::Comb { .. }
+                ) {
+                    has_resonant_tail = true;
                 }
                 ModularNodeRuntime::build(
                     nspec,
@@ -285,6 +305,7 @@ impl ModularVoice {
             })
             .collect();
         let bufs = (0..nodes.len()).map(|_| SignalBuf::new(mbs)).collect();
+        let default_hz = 261.625_565_f64;
         Self {
             active: false,
             gate: false,
@@ -292,16 +313,35 @@ impl ModularVoice {
             channel: 0,
             velocity: 1.0,
             pan: 0.0,
-            curr_freq: 261.625_565,
-            target_freq: 261.625_565,
+            curr_log_freq: default_hz.ln(),
+            target_log_freq: default_hz.ln(),
+            target_freq: default_hz,
             has_last_freq: false,
             note_age_samples: 0,
             note_start_beat: 0.0,
             bend: None,
             release_tail_samples: 0,
+            silent_tail_samples: 0,
             has_adsr,
+            has_resonant_tail,
+            last_out_l: 0.0,
+            last_out_r: 0.0,
             nodes,
             bufs,
+        }
+    }
+
+    fn reset_for_note(&mut self) {
+        self.active = false;
+        self.gate = false;
+        self.has_last_freq = false;
+        self.note_age_samples = 0;
+        self.release_tail_samples = 0;
+        self.silent_tail_samples = 0;
+        self.last_out_l = 0.0;
+        self.last_out_r = 0.0;
+        for node in &mut self.nodes {
+            node.reset_state();
         }
     }
 
@@ -315,14 +355,17 @@ impl ModularVoice {
         pan: f64,
         bend: Option<Arc<CanonicalNoteBend>>,
         note_start_beat: f64,
+        note_age_samples: u64,
         glide: bool,
         retrigger_envelopes: bool,
     ) {
         let hz = 440.0 * 2.0_f64.powf((((key as f64) - 69.0) + pitch_offset_cents / 100.0) / 12.0);
+        let log_hz = hz.ln();
         if !glide || !self.has_last_freq {
-            self.curr_freq = hz;
+            self.curr_log_freq = log_hz;
         }
         self.has_last_freq = true;
+        self.target_log_freq = log_hz;
         self.target_freq = hz;
         self.active = true;
         self.gate = true;
@@ -330,10 +373,11 @@ impl ModularVoice {
         self.channel = channel;
         self.velocity = velocity;
         self.pan = pan;
-        self.note_age_samples = 0;
+        self.note_age_samples = note_age_samples;
         self.note_start_beat = note_start_beat;
         self.bend = bend;
         self.release_tail_samples = 0;
+        self.silent_tail_samples = 0;
         if retrigger_envelopes {
             for node in &mut self.nodes {
                 node.trigger_note();
@@ -356,12 +400,12 @@ pub struct ModularSource {
     max_block_size: usize,
     voices: Vec<ModularVoice>,
     held_mono: Vec<HeldMonoNote>,
+    steal_fades: Vec<StealFade>,
     last_poly_freq: Option<f64>,
     scratch_a: Vec<f64>,
     scratch_b: Vec<f64>,
     scratch_c: Vec<f64>,
     scratch_d: Vec<f64>,
-    tmp_buf: SignalBuf,
 }
 
 impl ModularSource {
@@ -374,23 +418,24 @@ impl ModularSource {
             max_block_size,
             voices: Vec::new(),
             held_mono: Vec::new(),
+            steal_fades: Vec::with_capacity(8),
             last_poly_freq: None,
             scratch_a: vec![0.0; max_block_size],
             scratch_b: vec![0.0; max_block_size],
             scratch_c: vec![0.0; max_block_size],
             scratch_d: vec![0.0; max_block_size],
-            tmp_buf: SignalBuf::new(max_block_size),
         };
         s.reset(sr, max_block_size);
         Ok(s)
     }
 
     pub fn has_active_voices(&self) -> bool {
-        self.voices.iter().any(|v| v.active)
+        self.voices.iter().any(|v| v.active) || !self.steal_fades.is_empty()
     }
 
     pub fn silence(&mut self) {
         self.held_mono.clear();
+        self.steal_fades.clear();
         for v in &mut self.voices {
             v.active = false;
             v.gate = false;
@@ -420,23 +465,42 @@ impl ModularSource {
         } else {
             0.0
         };
-        let flush_tail_max = (self.plan.total_latency as u64) + (ctx.sample_rate as u64 / 4);
+        let lat_u64 = self.plan.total_latency as u64;
+        let flush_tail_default = lat_u64 + (ctx.sample_rate as u64 / 4);
+        let silence_hold_samples = (ctx.sample_rate as u64 / 20).max(64); // 50 ms below -100 dBFS
+        let resonant_tail_cap = lat_u64 + (ctx.sample_rate as u64 * 12); // 12 s safety ceiling
+
+        // Drain any anti-click stolen-voice micro-fades
+        if !self.steal_fades.is_empty() {
+            let mut fi = 0usize;
+            while fi < self.steal_fades.len() {
+                let sf = &mut self.steal_fades[fi];
+                for i in 0..len {
+                    if sf.gain <= 0.0 {
+                        break;
+                    }
+                    out.left[start + i] += sf.left * sf.gain;
+                    out.right[start + i] += sf.right * sf.gain;
+                    sf.gain = (sf.gain - sf.step).max(0.0);
+                }
+                if sf.gain <= 0.0 {
+                    self.steal_fades.swap_remove(fi);
+                } else {
+                    fi += 1;
+                }
+            }
+        }
 
         for voice in &mut self.voices {
             if !voice.active {
                 continue;
             }
-            // Smooth mono/legato pitch glide across slice
-            if glide_coeff > 0.0 && (voice.curr_freq - voice.target_freq).abs() > 1e-6 {
-                let factor = glide_coeff.powi(len as i32);
-                voice.curr_freq =
-                    voice.target_freq + factor * (voice.curr_freq - voice.target_freq);
-            } else {
-                voice.curr_freq = voice.target_freq;
-            }
 
             let vinfo = VoiceStateInfo {
-                freq_hz: voice.curr_freq,
+                target_freq_hz: voice.target_freq,
+                glide_start_log_hz: voice.curr_log_freq,
+                glide_target_log_hz: voice.target_log_freq,
+                glide_coeff,
                 key: voice.key,
                 gate: voice.gate,
                 note_age_samples: voice.note_age_samples,
@@ -445,11 +509,15 @@ impl ModularSource {
                 velocity: voice.velocity,
             };
 
+            // Topological order guarantees every node input index < ni, enabling zero-copy
+            // split_at_mut writes directly into voice.bufs[ni] without an intermediate memcpy.
             for ni in 0..voice.nodes.len() {
-                self.tmp_buf.ensure_len(len);
+                let (prev_bufs, rest) = voice.bufs.split_at_mut(ni);
+                let out_buf = &mut rest[0];
+                out_buf.ensure_len(len);
                 voice.nodes[ni].process(
-                    &voice.bufs,
-                    &mut self.tmp_buf,
+                    prev_bufs,
+                    out_buf,
                     &sub_ctx,
                     &vinfo,
                     &mut self.scratch_a,
@@ -457,27 +525,38 @@ impl ModularSource {
                     &mut self.scratch_c,
                     &mut self.scratch_d,
                 );
-                voice.bufs[ni].ensure_len(len);
-                voice.bufs[ni].is_stereo = self.tmp_buf.is_stereo;
-                voice.bufs[ni].left[..len].copy_from_slice(&self.tmp_buf.left[..len]);
-                if self.tmp_buf.is_stereo {
-                    voice.bufs[ni].right[..len].copy_from_slice(&self.tmp_buf.right[..len]);
-                }
+            }
+
+            // Advance per-sample log-Hz glide state to the exact end of this slice
+            if glide_coeff > 0.0 && (voice.curr_log_freq - voice.target_log_freq).abs() > 1e-12 {
+                let factor = glide_coeff.powi(len as i32);
+                voice.curr_log_freq =
+                    voice.target_log_freq + factor * (voice.curr_log_freq - voice.target_log_freq);
+            } else {
+                voice.curr_log_freq = voice.target_log_freq;
             }
 
             let out_sig = &voice.bufs[self.plan.output_idx];
             let pan_l = (1.0 - voice.pan).max(0.0).sqrt();
             let pan_r = (1.0 + voice.pan).max(0.0).sqrt();
+            let mut slice_peak = 0.0_f64;
             for i in 0..len {
-                let l = out_sig.left[i];
+                let l = out_sig.left[i] * pan_l;
                 let r = if out_sig.is_stereo {
                     out_sig.right[i]
                 } else {
-                    l
-                };
-                out.left[start + i] += l * pan_l;
-                out.right[start + i] += r * pan_r;
+                    out_sig.left[i]
+                } * pan_r;
+                slice_peak = slice_peak.max(l.abs().max(r.abs()));
+                out.left[start + i] += l;
+                out.right[start + i] += r;
             }
+            voice.last_out_l = out_sig.left[len - 1] * pan_l;
+            voice.last_out_r = if out_sig.is_stereo {
+                out_sig.right[len - 1]
+            } else {
+                out_sig.left[len - 1]
+            } * pan_r;
 
             voice.note_age_samples += len as u64;
             if !voice.gate && self.spec.polyphony != PolyphonyMode::Drone {
@@ -492,7 +571,19 @@ impl ModularSource {
                 };
                 if adsr_done {
                     voice.release_tail_samples += len as u64;
-                    if voice.release_tail_samples >= flush_tail_max {
+                    if slice_peak < 1e-5 {
+                        voice.silent_tail_samples += len as u64;
+                    } else {
+                        voice.silent_tail_samples = 0;
+                    }
+                    let done = if voice.has_resonant_tail {
+                        (voice.release_tail_samples >= lat_u64
+                            && voice.silent_tail_samples >= silence_hold_samples)
+                            || voice.release_tail_samples >= resonant_tail_cap
+                    } else {
+                        voice.release_tail_samples >= flush_tail_default
+                    };
+                    if done {
                         voice.active = false;
                     }
                 }
@@ -513,15 +604,15 @@ impl AudioSource for ModularSource {
             .map(|_| ModularVoice::new(&self.spec, &self.plan, sample_rate, self.max_block_size))
             .collect();
         self.held_mono.clear();
+        self.steal_fades.clear();
         self.last_poly_freq = None;
         if self.spec.polyphony == PolyphonyMode::Drone {
-            self.voices[0].trigger(36, 0, 1.0, 0.0, 0.0, None, 0.0, false, true);
+            self.voices[0].trigger(36, 0, 1.0, 0.0, 0.0, None, 0.0, 0, false, true);
         }
         self.scratch_a.resize(self.max_block_size, 0.0);
         self.scratch_b.resize(self.max_block_size, 0.0);
         self.scratch_c.resize(self.max_block_size, 0.0);
         self.scratch_d.resize(self.max_block_size, 0.0);
-        self.tmp_buf = SignalBuf::new(self.max_block_size);
     }
 
     fn latency_samples(&self) -> usize {
@@ -540,13 +631,15 @@ impl AudioSource for ModularSource {
             return;
         }
 
+        let steal_step = 1.0 / ((0.002 * (ctx.sample_rate as f64)).max(8.0));
         let mut cursor = 0usize;
         let mut ev_idx = 0usize;
 
         while cursor < n {
             // Apply all events occurring at `cursor`
             while ev_idx < events.len() && (events[ev_idx].sample_offset as usize) <= cursor {
-                let event_frame = (ctx.musical_start_frame + cursor as i64).max(0) as u64;
+                let event_frame_signed = ctx.musical_start_frame + cursor as i64;
+                let event_frame = event_frame_signed.max(0) as u64;
                 let note_start_beat = ctx.tempo_map.frame_to_beat(event_frame, ctx.sample_rate);
                 match &events[ev_idx].kind {
                     NoteEventKind::NoteOn {
@@ -575,6 +668,7 @@ impl AudioSource for ModularSource {
                                     pan,
                                     bend.clone(),
                                     note_start_beat,
+                                    0,
                                     self.spec.glide_ms > 0.0,
                                     false,
                                 );
@@ -602,6 +696,7 @@ impl AudioSource for ModularSource {
                                     slide,
                                     bend: bend.clone(),
                                     note_start_beat,
+                                    note_start_frame: event_frame_signed,
                                 });
                                 self.voices[0].trigger(
                                     key,
@@ -611,6 +706,7 @@ impl AudioSource for ModularSource {
                                     pan,
                                     bend.clone(),
                                     note_start_beat,
+                                    0,
                                     glide,
                                     retrigger_envelopes,
                                 );
@@ -642,18 +738,29 @@ impl AudioSource for ModularSource {
                                         (((key as f64) - 69.0) + pitch_offset_cents / 100.0) / 12.0,
                                     );
                                 self.last_poly_freq = Some(hz);
-                                self.voices[slot] = ModularVoice::new(
-                                    &self.spec,
-                                    &self.plan,
-                                    self.sr,
-                                    self.max_block_size,
-                                );
+
+                                // Smooth 2 ms anti-click micro-fade when stealing an active voice
+                                if self.voices[slot].active {
+                                    let sl = self.voices[slot].last_out_l;
+                                    let sr_v = self.voices[slot].last_out_r;
+                                    if sl.abs() > 1e-6 || sr_v.abs() > 1e-6 {
+                                        self.steal_fades.push(StealFade {
+                                            left: sl,
+                                            right: sr_v,
+                                            gain: 1.0,
+                                            step: steal_step,
+                                        });
+                                    }
+                                }
+
+                                // Reuse pooled voice in-place (zero heap/FFT allocation on audio path)
+                                self.voices[slot].reset_for_note();
                                 let glide =
                                     slide && self.spec.glide_ms > 0.0 && prev_freq.is_some();
                                 if let Some(pf) = prev_freq
                                     && glide
                                 {
-                                    self.voices[slot].curr_freq = pf;
+                                    self.voices[slot].curr_log_freq = pf.ln();
                                     self.voices[slot].has_last_freq = true;
                                 }
                                 self.voices[slot].trigger(
@@ -664,6 +771,7 @@ impl AudioSource for ModularSource {
                                     pan,
                                     bend.clone(),
                                     note_start_beat,
+                                    0,
                                     glide,
                                     true,
                                 );
@@ -688,6 +796,10 @@ impl AudioSource for ModularSource {
                                 if let Some(h) = self.held_mono.last() {
                                     let glide = self.spec.glide_ms > 0.0
                                         && (!self.spec.slide_only || departing_slide || h.slide);
+                                    // Preserve true elapsed note_age_samples of the resumed held note
+                                    // so Seconds-unit bends and EnvCurve(NoteTime) stay synced with Beats.
+                                    let restored_age =
+                                        (event_frame_signed - h.note_start_frame).max(0) as u64;
                                     self.voices[0].trigger(
                                         h.key,
                                         h.channel,
@@ -696,6 +808,7 @@ impl AudioSource for ModularSource {
                                         h.pan,
                                         h.bend.clone(),
                                         h.note_start_beat,
+                                        restored_age,
                                         glide,
                                         false,
                                     );

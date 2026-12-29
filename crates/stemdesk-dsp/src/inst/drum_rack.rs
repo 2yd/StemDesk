@@ -32,6 +32,7 @@ impl CompiledDrumPad {
 
 pub struct DrumRackSource {
     pads: Vec<CompiledDrumPad>,
+    matched_pads: Vec<usize>,
     total_latency: usize,
     sr: u32,
     max_block_size: usize,
@@ -75,6 +76,7 @@ impl DrumRackSource {
 
         Ok(Self {
             pads,
+            matched_pads: Vec::with_capacity(4),
             total_latency,
             sr,
             max_block_size: mbs,
@@ -123,7 +125,6 @@ impl AudioSource for DrumRackSource {
         let sr_f = ctx.sample_rate as f64;
         let mut cursor = 0usize;
         let mut ev_idx = 0usize;
-        let mut matched_pads: Vec<usize> = Vec::with_capacity(4);
 
         while cursor < n {
             for pad in &mut self.pads {
@@ -149,26 +150,29 @@ impl AudioSource for DrumRackSource {
                         let pitch_offset_cents = *pitch_offset_cents;
                         let pan = *pan;
                         let slide = *slide;
-                        matched_pads.clear();
+                        self.matched_pads.clear();
                         for (pi, pad) in self.pads.iter().enumerate() {
                             if key >= pad.spec.key_lo
                                 && key <= pad.spec.key_hi
                                 && velocity >= pad.spec.vel_lo
                                 && velocity <= pad.spec.vel_hi
                             {
-                                matched_pads.push(pi);
+                                self.matched_pads.push(pi);
                             }
                         }
 
                         // Pass 1: trigger smooth cross-pad choke fade on other pads in same group
-                        for &pi in &matched_pads {
-                            if let Some(grp) = self.pads[pi].spec.choke_group.clone() {
-                                for (oj, other) in self.pads.iter_mut().enumerate() {
+                        for m_idx in 0..self.matched_pads.len() {
+                            let pi = self.matched_pads[m_idx];
+                            if self.pads[pi].spec.choke_group.is_some() {
+                                for oj in 0..self.pads.len() {
                                     if oj != pi
-                                        && other.spec.choke_group.as_deref() == Some(grp.as_str())
-                                        && (other.source.has_active_voices()
-                                            || other.active_tail_frames > 0)
+                                        && self.pads[oj].spec.choke_group
+                                            == self.pads[pi].spec.choke_group
+                                        && (self.pads[oj].source.has_active_voices()
+                                            || self.pads[oj].active_tail_frames > 0)
                                     {
+                                        let other = &mut self.pads[oj];
                                         other.choking = true;
                                         other.choke_step = 1.0
                                             / ((other.spec.choke_fade_ms * 0.001 * sr_f).max(4.0));
@@ -178,7 +182,8 @@ impl AudioSource for DrumRackSource {
                         }
 
                         // Pass 2: wake triggered pads and enqueue NoteOn at slice offset 0
-                        for &pi in &matched_pads {
+                        for m_idx in 0..self.matched_pads.len() {
+                            let pi = self.matched_pads[m_idx];
                             let pad = &mut self.pads[pi];
                             pad.choking = false;
                             pad.choke_gain = 1.0;
@@ -276,7 +281,7 @@ impl AudioSource for DrumRackSource {
 
                 if pad.choking && pad.choke_gain <= 0.0 {
                     pad.source.silence();
-                    pad.pdc_delay = StereoIntDelay::new(pad.pdc_delay_len);
+                    pad.pdc_delay.reset();
                     pad.active_tail_frames = 0;
                     pad.choking = false;
                 }

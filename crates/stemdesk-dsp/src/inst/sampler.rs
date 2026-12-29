@@ -8,10 +8,13 @@ use stemdesk_schema::{
 
 use crate::dsp_core::TptSvf;
 
+const MAX_SAMPLER_VOICES: usize = 128;
+
 struct PreparedZone {
     spec: CanonicalSamplerZone,
     buf: Arc<StereoBuffer>,
     gain_lin: f64,
+    decay_coeff: f64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -24,6 +27,7 @@ enum EnvStage {
 }
 
 struct SamplerVoice {
+    note_id: u64,
     zone_idx: usize,
     key: u8,
     channel: u8,
@@ -51,25 +55,36 @@ struct SamplerVoice {
 pub struct SamplerSource {
     zones: Vec<PreparedZone>,
     voices: Vec<SamplerVoice>,
+    matched_zones: Vec<usize>,
+    next_note_id: u64,
     sr: f64,
 }
 
 impl SamplerSource {
     pub fn new(spec: &CanonicalSampler, buffers: Vec<Arc<StereoBuffer>>, sr: u32) -> Self {
+        let sr_f = sr as f64;
         let zones = spec
             .zones
             .iter()
             .zip(buffers)
-            .map(|(z, buf)| PreparedZone {
-                gain_lin: db_to_amp(z.gain_db),
-                spec: z.clone(),
-                buf,
+            .map(|(z, buf)| {
+                let decay_coeff = z.amp_env.as_ref().map_or(0.0, |env| {
+                    (-1.0 / ((env.decay_ms * 0.001 * sr_f).max(1.0))).exp()
+                });
+                PreparedZone {
+                    gain_lin: db_to_amp(z.gain_db),
+                    decay_coeff,
+                    spec: z.clone(),
+                    buf,
+                }
             })
             .collect();
         Self {
             zones,
             voices: Vec::new(),
-            sr: sr as f64,
+            matched_zones: Vec::with_capacity(8),
+            next_note_id: 0,
+            sr: sr_f,
         }
     }
 }
@@ -106,7 +121,13 @@ fn cubic_sample(data: &[f64], pos: f64, lo: usize, hi: usize, looping: bool) -> 
 impl AudioSource for SamplerSource {
     fn reset(&mut self, sample_rate: u32, _max_block_size: usize) {
         self.sr = sample_rate as f64;
+        for z in &mut self.zones {
+            z.decay_coeff = z.spec.amp_env.as_ref().map_or(0.0, |env| {
+                (-1.0 / ((env.decay_ms * 0.001 * self.sr).max(1.0))).exp()
+            });
+        }
         self.voices.clear();
+        self.next_note_id = 0;
     }
 
     fn render_block(
@@ -144,17 +165,22 @@ impl AudioSource for SamplerSource {
                         let note_start_beat = ctx
                             .tempo_map
                             .frame_to_beat(global_frame.max(0) as u64, ctx.sample_rate);
+                        self.matched_zones.clear();
                         for zi in 0..self.zones.len() {
                             let z = &self.zones[zi].spec;
-                            if key < z.key_lo || key > z.key_hi {
-                                continue;
+                            if key >= z.key_lo
+                                && key <= z.key_hi
+                                && velocity >= z.vel_lo
+                                && velocity <= z.vel_hi
+                            {
+                                self.matched_zones.push(zi);
                             }
-                            if velocity < z.vel_lo || velocity > z.vel_hi {
-                                continue;
-                            }
+                        }
 
-                            // Anti-click choke group fade-out on active voices in same group
-                            if let Some(ref grp) = z.choke_group {
+                        // Pass 1: choke existing voices in any triggered zone's choke group
+                        // before spawning new layers from the same NoteOn.
+                        for &zi in &self.matched_zones {
+                            if let Some(ref grp) = self.zones[zi].spec.choke_group {
                                 for v in &mut self.voices {
                                     if self.zones[v.zone_idx].spec.choke_group.as_deref()
                                         == Some(grp.as_str())
@@ -164,7 +190,14 @@ impl AudioSource for SamplerSource {
                                     }
                                 }
                             }
+                        }
 
+                        // Pass 2: spawn voices for all matched zones sharing one note_id
+                        let note_id = self.next_note_id;
+                        self.next_note_id += 1;
+                        for idx_in_match in 0..self.matched_zones.len() {
+                            let zi = self.matched_zones[idx_in_match];
+                            let z = &self.zones[zi].spec;
                             let buf_len = self.zones[zi].buf.len();
                             if buf_len == 0 {
                                 continue;
@@ -203,7 +236,32 @@ impl AudioSource for SamplerSource {
                                 (EnvStage::Sustain, 1.0)
                             };
 
+                            if self.voices.len() >= MAX_SAMPLER_VOICES {
+                                let steal_idx = self
+                                    .voices
+                                    .iter()
+                                    .enumerate()
+                                    .filter(|(_, v)| v.choking)
+                                    .max_by_key(|(_, v)| v.age_samples)
+                                    .or_else(|| {
+                                        self.voices
+                                            .iter()
+                                            .enumerate()
+                                            .filter(|(_, v)| v.env_stage == EnvStage::Release)
+                                            .max_by_key(|(_, v)| v.age_samples)
+                                    })
+                                    .or_else(|| {
+                                        self.voices
+                                            .iter()
+                                            .enumerate()
+                                            .max_by_key(|(_, v)| v.age_samples)
+                                    })
+                                    .map_or(0, |(i, _)| i);
+                                self.voices.swap_remove(steal_idx);
+                            }
+
                             self.voices.push(SamplerVoice {
+                                note_id,
                                 zone_idx: zi,
                                 key,
                                 channel,
@@ -229,13 +287,28 @@ impl AudioSource for SamplerSource {
                     NoteEventKind::NoteOff { key, channel } => {
                         let key = *key;
                         let channel = *channel;
-                        for v in &mut self.voices {
-                            if v.key == key
-                                && v.channel == channel
-                                && self.zones[v.zone_idx].spec.mode == ZoneMode::Gated
-                                && v.env_stage != EnvStage::Release
-                            {
-                                v.env_stage = EnvStage::Release;
+                        // FIFO release: find oldest unreleased note_id for (key, channel) and
+                        // release all layered zones belonging to that NoteOn.
+                        let target_id = self
+                            .voices
+                            .iter()
+                            .filter(|v| {
+                                v.key == key
+                                    && v.channel == channel
+                                    && self.zones[v.zone_idx].spec.mode == ZoneMode::Gated
+                                    && v.env_stage != EnvStage::Release
+                                    && v.env_stage != EnvStage::Done
+                            })
+                            .map(|v| v.note_id)
+                            .min();
+                        if let Some(tid) = target_id {
+                            for v in &mut self.voices {
+                                if v.note_id == tid
+                                    && self.zones[v.zone_idx].spec.mode == ZoneMode::Gated
+                                    && v.env_stage != EnvStage::Release
+                                {
+                                    v.env_stage = EnvStage::Release;
+                                }
                             }
                         }
                     }
@@ -254,7 +327,7 @@ impl AudioSource for SamplerSource {
                 // Advance amp envelope
                 if let Some(ZoneAdsrSpec {
                     attack_ms,
-                    decay_ms,
+                    decay_ms: _,
                     sustain,
                     release_ms,
                 }) = z.spec.amp_env
@@ -270,7 +343,7 @@ impl AudioSource for SamplerSource {
                             }
                         }
                         EnvStage::Decay => {
-                            let coeff = (-1.0 / ((decay_ms * 0.001 * self.sr).max(1.0))).exp();
+                            let coeff = z.decay_coeff;
                             v.env_val = sustain + coeff * (v.env_val - sustain);
                             if (v.env_val - sustain).abs() < 1e-4 {
                                 v.env_val = sustain;
