@@ -171,6 +171,55 @@ fn preview_batch_size(frames: usize) -> usize {
     (TARGET / frames.saturating_mul(size_of::<[f64; 2]>()).max(1)).clamp(1, 16)
 }
 
+// PendingMix drains only the ready prefix of a bus. Processing a whole
+// level first can strand all subsequent tracks behind a single sidechain.
+// Visit sources in mix order and pull their dependencies forward. Only
+// execution order changes, not edge summation or upstream cache keys.
+fn preview_batches(dag: &AudioDag, limit: usize) -> Vec<Vec<NodeId>> {
+    let mut inputs: HashMap<&NodeId, Vec<&NodeId>> = HashMap::new();
+    for edge in &dag.audio_edges {
+        inputs.entry(&edge.to).or_default().push(&edge.from);
+    }
+    for edge in &dag.sidechain_edges {
+        inputs.entry(&edge.to).or_default().push(&edge.from);
+    }
+
+    let mut batches = Vec::new();
+    let mut batch = Vec::new();
+    let mut scheduled: HashMap<&NodeId, usize> = HashMap::new();
+    let mut stack = Vec::new();
+    // The graph is already cycle checked. Use a stack for deep routes.
+    for source in dag
+        .audio_edges
+        .iter()
+        .map(|e| &e.from)
+        .chain(&dag.topo_order)
+    {
+        stack.push((source, false));
+        while let Some((node, expanded)) = stack.pop() {
+            if scheduled.contains_key(node) {
+                continue;
+            }
+            let deps = inputs.get(node).map(Vec::as_slice).unwrap_or_default();
+            if !expanded && !deps.is_empty() {
+                stack.push((node, true));
+                stack.extend(deps.iter().rev().map(|&dep| (dep, false)));
+                continue;
+            }
+            // Tasks in a batch execute in parallel, so inputs must be in earlier batches.
+            if batch.len() == limit || deps.iter().any(|dep| scheduled[*dep] == batches.len()) {
+                batches.push(std::mem::take(&mut batch));
+            }
+            scheduled.insert(node, batches.len());
+            batch.push(node.clone());
+        }
+    }
+    if !batch.is_empty() {
+        batches.push(batch);
+    }
+    batches
+}
+
 #[derive(Default)]
 struct PendingMix {
     edges: VecDeque<usize>,
@@ -425,7 +474,14 @@ pub(crate) fn execute_with_reuse(
     } else {
         usize::MAX
     };
-    let incremental = dag.levels.iter().any(|level| level.len() > batch_size);
+    let incremental = opts.preview && dag.topo_order.len() > batch_size;
+    let preview;
+    let batches = if incremental {
+        preview = preview_batches(dag, batch_size);
+        &preview
+    } else {
+        &dag.levels
+    };
     let mut pending = HashMap::<NodeId, PendingMix>::new();
     if incremental {
         for (idx, edge) in dag.audio_edges.iter().enumerate() {
@@ -438,7 +494,7 @@ pub(crate) fn execute_with_reuse(
     }
 
     let exec_result = (|| -> Result<(), EngineError> {
-        for level in dag.levels.iter().flat_map(|nodes| nodes.chunks(batch_size)) {
+        for level in batches {
             let mut main_handles_source: Vec<(NodeId, ClapMainHandle)> = Vec::new();
             let mut main_handles_fx: Vec<((NodeId, usize), ClapMainHandle)> = Vec::new();
             let mut tasks: Vec<LevelTask> = Vec::with_capacity(level.len());
@@ -1063,5 +1119,49 @@ fn node_strip_spec<'a>(
             (&b.fx, &b.gain, &b.pan)
         }
         NodeId::Master => (&ir.master.fx, &ir.master.gain, &ir.master.pan),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use stemdesk_schema::{compile_project, parse_project};
+
+    #[test]
+    fn preview_prioritizes_a_blocked_mix_prefix() {
+        let mut project = json!({"format":2,"bars":1,"bpm":150,"tracks":{}});
+        for i in 0..48 {
+            project["tracks"][format!("T{i:02}")] = json!({
+                "stack":{"voices":[[0,0.2,0]],"harmonics":[1]},
+                "notes":[[0,0.5,48,0.5]]
+            });
+        }
+        for (target, source) in [("T00", "T46"), ("T46", "T47")] {
+            project["tracks"][target]["fx"] = json!([{
+                "type":"duck", "id":"duck", "sidechain":{"source":source,"tap":"dry"}
+            }]);
+        }
+        let doc = parse_project(&project.to_string()).unwrap();
+        let ir = compile_project(&doc, std::path::Path::new("."), None).unwrap();
+        let dag = crate::dag::compile_dag(&ir, None).unwrap();
+        for limit in [1, 4, 16] {
+            let batches = preview_batches(&dag, limit);
+            let mut positions = HashMap::new();
+            for (idx, batch) in batches.iter().enumerate() {
+                assert!(!batch.is_empty() && batch.len() <= limit);
+                for node in batch {
+                    assert!(positions.insert(node, idx).is_none());
+                }
+            }
+            assert_eq!(positions.len(), dag.topo_order.len());
+            assert!(positions[&NodeId::Track("T00".into())] <= 2);
+            for edge in &dag.audio_edges {
+                assert!(positions[&edge.from] < positions[&edge.to]);
+            }
+            for edge in &dag.sidechain_edges {
+                assert!(positions[&edge.from] < positions[&edge.to]);
+            }
+        }
     }
 }
