@@ -109,10 +109,36 @@ pub fn compile_dag(
     }
 
     let mut active_buses = Vec::new();
-    for (id, bus) in &ir.buses {
-        if !bus.mute {
+    if solo_set.is_some() {
+        // Under --solo, only activate non-muted buses reachable downstream from soloed tracks.
+        // Unrelated buses are pruned, while bus-keyed sidechains are pulled in below via the
+        // backward closure with their non-muted inputs intact.
+        let mut reachable_buses = BTreeSet::new();
+        let mut queue: VecDeque<NodeId> = enabled_tracks
+            .iter()
+            .map(|id| NodeId::Track(id.clone()))
+            .collect();
+        while let Some(u) = queue.pop_front() {
+            for edge in &ir.dag.audio_edges {
+                if edge.from == u
+                    && let NodeId::Bus(bus_id) = &edge.to
+                    && ir.buses.get(bus_id).is_some_and(|b| !b.mute)
+                    && reachable_buses.insert(bus_id.clone())
+                {
+                    queue.push_back(edge.to.clone());
+                }
+            }
+        }
+        for id in reachable_buses {
             active_buses.push(id.clone());
-            audible_nodes.insert(NodeId::Bus(id.clone()));
+            audible_nodes.insert(NodeId::Bus(id));
+        }
+    } else {
+        for (id, bus) in &ir.buses {
+            if !bus.mute {
+                active_buses.push(id.clone());
+                audible_nodes.insert(NodeId::Bus(id.clone()));
+            }
         }
     }
     audible_nodes.insert(NodeId::Master);
@@ -299,38 +325,52 @@ fn find_cycle_path(
         .iter()
         .filter_map(|(k, &d)| if d > 0 { Some(k) } else { None })
         .collect();
-    let Some(&start) = remaining.iter().next() else {
-        return vec!["unknown".into()];
-    };
-    let mut queue = VecDeque::new();
-    let mut parent: BTreeMap<&NodeId, &NodeId> = BTreeMap::new();
-    queue.push_back(start);
-    let mut visited = BTreeSet::new();
-    visited.insert(start);
+    let mut state: BTreeMap<&NodeId, u8> = BTreeMap::new(); // 0=unvisited, 1=visiting, 2=done
+    let mut stack: Vec<&NodeId> = Vec::new();
 
-    while let Some(u) = queue.pop_front() {
+    fn dfs<'a>(
+        u: &'a NodeId,
+        remaining: &BTreeSet<&'a NodeId>,
+        adj: &'a BTreeMap<NodeId, BTreeSet<NodeId>>,
+        state: &mut BTreeMap<&'a NodeId, u8>,
+        stack: &mut Vec<&'a NodeId>,
+    ) -> Option<Vec<String>> {
+        state.insert(u, 1);
+        stack.push(u);
         if let Some(nbrs) = adj.get(u) {
             for v in nbrs {
                 if !remaining.contains(v) {
                     continue;
                 }
-                if v == start {
-                    let mut path = vec![start.display_name().to_owned()];
-                    let mut cur = u;
-                    let mut rev = vec![cur.display_name().to_owned()];
-                    while let Some(&p) = parent.get(cur) {
-                        rev.push(p.display_name().to_owned());
-                        cur = p;
+                match state.get(v).copied().unwrap_or(0) {
+                    1 => {
+                        let start = stack.iter().position(|&x| x == v).unwrap_or(0);
+                        let mut cycle: Vec<String> = stack[start..]
+                            .iter()
+                            .map(|n| n.display_name().to_owned())
+                            .collect();
+                        cycle.push(v.display_name().to_owned());
+                        return Some(cycle);
                     }
-                    rev.reverse();
-                    rev.push(path.pop().unwrap());
-                    return rev;
-                }
-                if visited.insert(v) {
-                    parent.insert(v, u);
-                    queue.push_back(v);
+                    0 => {
+                        if let Some(found) = dfs(v, remaining, adj, state, stack) {
+                            return Some(found);
+                        }
+                    }
+                    _ => {}
                 }
             }
+        }
+        stack.pop();
+        state.insert(u, 2);
+        None
+    }
+
+    for &node in &remaining {
+        if state.get(node).copied().unwrap_or(0) == 0
+            && let Some(cycle) = dfs(node, &remaining, adj, &mut state, &mut stack)
+        {
+            return cycle;
         }
     }
 

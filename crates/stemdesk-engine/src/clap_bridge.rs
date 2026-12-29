@@ -4,16 +4,17 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use stemdesk_clap::preset::PresetSource;
-use stemdesk_clap::scanner::resolve_plugin_bundle;
+use stemdesk_clap::scanner::{ScanResult, resolve_plugin_bundle_with_scan};
 use stemdesk_clap::session::{
     ClapAudioProcessor, ClapBlockEvent, ClapEventKind, ClapHostConfig, ClapMainHandle,
-    ClapRuntimeMode, ClapSession, ParamSelector, TransportBlock,
+    ClapNoteExpression, ClapRuntimeMode, ClapSession, ParamSelector, TransportBlock,
 };
 use stemdesk_schema::{
-    CanonicalNoteEvent, CanonicalPreset, Param, ProcessorTelemetry, StereoBuffer, TempoMap,
-    amp_to_db,
+    CanonicalNoteBend, CanonicalNoteEvent, CanonicalPreset, CurveKind, NoteBendTimeUnit, Param,
+    ProcessorTelemetry, StereoBuffer, TempoMap, amp_to_db,
 };
 
 use crate::EngineError;
@@ -37,8 +38,18 @@ pub fn resolve_clap_spec(
     plugin_path: Option<&Path>,
     extra_paths: &[PathBuf],
 ) -> Result<(PathBuf, String), EngineError> {
+    resolve_clap_spec_with_scan(plugin, plugin_path, extra_paths, &mut None)
+}
+
+pub(crate) fn resolve_clap_spec_with_scan(
+    plugin: &str,
+    plugin_path: Option<&Path>,
+    extra_paths: &[PathBuf],
+    cached_scan: &mut Option<ScanResult>,
+) -> Result<(PathBuf, String), EngineError> {
     if let Some(path) = plugin_path {
-        let (_, id) = resolve_plugin_bundle(&path.to_string_lossy(), extra_paths)?;
+        let (_, id) =
+            resolve_plugin_bundle_with_scan(&path.to_string_lossy(), extra_paths, cached_scan)?;
         let resolved_id = if plugin.is_empty() || stemdesk_schema::is_filesystem_plugin_path(plugin)
         {
             id
@@ -48,7 +59,11 @@ pub fn resolve_clap_spec(
         let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
         return Ok((canonical, resolved_id));
     }
-    Ok(resolve_plugin_bundle(plugin, extra_paths)?)
+    Ok(resolve_plugin_bundle_with_scan(
+        plugin,
+        extra_paths,
+        cached_scan,
+    )?)
 }
 
 #[derive(Debug, Clone)]
@@ -105,13 +120,19 @@ pub fn open_and_activate_clap(
         }
     }
 
-    let (main_handle, processor) = session.activate(ClapHostConfig {
+    let (main_handle, mut processor) = session.activate(ClapHostConfig {
         sample_rate: sample_rate as f64,
         block_size,
         mode: ClapRuntimeMode::InProcess,
     })?;
     let latency_samples = processor.latency_samples() as usize;
-    let tail_samples = processor.tail_samples();
+    let tail_samples = match processor.probe_tail_samples() {
+        Ok(tail) => tail,
+        Err(e) => {
+            main_handle.deactivate(processor);
+            return Err(e.into());
+        }
+    };
 
     Ok(ActivatedClap {
         main_handle,
@@ -203,6 +224,79 @@ pub fn schedule_param_events(
     }
 }
 
+/// Schedules CLAP `NoteExpression` tuning updates for an active bent note over one block.
+#[allow(clippy::too_many_arguments)]
+fn schedule_note_bend_events(
+    note_id: u32,
+    key: i16,
+    channel: i16,
+    note_start: u64,
+    note_start_beat: f64,
+    pitch_offset_cents: f64,
+    bend: &CanonicalNoteBend,
+    last_tuning_cents: &mut Option<f64>,
+    block_start: u64,
+    block_len: usize,
+    sample_rate: u32,
+    tempo_map: &TempoMap,
+    out_events: &mut Vec<ClapBlockEvent>,
+) {
+    let block_end = block_start + block_len as u64;
+    if block_end <= note_start {
+        return;
+    }
+    let start_off = note_start.saturating_sub(block_start) as usize;
+    let mut offsets = Vec::with_capacity(block_len / CLAP_PARAM_CADENCE_SAMPLES + 4);
+    let mut off = start_off;
+    while off < block_len {
+        offsets.push(off);
+        off += CLAP_PARAM_CADENCE_SAMPLES;
+    }
+    for win in bend.points.windows(2) {
+        if win[0].curve == CurveKind::Step {
+            let abs_frame = match bend.unit {
+                NoteBendTimeUnit::Seconds => {
+                    note_start + (win[1].time * sample_rate as f64).round() as u64
+                }
+                NoteBendTimeUnit::Beats => {
+                    tempo_map.beat_to_frame(note_start_beat + win[1].time, sample_rate)
+                }
+            };
+            if abs_frame >= block_start && abs_frame < block_end {
+                offsets.push((abs_frame - block_start) as usize);
+            }
+        }
+    }
+    offsets.sort_unstable();
+    offsets.dedup();
+
+    let sr_f = sample_rate as f64;
+    for sample_off in offsets {
+        let abs_frame = block_start + sample_off as u64;
+        if abs_frame < note_start {
+            continue;
+        }
+        let age_sec = (abs_frame - note_start) as f64 / sr_f;
+        let age_beats =
+            (tempo_map.frame_to_beat(abs_frame, sample_rate) - note_start_beat).max(0.0);
+        let total_cents = pitch_offset_cents + bend.eval_at(age_sec, age_beats);
+        let changed = last_tuning_cents.is_none_or(|prev| (prev - total_cents).abs() > 1e-6);
+        if changed {
+            *last_tuning_cents = Some(total_cents);
+            out_events.push(ClapBlockEvent {
+                sample_offset: sample_off as u32,
+                kind: ClapEventKind::NoteExpression {
+                    key,
+                    channel,
+                    note_id: Some(note_id),
+                    expression: ClapNoteExpression::Tuning,
+                    value: total_cents / 100.0,
+                },
+            });
+        }
+    }
+}
+
 /// Renders a CLAP instrument over `[sim_start .. sim_start + total_frames)` using
 /// strictly uniform `block_size` calls (zero-padding only the final partial tail block).
 #[allow(clippy::too_many_arguments)]
@@ -218,13 +312,20 @@ pub fn render_clap_instrument(
     let block_size = proc.block_size();
     let mut out = StereoBuffer::zeros(total_frames, sample_rate);
 
-    // Pre-compute sample-accurate note start/end frames
+    // Pre-compute sample-accurate note start/end frames and stable CLAP note IDs
     struct FrameNote {
+        note_id: u32,
         start: u64,
         end: u64,
+        bend_end: u64,
+        start_beat: f64,
         key: i16,
         channel: i16,
         velocity: f64,
+        pitch_offset_cents: f64,
+        pan: f64,
+        bend: Option<Arc<CanonicalNoteBend>>,
+        last_tuning_cents: Option<f64>,
     }
     let mut frame_notes: Vec<FrameNote> = notes
         .iter()
@@ -233,16 +334,41 @@ pub fn render_clap_instrument(
             let e = tempo_map
                 .beat_to_frame(n.beat + n.duration_beats, sample_rate)
                 .max(s + 1);
+            let bend_end = match &n.bend {
+                Some(b) => {
+                    let last_t = b.points.last().map_or(0.0, |p| p.time);
+                    let b_end = match b.unit {
+                        NoteBendTimeUnit::Seconds => {
+                            s + (last_t * sample_rate as f64).round() as u64
+                        }
+                        NoteBendTimeUnit::Beats => {
+                            tempo_map.beat_to_frame(n.beat + last_t, sample_rate)
+                        }
+                    };
+                    e.max(b_end.saturating_add(1))
+                }
+                None => e,
+            };
             FrameNote {
+                note_id: 0,
                 start: s,
                 end: e,
+                bend_end,
+                start_beat: n.beat,
                 key: n.key as i16,
                 channel: n.channel as i16,
                 velocity: n.velocity,
+                pitch_offset_cents: n.pitch_offset_cents,
+                pan: n.pan,
+                bend: n.bend.as_ref().map(|b| Arc::new(b.clone())),
+                last_tuning_cents: None,
             }
         })
         .collect();
     frame_notes.sort_by_key(|n| (n.start, n.key));
+    for (idx, note) in frame_notes.iter_mut().enumerate() {
+        note.note_id = (idx as u32) + 1;
+    }
 
     proc.start()?;
     let res = (|| -> Result<(), EngineError> {
@@ -254,26 +380,74 @@ pub fn render_clap_instrument(
             let block_end = block_start + n as u64;
             events.clear();
 
-            for note in &frame_notes {
+            for note in &mut frame_notes {
                 if note.end >= block_start && note.end < block_end && note.start >= sim_start {
                     events.push(ClapBlockEvent {
                         sample_offset: (note.end - block_start) as u32,
-                        kind: ClapEventKind::NoteOff {
+                        kind: ClapEventKind::NoteOffId {
                             key: note.key,
                             channel: note.channel,
+                            note_id: note.note_id,
                             velocity: 0.0,
                         },
                     });
                 }
                 if note.start >= block_start && note.start < block_end {
+                    let onset = (note.start - block_start) as u32;
                     events.push(ClapBlockEvent {
-                        sample_offset: (note.start - block_start) as u32,
-                        kind: ClapEventKind::NoteOn {
+                        sample_offset: onset,
+                        kind: ClapEventKind::NoteOnId {
                             key: note.key,
                             channel: note.channel,
+                            note_id: note.note_id,
                             velocity: note.velocity,
                         },
                     });
+                    if note.pan.abs() > 1e-12 {
+                        events.push(ClapBlockEvent {
+                            sample_offset: onset,
+                            kind: ClapEventKind::NoteExpression {
+                                key: note.key,
+                                channel: note.channel,
+                                note_id: Some(note.note_id),
+                                expression: ClapNoteExpression::Pan,
+                                value: (0.5 + 0.5 * note.pan).clamp(0.0, 1.0),
+                            },
+                        });
+                    }
+                    if note.bend.is_none() && note.pitch_offset_cents.abs() > 1e-9 {
+                        events.push(ClapBlockEvent {
+                            sample_offset: onset,
+                            kind: ClapEventKind::NoteExpression {
+                                key: note.key,
+                                channel: note.channel,
+                                note_id: Some(note.note_id),
+                                expression: ClapNoteExpression::Tuning,
+                                value: note.pitch_offset_cents / 100.0,
+                            },
+                        });
+                    }
+                }
+                if let Some(bend) = note.bend.as_ref()
+                    && note.start >= sim_start
+                    && note.start < block_end
+                    && note.bend_end > block_start
+                {
+                    schedule_note_bend_events(
+                        note.note_id,
+                        note.key,
+                        note.channel,
+                        note.start,
+                        note.start_beat,
+                        note.pitch_offset_cents,
+                        bend,
+                        &mut note.last_tuning_cents,
+                        block_start,
+                        n,
+                        sample_rate,
+                        tempo_map,
+                        &mut events,
+                    );
                 }
             }
 
@@ -324,6 +498,11 @@ pub fn process_clap_fx(
     sample_rate: u32,
     tempo_map: &TempoMap,
 ) -> Result<ProcessorTelemetry, EngineError> {
+    if sidechain.is_some() && !proc.has_sidechain_input() {
+        return Err(EngineError::Message(format!(
+            "CLAP FX '{fx_id}' has a sidechain configured, but the plugin exposes no auxiliary audio input port"
+        )));
+    }
     let total_frames = buf.len();
     let block_size = proc.block_size();
     let latency = proc.latency_samples() as usize;
@@ -466,4 +645,75 @@ pub fn process_clap_fx(
         clipped_samples: Some(clipped_samples),
         ..ProcessorTelemetry::default()
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use stemdesk_schema::{NoteBendPoint, TimeSig};
+
+    #[test]
+    fn test_schedule_note_bend_events_emits_tuning_at_cadence_and_step() {
+        let tempo = TempoMap::constant(120.0, TimeSig::default()).unwrap();
+        let sr = 48_000u32;
+        let bend = CanonicalNoteBend {
+            unit: NoteBendTimeUnit::Seconds,
+            points: vec![
+                NoteBendPoint {
+                    time: 0.0,
+                    cents: -200.0,
+                    curve: CurveKind::Linear,
+                    tension: None,
+                },
+                NoteBendPoint {
+                    time: 0.001, // 48 samples
+                    cents: 0.0,
+                    curve: CurveKind::Step,
+                    tension: None,
+                },
+                NoteBendPoint {
+                    time: 0.0015, // 72 samples (between 64 and 80!)
+                    cents: 500.0,
+                    curve: CurveKind::Linear,
+                    tension: None,
+                },
+            ],
+        };
+        let mut last = None;
+        let mut evs = Vec::new();
+        schedule_note_bend_events(
+            7, 60, 0, 0, 0.0, 50.0, // +50 cents static pitch offset
+            &bend, &mut last, 0, 128, sr, &tempo, &mut evs,
+        );
+        // Should emit at 0 (-150 cents -> -1.5 st), 16, 32, 48 (+50 cents -> +0.5 st),
+        // deduplicate 64 (still +50 cents), and emit exact Step at 72 (+550 cents -> +5.5 st)!
+        assert!(evs.iter().any(|e| {
+            e.sample_offset == 0
+                && matches!(
+                    e.kind,
+                    ClapEventKind::NoteExpression {
+                        note_id: Some(7),
+                        expression: ClapNoteExpression::Tuning,
+                        value,
+                        ..
+                    } if (value - (-1.5)).abs() < 1e-6
+                )
+        }));
+        assert!(evs.iter().any(|e| {
+            e.sample_offset == 72
+                && matches!(
+                    e.kind,
+                    ClapEventKind::NoteExpression {
+                        note_id: Some(7),
+                        expression: ClapNoteExpression::Tuning,
+                        value,
+                        ..
+                    } if (value - 5.5).abs() < 1e-6
+                )
+        }));
+        assert!(
+            !evs.iter().any(|e| e.sample_offset == 64),
+            "unchanged plateau sample 64 should be deduplicated"
+        );
+    }
 }

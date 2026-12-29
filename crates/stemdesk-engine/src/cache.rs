@@ -9,6 +9,7 @@
 
 pub mod maintenance;
 
+use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
@@ -24,7 +25,10 @@ use stemdesk_schema::{
 use crate::EngineError;
 use crate::pdc::NodePdcPlan;
 
-pub const ENGINE_CACHE_VERSION: u32 = 1;
+pub const ENGINE_CACHE_VERSION: u32 = 2;
+
+const MAX_TELEMETRY_BYTES: usize = 4 * 1024 * 1024;
+const PCM_IO_CHUNK_SAMPLES: usize = 8192;
 
 const MAGIC_LAYER_A: &[u8; 4] = b"SDCA";
 const MAGIC_LAYER_B: &[u8; 4] = b"SDCB";
@@ -363,10 +367,45 @@ pub fn compute_node_key(
     Ok(hw.finalize())
 }
 
+/// Computes the dry-sum BLAKE3 cache key for a Bus node from its upstream audio edges
+/// so `SidechainTap::Dry` consumers always invalidate on upstream changes even when the bus is muted.
+#[allow(clippy::too_many_arguments)]
+pub fn compute_bus_dry_key(
+    ir: &CanonicalProject,
+    block_size: usize,
+    sim_start: u64,
+    render_end: u64,
+    node: &NodeId,
+    d_dry: usize,
+    upstream_edges: &[UpstreamEdgeKey<'_>],
+) -> Result<blake3::Hash, EngineError> {
+    let mut hw = HashWriter::new();
+    hw.bytes(b"bus_dry");
+    hw.u32(ENGINE_CACHE_VERSION);
+    hw.u32(ir.sample_rate);
+    hw.usize(block_size);
+    hw.json(&ir.tempo_map)?;
+    hw.u64(sim_start);
+    hw.u64(render_end);
+    hw.json(node)?;
+    hw.usize(d_dry);
+    hw.usize(upstream_edges.len());
+    for u in upstream_edges {
+        hw.json(&u.edge.from)?;
+        hw.json(&u.edge.from_tap)?;
+        hw.json(&u.edge.kind)?;
+        hw.json(&u.edge.send_gain)?;
+        hw.hash_value(&u.upstream_key);
+        hw.usize(u.edge_pdc_delay);
+    }
+    Ok(hw.finalize())
+}
+
 pub fn compute_clap_latency_key(
     bundle_path: &Path,
     plugin_id: &str,
     preset: &CanonicalPreset,
+    params: &BTreeMap<String, Param>,
     sample_rate: u32,
     block_size: usize,
 ) -> Result<blake3::Hash, EngineError> {
@@ -375,6 +414,7 @@ pub fn compute_clap_latency_key(
     hw.u32(ENGINE_CACHE_VERSION);
     hash_clap_binary(&mut hw, bundle_path, plugin_id)?;
     hash_preset_assets(&mut hw, preset)?;
+    hw.json(params)?;
     hw.u32(sample_rate);
     hw.usize(block_size);
     Ok(hw.finalize())
@@ -494,8 +534,12 @@ impl CacheStore {
         }
         let left = read_f64_vec(&mut r, frames)?;
         let right = read_f64_vec(&mut r, frames)?;
+        let buf = StereoBuffer::from_vecs(left, right, sr);
+        if !buf.is_all_finite() {
+            return None;
+        }
         let _ = r.get_ref().set_modified(std::time::SystemTime::now());
-        Some(StereoBuffer::from_vecs(left, right, sr))
+        Some(buf)
     }
 
     pub fn store_layer_a(&self, key: &blake3::Hash, buf: &StereoBuffer, latency_samples: u32) {
@@ -550,6 +594,9 @@ impl CacheStore {
             return None;
         }
         let tele_len = read_u32(&mut r)? as usize;
+        if tele_len > MAX_TELEMETRY_BYTES {
+            return None;
+        }
         let mut tele_bytes = vec![0u8; tele_len];
         r.read_exact(&mut tele_bytes).ok()?;
         let telemetry: Vec<ProcessorTelemetry> = serde_json::from_slice(&tele_bytes).ok()?;
@@ -557,11 +604,18 @@ impl CacheStore {
         let post_l = read_f64_vec(&mut r, frames)?;
         let post_r = read_f64_vec(&mut r, frames)?;
         let post_fader = StereoBuffer::from_vecs(post_l, post_r, sr);
+        if !post_fader.is_all_finite() {
+            return None;
+        }
 
         let pre_fader = if has_prefader {
             let pre_l = read_f64_vec(&mut r, frames)?;
             let pre_r = read_f64_vec(&mut r, frames)?;
-            Some(StereoBuffer::from_vecs(pre_l, pre_r, sr))
+            let pre = StereoBuffer::from_vecs(pre_l, pre_r, sr);
+            if !pre.is_all_finite() {
+                return None;
+            }
+            Some(pre)
         } else {
             None
         };
@@ -685,19 +739,30 @@ fn read_u64<R: Read>(r: &mut R) -> Option<u64> {
 }
 
 fn read_f64_vec<R: Read>(r: &mut R, len: usize) -> Option<Vec<f64>> {
-    let mut raw = vec![0u8; len.checked_mul(8)?];
-    r.read_exact(&mut raw).ok()?;
+    len.checked_mul(8)?;
     let mut out = Vec::with_capacity(len);
-    for &chunk in raw.as_chunks::<8>().0 {
-        out.push(f64::from_le_bytes(chunk));
+    let mut chunk_buf = vec![0u8; len.min(PCM_IO_CHUNK_SAMPLES) * 8];
+    let mut rem = len;
+    while rem > 0 {
+        let take = rem.min(PCM_IO_CHUNK_SAMPLES);
+        let byte_slice = &mut chunk_buf[..take * 8];
+        r.read_exact(byte_slice).ok()?;
+        for &chunk in byte_slice.as_chunks::<8>().0 {
+            out.push(f64::from_le_bytes(chunk));
+        }
+        rem -= take;
     }
     Some(out)
 }
 
 fn write_f64_slice<W: Write>(w: &mut W, slice: &[f64]) -> std::io::Result<()> {
-    let mut buf = Vec::with_capacity(slice.len() * 8);
-    for &v in slice {
-        buf.extend_from_slice(&v.to_le_bytes());
+    let mut buf = Vec::with_capacity(slice.len().min(PCM_IO_CHUNK_SAMPLES) * 8);
+    for chunk in slice.chunks(PCM_IO_CHUNK_SAMPLES) {
+        buf.clear();
+        for &v in chunk {
+            buf.extend_from_slice(&v.to_le_bytes());
+        }
+        w.write_all(&buf)?;
     }
-    w.write_all(&buf)
+    Ok(())
 }

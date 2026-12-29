@@ -1,9 +1,12 @@
 //! Exact multi-tap Plugin Delay Compensation (PDC) solver across parallel chains,
 //! nested buses, pre/post-fader sends, and dry/post-FX/post-fader sidechains.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
-use stemdesk_schema::{DEFAULT_SAMPLE_RATE, NodeId, PdcEdgeReport, PdcReport, TapKind};
+use stemdesk_schema::{
+    CanonicalFx, CanonicalFxKind, CanonicalSource, DEFAULT_SAMPLE_RATE, FormantMode, ImagePhase,
+    ModularNodeSpec, ModularSpec, NodeId, PdcEdgeReport, PdcReport, SignalOrParam, TapKind,
+};
 
 use crate::dag::AudioDag;
 
@@ -183,5 +186,270 @@ pub fn solve_pdc_with_sr(dag: &AudioDag, latencies: &NodeLatencies, sample_rate:
         audio_edge_delays,
         total_samples,
         report,
+    }
+}
+
+/// Halfband linear-phase oversampler latency at 1x rate (matches `stemdesk_dsp::dsp_core::Oversampler`).
+#[inline]
+pub fn oversampler_latency_samples(oversample: u8) -> usize {
+    match oversample {
+        1 => 0,
+        2 => 15,
+        4 => 23,
+        _ => 15,
+    }
+}
+
+/// Downsample-only latency for `ModularNodeSpec::FmOsc` (synthesized natively at Nx, downsampled only).
+#[inline]
+pub fn fm_osc_latency_samples(oversample: u8) -> usize {
+    match oversample {
+        1 => 0,
+        2 => 7,
+        4 => 11,
+        _ => 7,
+    }
+}
+
+#[inline]
+fn modular_node_self_latency(spec: &ModularNodeSpec) -> usize {
+    match spec {
+        ModularNodeSpec::FmOsc { oversample, .. } => fm_osc_latency_samples(*oversample),
+        ModularNodeSpec::SplitDrive { oversample, .. }
+        | ModularNodeSpec::Saturate { oversample, .. } => oversampler_latency_samples(*oversample),
+        ModularNodeSpec::FormantSweep {
+            mode: FormantMode::Stft,
+            fft_size,
+            ..
+        } => (*fft_size).clamp(128, 8192).next_power_of_two(),
+        _ => 0,
+    }
+}
+
+fn push_sop_dep(deps: &mut Vec<String>, sop: &SignalOrParam) {
+    if let SignalOrParam::NodeRef(id) = sop {
+        deps.push(id.clone());
+    }
+}
+
+fn modular_node_deps(spec: &ModularNodeSpec) -> Vec<String> {
+    let mut deps = Vec::new();
+    match spec {
+        ModularNodeSpec::Pitch { mod_in, .. } => {
+            if let Some(m) = mod_in {
+                deps.push(m.clone());
+            }
+        }
+        ModularNodeSpec::Osc {
+            freq,
+            pulse_width,
+            sync_in,
+            ..
+        } => {
+            push_sop_dep(&mut deps, freq);
+            push_sop_dep(&mut deps, pulse_width);
+            if let Some(si) = sync_in {
+                deps.push(si.clone());
+            }
+        }
+        ModularNodeSpec::FmOsc {
+            freq,
+            index,
+            ratio,
+            warp,
+            ..
+        } => {
+            push_sop_dep(&mut deps, freq);
+            push_sop_dep(&mut deps, index);
+            push_sop_dep(&mut deps, ratio);
+            push_sop_dep(&mut deps, warp);
+        }
+        ModularNodeSpec::Adsr { .. }
+        | ModularNodeSpec::EnvCurve { .. }
+        | ModularNodeSpec::Lfo { .. }
+        | ModularNodeSpec::Velocity { .. }
+        | ModularNodeSpec::KeyTrack { .. }
+        | ModularNodeSpec::Subgraph { .. } => {}
+        ModularNodeSpec::Math { a, b, .. } => {
+            push_sop_dep(&mut deps, a);
+            if let Some(bi) = b {
+                push_sop_dep(&mut deps, bi);
+            }
+        }
+        ModularNodeSpec::Mix { inputs } => {
+            for inp in inputs {
+                deps.push(inp.signal.clone());
+                push_sop_dep(&mut deps, &inp.gain);
+            }
+        }
+        ModularNodeSpec::StereoPair { mid, side, width } => {
+            push_sop_dep(&mut deps, mid);
+            push_sop_dep(&mut deps, side);
+            push_sop_dep(&mut deps, width);
+        }
+        ModularNodeSpec::Svf {
+            input, hz, q, db, ..
+        } => {
+            deps.push(input.clone());
+            push_sop_dep(&mut deps, hz);
+            push_sop_dep(&mut deps, q);
+            push_sop_dep(&mut deps, db);
+        }
+        ModularNodeSpec::FormantSweep { input, bands, .. } => {
+            deps.push(input.clone());
+            for b in bands {
+                push_sop_dep(&mut deps, &b.hz);
+                push_sop_dep(&mut deps, &b.width_oct);
+                push_sop_dep(&mut deps, &b.db);
+            }
+        }
+        ModularNodeSpec::Comb {
+            input,
+            delay_ms,
+            depth,
+            feedback,
+            damping_hz,
+            ..
+        } => {
+            deps.push(input.clone());
+            push_sop_dep(&mut deps, delay_ms);
+            push_sop_dep(&mut deps, depth);
+            push_sop_dep(&mut deps, feedback);
+            push_sop_dep(&mut deps, damping_hz);
+        }
+        ModularNodeSpec::Bandshape { input, .. } => deps.push(input.clone()),
+        ModularNodeSpec::SplitDrive {
+            input, drive, gain, ..
+        } => {
+            deps.push(input.clone());
+            for d in drive {
+                push_sop_dep(&mut deps, d);
+            }
+            for g in gain {
+                push_sop_dep(&mut deps, g);
+            }
+        }
+        ModularNodeSpec::Saturate {
+            input,
+            drive_db,
+            trim_db,
+            ..
+        } => {
+            deps.push(input.clone());
+            push_sop_dep(&mut deps, drive_db);
+            push_sop_dep(&mut deps, trim_db);
+        }
+        ModularNodeSpec::Width { input, amount, .. } => {
+            deps.push(input.clone());
+            push_sop_dep(&mut deps, amount);
+        }
+        ModularNodeSpec::ModalBank { input, freq, .. } => {
+            deps.push(input.clone());
+            push_sop_dep(&mut deps, freq);
+        }
+    }
+    deps
+}
+
+/// Pure, allocation-light latency calculation for a compiled `ModularSpec` graph,
+/// matching `stemdesk_dsp::inst::modular::CompiledGraphPlan`.
+pub fn modular_latency_samples(spec: &ModularSpec) -> usize {
+    let mut indegree: HashMap<&str, usize> = HashMap::with_capacity(spec.nodes.len());
+    let mut adj: HashMap<&str, Vec<&str>> = HashMap::with_capacity(spec.nodes.len());
+    let mut deps_by_node: HashMap<&str, Vec<String>> = HashMap::with_capacity(spec.nodes.len());
+    for id in spec.nodes.keys() {
+        indegree.insert(id.as_str(), 0);
+        adj.insert(id.as_str(), Vec::new());
+    }
+    for (id, node) in &spec.nodes {
+        let mut seen = HashSet::new();
+        let deps = modular_node_deps(node);
+        for dep in &deps {
+            if let Some(list) = adj.get_mut(dep.as_str())
+                && seen.insert(dep.as_str())
+            {
+                list.push(id.as_str());
+                if let Some(d) = indegree.get_mut(id.as_str()) {
+                    *d += 1;
+                }
+            }
+        }
+        deps_by_node.insert(id.as_str(), deps);
+    }
+
+    let mut q: VecDeque<&str> = indegree
+        .iter()
+        .filter_map(|(&k, &d)| (d == 0).then_some(k))
+        .collect();
+    let mut out_lat: HashMap<&str, usize> = HashMap::with_capacity(spec.nodes.len());
+    while let Some(u) = q.pop_front() {
+        let max_pred = deps_by_node
+            .get(u)
+            .into_iter()
+            .flatten()
+            .filter_map(|d| out_lat.get(d.as_str()).copied())
+            .max()
+            .unwrap_or(0);
+        let self_lat = spec.nodes.get(u).map_or(0, modular_node_self_latency);
+        out_lat.insert(u, max_pred + self_lat);
+        if let Some(nexts) = adj.get(u) {
+            for &v in nexts {
+                if let Some(d) = indegree.get_mut(v) {
+                    *d -= 1;
+                    if *d == 0 {
+                        q.push_back(v);
+                    }
+                }
+            }
+        }
+    }
+    out_lat.get(spec.output.as_str()).copied().unwrap_or(0)
+}
+
+/// Pure built-in source latency computation without instantiating DSP processors.
+pub fn source_spec_latency_samples(src: &CanonicalSource) -> usize {
+    match src {
+        CanonicalSource::AudioClips { .. }
+        | CanonicalSource::Stack { .. }
+        | CanonicalSource::Sampler { .. }
+        | CanonicalSource::Clap { .. } => 0,
+        CanonicalSource::Modular { spec, .. } => modular_latency_samples(spec),
+        CanonicalSource::DrumRack { spec, .. } => spec
+            .pads
+            .iter()
+            .map(|p| modular_latency_samples(&p.modular))
+            .max()
+            .unwrap_or(0),
+    }
+}
+
+/// Pure built-in FX latency computation without instantiating DSP processors/IRs/FFTs.
+pub fn fx_spec_latency_samples(fx: &CanonicalFx, sample_rate: u32) -> usize {
+    if fx.bypass {
+        return 0;
+    }
+    let sr = sample_rate as f64;
+    match &fx.kind {
+        CanonicalFxKind::Image {
+            phase: ImagePhase::Linear,
+            ..
+        } => 512,
+        CanonicalFxKind::Saturate { oversample, .. }
+        | CanonicalFxKind::MultibandDrive { oversample, .. }
+        | CanonicalFxKind::Clipper { oversample, .. } => oversampler_latency_samples(*oversample),
+        CanonicalFxKind::Compress { lookahead_ms, .. }
+        | CanonicalFxKind::Duck { lookahead_ms, .. } => {
+            ((lookahead_ms * sr) / 1000.0).round() as usize
+        }
+        CanonicalFxKind::Limit {
+            lookahead_ms,
+            true_peak,
+            ..
+        } => {
+            let fir_delay = if *true_peak { 8 } else { 0 };
+            let requested = ((lookahead_ms * sr) / 1000.0).round() as usize;
+            requested.max(fir_delay + 4)
+        }
+        _ => 0,
     }
 }

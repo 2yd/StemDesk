@@ -23,7 +23,10 @@ use thiserror::Error;
 
 pub use dag::{AudioDag, compile_dag};
 pub use freeze::{FreezeResult, freeze_project};
-pub use pdc::{NodeLatencies, NodePdcPlan, PdcPlan, SlotPdcPlan, solve_pdc, solve_pdc_with_sr};
+pub use pdc::{
+    NodeLatencies, NodePdcPlan, PdcPlan, SlotPdcPlan, fx_spec_latency_samples,
+    modular_latency_samples, solve_pdc, solve_pdc_with_sr, source_spec_latency_samples,
+};
 pub use render::render_project;
 
 #[derive(Debug, Error)]

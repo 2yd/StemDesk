@@ -1,10 +1,11 @@
 //! Time-range calculation (`--bars` / `--section`) and automatic pre-roll estimation.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
+use stemdesk_dsp::inst::AssetBank;
 use stemdesk_schema::{
-    BarRange, CanonicalFxKind, CanonicalProject, CanonicalSource, NodeId, RenderOptions,
-    RenderRangeReport,
+    BarRange, CanonicalFxKind, CanonicalProject, CanonicalSource, ModularNodeSpec, ModularSpec,
+    NodeId, PolyphonyMode, RenderOptions, RenderRangeReport, RoomMode, SignalOrParam, ZoneMode,
 };
 
 use crate::EngineError;
@@ -47,6 +48,16 @@ pub fn compute_render_window(
     opts: &RenderOptions,
     clap_tails_samples: &BTreeMap<NodeId, u32>,
 ) -> Result<RenderWindow, EngineError> {
+    compute_render_window_with_assets(ir, dag, opts, clap_tails_samples, None)
+}
+
+pub(crate) fn compute_render_window_with_assets(
+    ir: &CanonicalProject,
+    dag: &AudioDag,
+    opts: &RenderOptions,
+    clap_tails_samples: &BTreeMap<NodeId, u32>,
+    assets: Option<&AssetBank>,
+) -> Result<RenderWindow, EngineError> {
     let sr = ir.sample_rate;
     let sr_f = sr as f64;
 
@@ -88,25 +99,33 @@ pub fn compute_render_window(
     let preroll_frames = if render_start == 0 {
         0
     } else {
-        // Preserve the historical warmup for stateful chains unless the caller
-        // explicitly requests a faster approximation. Dry clips are seekable.
-        let keep_history = !opts.fast_range
-            && opts.preroll_bars.is_none()
-            && dag
-                .topo_order
-                .iter()
-                .any(|n| ir.node_fx(n).iter().any(|f| !f.bypass));
-        let preroll_notes = estimate_note_and_clip_preroll(ir, dag, render_start, keep_history);
+        // Preserve full-history warmup for AudioClips only when stateful FX lie on or
+        // downstream of that track (unless --fast-range or --preroll-bars is specified).
+        let clip_history_nodes = if !opts.fast_range && opts.preroll_bars.is_none() {
+            nodes_with_stateful_fx_downstream(ir, dag)
+        } else {
+            BTreeSet::new()
+        };
+        let four_bars_start = bar_range.start_bar.saturating_sub(4).max(1);
+        let four_bars_frames =
+            render_start.saturating_sub(ir.tempo_map.bar_to_frame(four_bars_start, sr));
+        let cap = four_bars_frames.min((8.0 * sr_f).round() as u64);
+
+        let preroll_notes = estimate_note_and_clip_preroll(
+            ir,
+            dag,
+            render_start,
+            &clip_history_nodes,
+            clap_tails_samples,
+            assets,
+            cap,
+        );
         let preroll_fx = if let Some(pb) = opts.preroll_bars {
             let from_bar = bar_range.start_bar.saturating_sub(pb).max(1);
             let from_frame = ir.tempo_map.bar_to_frame(from_bar, sr);
             render_start.saturating_sub(from_frame)
         } else {
-            let est = estimate_fx_preroll_samples(ir, dag, clap_tails_samples);
-            let four_bars_start = bar_range.start_bar.saturating_sub(4).max(1);
-            let four_bars_frames =
-                render_start.saturating_sub(ir.tempo_map.bar_to_frame(four_bars_start, sr));
-            let cap = four_bars_frames.min((8.0 * sr_f).round() as u64);
+            let est = estimate_fx_preroll_samples(ir, dag, clap_tails_samples, assets);
             est.min(cap)
         };
         preroll_notes.max(preroll_fx).min(render_start)
@@ -130,13 +149,138 @@ pub fn compute_render_window(
     })
 }
 
+/// Returns `true` for FX with multi-block internal state (filters, dynamics, delay/reverb,
+/// modulation, CLAP). Purely memoryless / PDC-bounded processors (`Gain`, `Width`, `Saturate`,
+/// `Clipper`, `Bitcrush`) return `false` so AudioClips don't rewind unnecessarily.
+fn fx_is_stateful(kind: &CanonicalFxKind) -> bool {
+    !matches!(
+        kind,
+        CanonicalFxKind::Gain { .. }
+            | CanonicalFxKind::Width { .. }
+            | CanonicalFxKind::Saturate { .. }
+            | CanonicalFxKind::Clipper { .. }
+            | CanonicalFxKind::Bitcrush { .. }
+    )
+}
+
+/// Computes the set of DAG nodes that either run a stateful FX themselves or feed
+/// (via audio or sidechain edges) a downstream node that runs a stateful FX.
+fn nodes_with_stateful_fx_downstream(ir: &CanonicalProject, dag: &AudioDag) -> BTreeSet<NodeId> {
+    let mut dirty: BTreeSet<NodeId> = BTreeSet::new();
+    let mut queue: VecDeque<NodeId> = VecDeque::new();
+
+    for node in &dag.topo_order {
+        if dag.needs_fx_chain(node)
+            && ir
+                .node_fx(node)
+                .iter()
+                .any(|f| !f.bypass && fx_is_stateful(&f.kind))
+            && dirty.insert(node.clone())
+        {
+            queue.push_back(node.clone());
+        }
+    }
+
+    while let Some(dst) = queue.pop_front() {
+        for (_, edge) in dag.incoming_audio_edges(&dst) {
+            if dirty.insert(edge.from.clone()) {
+                queue.push_back(edge.from.clone());
+            }
+        }
+        for sc in dag.incoming_sidechain_edges(&dst) {
+            if dirty.insert(sc.from.clone()) {
+                queue.push_back(sc.from.clone());
+            }
+        }
+    }
+
+    dirty
+}
+
+fn modular_tail_secs(spec: &ModularSpec) -> f64 {
+    let mut max_secs = 0.5_f64;
+    for node in spec.nodes.values() {
+        match node {
+            ModularNodeSpec::Adsr { release_ms, .. } => {
+                max_secs = max_secs.max(*release_ms / 1000.0);
+            }
+            ModularNodeSpec::ModalBank { modes, .. } => {
+                for m in modes {
+                    max_secs = max_secs.max((m.decay_ms * 4.0) / 1000.0);
+                }
+            }
+            ModularNodeSpec::Comb {
+                feedback,
+                max_delay_ms,
+                ..
+            } => {
+                let fb = match feedback {
+                    SignalOrParam::Param(p) => p.as_constant().unwrap_or(0.5),
+                    SignalOrParam::NodeRef(_) => 0.5,
+                }
+                .abs();
+                if fb > 1e-3 {
+                    let est = (*max_delay_ms / 1000.0) * (-3.0 / fb.clamp(0.01, 0.98).log10());
+                    max_secs = max_secs.max(est.min(4.0));
+                }
+            }
+            _ => {}
+        }
+    }
+    max_secs.min(10.0)
+}
+
+fn modular_drone_warmup_secs(spec: &ModularSpec) -> f64 {
+    let mut warmup = 0.5_f64;
+    for node in spec.nodes.values() {
+        if let ModularNodeSpec::Adsr {
+            attack_ms,
+            decay_ms,
+            ..
+        } = node
+        {
+            warmup = warmup.max((*attack_ms + *decay_ms) / 1000.0);
+        }
+    }
+    warmup.min(8.0)
+}
+
+fn sampler_tail_secs(spec: &stemdesk_schema::CanonicalSampler, assets: Option<&AssetBank>) -> f64 {
+    let mut max_secs = 0.5_f64;
+    for z in &spec.zones {
+        if let Some(env) = &z.amp_env {
+            max_secs = max_secs.max(env.release_ms / 1000.0);
+        }
+        if z.mode == ZoneMode::OneShot {
+            let zone_secs = if let Some(te) = z.trim_end_sec {
+                (te - z.trim_start_sec.unwrap_or(0.0)).max(0.0)
+            } else if let Some(bank) = assets
+                && let Ok(buf) = bank.get(&z.file)
+                && buf.sample_rate > 0
+            {
+                let full = (buf.len() as f64) / (buf.sample_rate as f64);
+                (full - z.trim_start_sec.unwrap_or(0.0)).max(0.0)
+            } else {
+                4.0
+            };
+            max_secs = max_secs.max(zone_secs.min(12.0));
+        }
+    }
+    max_secs
+}
+
+#[allow(clippy::too_many_arguments)]
 fn estimate_note_and_clip_preroll(
     ir: &CanonicalProject,
     dag: &AudioDag,
     render_start: u64,
-    keep_history: bool,
+    clip_history_nodes: &BTreeSet<NodeId>,
+    clap_tails_samples: &BTreeMap<NodeId, u32>,
+    assets: Option<&AssetBank>,
+    drone_cap_frames: u64,
 ) -> u64 {
     let sr = ir.sample_rate;
+    let sr_f = sr as f64;
     let mut max_lookback = 0u64;
 
     for node in &dag.topo_order {
@@ -148,8 +292,8 @@ fn estimate_note_and_clip_preroll(
         };
         match &track.source {
             // AudioClipSource computes offsets, pitch, fades and reverse playback
-            // from absolute frame numbers. Only downstream FX require warmup.
-            CanonicalSource::AudioClips { .. } if !keep_history => {}
+            // from absolute frame numbers. Only downstream stateful FX require warmup.
+            CanonicalSource::AudioClips { .. } if !clip_history_nodes.contains(node) => {}
             CanonicalSource::AudioClips { clips } => {
                 for clip in clips {
                     let s = ir.tempo_map.beat_to_frame(clip.start_beat, sr);
@@ -161,7 +305,7 @@ fn estimate_note_and_clip_preroll(
                         let e = ir.tempo_map.beat_to_frame(clip.start_beat + len_b, sr);
                         e > render_start
                     } else if let Some(len_s) = clip.length_sec {
-                        s + (len_s * sr as f64).round() as u64 > render_start
+                        s + (len_s * sr_f).round() as u64 > render_start
                     } else {
                         true
                     };
@@ -171,11 +315,36 @@ fn estimate_note_and_clip_preroll(
                 }
             }
             other => {
+                if let CanonicalSource::Modular { spec, .. } = other
+                    && spec.polyphony == PolyphonyMode::Drone
+                {
+                    let warm = ((modular_drone_warmup_secs(spec) * sr_f).round() as u64)
+                        .min(drone_cap_frames);
+                    max_lookback = max_lookback.max(warm);
+                }
                 let release_pad_frames = match other {
                     CanonicalSource::Stack { spec, .. } => {
-                        ((spec.release / 1000.0) * sr as f64).round() as u64
+                        ((spec.release / 1000.0) * sr_f).round() as u64
                     }
-                    _ => (0.5 * sr as f64).round() as u64,
+                    CanonicalSource::Sampler { spec, .. } => {
+                        (sampler_tail_secs(spec, assets) * sr_f).round() as u64
+                    }
+                    CanonicalSource::Modular { spec, .. } => {
+                        (modular_tail_secs(spec) * sr_f).round() as u64
+                    }
+                    CanonicalSource::DrumRack { spec, .. } => {
+                        let secs = spec
+                            .pads
+                            .iter()
+                            .map(|p| modular_tail_secs(&p.modular))
+                            .fold(0.5_f64, f64::max);
+                        (secs * sr_f).round() as u64
+                    }
+                    CanonicalSource::Clap { .. } => clap_tails_samples
+                        .get(node)
+                        .copied()
+                        .map_or((2.0 * sr_f).round() as u64, u64::from),
+                    CanonicalSource::AudioClips { .. } => 0,
                 };
                 for note in other.notes() {
                     let s = ir.tempo_map.beat_to_frame(note.beat, sr);
@@ -198,6 +367,7 @@ fn estimate_fx_preroll_samples(
     ir: &CanonicalProject,
     dag: &AudioDag,
     clap_tails_samples: &BTreeMap<NodeId, u32>,
+    assets: Option<&AssetBank>,
 ) -> u64 {
     let sr = ir.sample_rate as f64;
     let mut max_samples = 0u64;
@@ -216,12 +386,47 @@ fn estimate_fx_preroll_samples(
             }
             let est = match &fx.kind {
                 CanonicalFxKind::Room {
+                    mode,
                     seconds,
                     pre_delay_ms,
+                    ir_file,
                     ..
-                } => ((seconds + pre_delay_ms / 1000.0) * sr).round() as u64,
-                CanonicalFxKind::Delay { max_delay_ms, .. } => {
-                    ((max_delay_ms * 3.0 / 1000.0) * sr).round() as u64
+                } => {
+                    let ir_secs = if *mode == RoomMode::Conv
+                        && let Some(path) = ir_file
+                        && let Some(bank) = assets
+                        && let Ok(buf) = bank.get(path)
+                        && buf.sample_rate > 0
+                    {
+                        (buf.len() as f64) / (buf.sample_rate as f64)
+                    } else {
+                        0.0
+                    };
+                    ((seconds.max(ir_secs) + pre_delay_ms / 1000.0) * sr).round() as u64
+                }
+                CanonicalFxKind::Delay {
+                    beats,
+                    ms,
+                    feedback,
+                    max_delay_ms,
+                    ..
+                } => {
+                    let tap_ms = if let Some(ms_p) = ms {
+                        ms_p.as_constant()
+                            .unwrap_or(*max_delay_ms)
+                            .clamp(0.5, *max_delay_ms)
+                    } else {
+                        let b = beats.as_constant().unwrap_or(1.0);
+                        let bpm = ir.tempo_map.initial_bpm().max(20.0);
+                        ((b * 60_000.0) / bpm).clamp(0.5, *max_delay_ms)
+                    };
+                    let fb = feedback.as_constant().unwrap_or(0.5).clamp(0.0, 0.98);
+                    let taps = if fb <= 1e-3 {
+                        1.0
+                    } else {
+                        (-3.0 / fb.log10()).clamp(1.0, 12.0)
+                    };
+                    ((tap_ms * taps / 1000.0) * sr).round() as u64
                 }
                 CanonicalFxKind::Compress {
                     release,
@@ -241,7 +446,23 @@ fn estimate_fx_preroll_samples(
                     lookahead_ms,
                     ..
                 } => (((release_ms * 3.0 + lookahead_ms) / 1000.0) * sr).round() as u64,
-                CanonicalFxKind::Clap { .. } => (2.0 * sr).round() as u64,
+                CanonicalFxKind::Ott { time, .. } => {
+                    ((0.5 * time).clamp(0.2, 4.0) * sr).round() as u64
+                }
+                CanonicalFxKind::Transient { speed, .. } => {
+                    ((0.3 / speed.max(0.2)).clamp(0.1, 1.5) * sr).round() as u64
+                }
+                CanonicalFxKind::Chorus { delay_ms, .. } => {
+                    (((delay_ms + 25.0) * 3.0 / 1000.0) * sr).round() as u64
+                }
+                CanonicalFxKind::Phaser { .. } => (0.25 * sr).round() as u64,
+                CanonicalFxKind::Diffuser { haas_ms, .. } => {
+                    (((haas_ms + 30.0) / 1000.0) * sr).round() as u64
+                }
+                CanonicalFxKind::Clap { .. } => clap_tails_samples
+                    .get(node)
+                    .copied()
+                    .map_or((2.0 * sr).round() as u64, u64::from),
                 _ => 0,
             };
             max_samples = max_samples.max(est);

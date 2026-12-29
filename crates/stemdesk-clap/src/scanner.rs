@@ -98,7 +98,31 @@ fn is_clap_extension(path: &Path) -> bool {
         .is_some_and(|e| e.eq_ignore_ascii_case("clap"))
 }
 
-fn collect_bundles_in_dir(dir: &Path, out: &mut Vec<PathBuf>, warnings: &mut Vec<String>) {
+const MAX_SCAN_DEPTH: usize = 32;
+
+fn collect_bundles_in_dir(
+    dir: &Path,
+    out: &mut Vec<PathBuf>,
+    warnings: &mut Vec<String>,
+    visited_dirs: &mut HashSet<PathBuf>,
+    depth: usize,
+) {
+    if depth > MAX_SCAN_DEPTH {
+        warnings.push(format!(
+            "Skipping CLAP directory {}: max recursion depth ({MAX_SCAN_DEPTH}) exceeded",
+            dir.display()
+        ));
+        return;
+    }
+    let canonical_dir = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    if !visited_dirs.insert(canonical_dir) {
+        warnings.push(format!(
+            "Skipping already-visited or cyclic CLAP directory {}",
+            dir.display()
+        ));
+        return;
+    }
+
     let entries = match std::fs::read_dir(dir) {
         Ok(rd) => rd,
         Err(e) => {
@@ -138,11 +162,11 @@ fn collect_bundles_in_dir(dir: &Path, out: &mut Vec<PathBuf>, warnings: &mut Vec
                         path.display()
                     ));
                 } else {
-                    collect_bundles_in_dir(&path, out, warnings);
+                    collect_bundles_in_dir(&path, out, warnings, visited_dirs, depth + 1);
                 }
             }
         } else if meta.is_dir() {
-            collect_bundles_in_dir(&path, out, warnings);
+            collect_bundles_in_dir(&path, out, warnings, visited_dirs, depth + 1);
         }
     }
 }
@@ -194,10 +218,11 @@ pub fn scan_plugins(extra_paths: &[PathBuf]) -> ScanResult {
     let search_paths = default_search_paths(extra_paths);
     let mut bundle_paths = Vec::new();
     let mut warnings = Vec::new();
+    let mut visited_dirs = HashSet::new();
 
     for dir in &search_paths {
         if dir.is_dir() {
-            collect_bundles_in_dir(dir, &mut bundle_paths, &mut warnings);
+            collect_bundles_in_dir(dir, &mut bundle_paths, &mut warnings, &mut visited_dirs, 0);
         } else if dir.is_file() && is_clap_extension(dir) {
             bundle_paths.push(dir.clone());
         }
@@ -248,6 +273,16 @@ pub fn resolve_plugin_bundle(
     id_or_path: &str,
     extra_paths: &[PathBuf],
 ) -> Result<(PathBuf, String), ClapError> {
+    resolve_plugin_bundle_with_scan(id_or_path, extra_paths, &mut None)
+}
+
+/// Same as `resolve_plugin_bundle`, reusing an optional cached `ScanResult` across multiple
+/// plugin lookups within one render/freeze operation.
+pub fn resolve_plugin_bundle_with_scan(
+    id_or_path: &str,
+    extra_paths: &[PathBuf],
+    cached_scan: &mut Option<ScanResult>,
+) -> Result<(PathBuf, String), ClapError> {
     if looks_like_filesystem_path(id_or_path) {
         let p = PathBuf::from(id_or_path);
         if !p.exists() {
@@ -267,7 +302,7 @@ pub fn resolve_plugin_bundle(
         return Ok((canonical, first.id));
     }
 
-    let scan = scan_plugins(extra_paths);
+    let scan = cached_scan.get_or_insert_with(|| scan_plugins(extra_paths));
     if let Some(found) = scan.plugins.iter().find(|p| p.id == id_or_path) {
         return Ok((found.bundle_path.clone(), found.id.clone()));
     }

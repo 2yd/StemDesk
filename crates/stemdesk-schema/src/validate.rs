@@ -164,7 +164,7 @@ pub fn parse_note_name(s: &str) -> Result<u8, SchemaError> {
 pub fn is_filesystem_plugin_path(plugin: &str) -> bool {
     plugin.contains('/')
         || plugin.contains('\\')
-        || plugin.ends_with(".clap")
+        || plugin.to_ascii_lowercase().ends_with(".clap")
         || plugin.starts_with('.')
         || Path::new(plugin).is_absolute()
 }
@@ -1592,8 +1592,19 @@ fn lower_v2_performance(
     let mut out = Vec::new();
     if let Some(raw_notes) = &t.notes {
         validate_finite_range(t.start, 0.0, musical_beats - 1e-6, "start")?;
+        let mut seed_val = 0x5052_4F42_4E4F_5445u64;
+        for b in track_name.as_bytes() {
+            seed_val = seed_val.wrapping_mul(0x100000001b3) ^ (*b as u64);
+        }
+        let mut rng = ChaCha8Rng::seed_from_u64(seed_val);
         for n in raw_notes {
             let mut ev = parse_note_input(track_name, n)?;
+            if let NoteInput::Rich(r) = n
+                && (r.probability <= 0.0
+                    || (r.probability < 1.0 && rng.random::<f64>() >= r.probability))
+            {
+                continue;
+            }
             ev.beat += t.start;
             out.push(ev);
         }
@@ -1846,7 +1857,9 @@ fn lower_midi_clip(
             }
 
             // Probability filter (deterministic RNG)
-            if proto.probability < 1.0 && rng.random::<f64>() > proto.probability {
+            if proto.probability <= 0.0
+                || (proto.probability < 1.0 && rng.random::<f64>() > proto.probability)
+            {
                 continue;
             }
 
@@ -2778,6 +2791,9 @@ fn validate_modular(track_name: &str, m: &ModularSpec) -> Result<(), SchemaError
                         ));
                     }
                     validate_finite_range(pt.value, -1e6, 1e6, "env_curve.value")?;
+                    if let Some(k) = pt.tension {
+                        validate_finite_range(k, 0.25, 16.0, "env_curve.tension")?;
+                    }
                     prev = pt.beat;
                 }
             }
@@ -3755,6 +3771,11 @@ fn lower_v2_fx_list(
                 feedback.validate(-0.85, 0.85, "chorus.feedback")?;
                 validate_finite_range(*hp_hz, 20.0, 12_000.0, "chorus.hp_hz")?;
                 validate_finite_range(*lp_hz, 500.0, 22_000.0, "chorus.lp_hz")?;
+                if *hp_hz >= *lp_hz {
+                    return Err(SchemaError::validation(format!(
+                        "chorus.hp_hz ({hp_hz}) must be < chorus.lp_hz ({lp_hz})"
+                    )));
+                }
                 width.validate(0.0, 2.5, "chorus.width")?;
                 (
                     "chorus",
@@ -5087,5 +5108,149 @@ mod tests {
                 "expected validation error for bend={bad_bend}"
             );
         }
+    }
+
+    #[test]
+    fn test_env_curve_tension_validation_and_interpolate_guards() {
+        use crate::param::interpolate_segment;
+
+        // Guard against 0/0 or Inf/Inf NaN in interpolate_segment
+        for curve in [CurveKind::Exp, CurveKind::Log] {
+            for k in [Some(0.0), Some(-1e-9), Some(1000.0), Some(f64::NAN)] {
+                let v = interpolate_segment(0.0, 1.0, 0.5, curve, k);
+                assert!(v.is_finite(), "curve={curve:?} k={k:?} gave non-finite {v}");
+            }
+        }
+
+        for bad_tension in ["0.0", "0.1", "32.0"] {
+            let json = format!(
+                r#"{{
+                    "format": 2, "bpm": 120, "bars": 1,
+                    "tracks": {{
+                        "M": {{
+                            "notes": [[0, 1, 60, 0.8]],
+                            "modular": {{
+                                "nodes": {{
+                                    "env": {{"type": "env_curve", "points": [
+                                        {{"beat": 0.0, "value": 0.0, "curve": "exp", "tension": {bad_tension}}},
+                                        {{"beat": 1.0, "value": 1.0}}
+                                    ]}},
+                                    "osc": {{"type": "osc", "wave": "sine", "freq": 220}}
+                                }},
+                                "output": "osc"
+                            }}
+                        }}
+                    }}
+                }}"#
+            );
+            let doc = parse_project(&json).unwrap();
+            assert!(
+                compile_project(&doc, Path::new("."), None).is_err(),
+                "expected EnvCurve tension={bad_tension} to fail validation"
+            );
+        }
+    }
+
+    #[test]
+    fn test_direct_track_notes_apply_probability_deterministically() {
+        let mut notes = Vec::new();
+        // Keep one guaranteed anchor note plus 32 probability=0.0 notes and 32 probability=0.5 notes
+        notes.push(
+            r#"{"beat": 0.0, "dur": 0.25, "key": 60, "vel": 0.9, "probability": 1.0}"#.to_string(),
+        );
+        for i in 0..32 {
+            let beat = 0.25 + (i as f64) * 0.1;
+            notes.push(format!(
+                r#"{{"beat": {beat:.2}, "dur": 0.05, "key": 62, "vel": 0.8, "probability": 0.0}}"#
+            ));
+            notes.push(format!(
+                r#"{{"beat": {beat:.2}, "dur": 0.05, "key": 64, "vel": 0.8, "probability": 0.5}}"#
+            ));
+        }
+        let json = format!(
+            r#"{{
+                "format": 2, "bpm": 120, "bars": 2,
+                "tracks": {{
+                    "T": {{
+                        "stack": {{"voices": [[0, 1, 0]], "harmonics": [1.0]}},
+                        "notes": [{}]
+                    }}
+                }}
+            }}"#,
+            notes.join(",")
+        );
+        let doc = parse_project(&json).unwrap();
+        let ir1 = compile_project(&doc, Path::new("."), None).unwrap();
+        let ir2 = compile_project(&doc, Path::new("."), None).unwrap();
+        let n1 = ir1.tracks["T"].source.notes();
+        let n2 = ir2.tracks["T"].source.notes();
+        assert_eq!(n1, n2, "direct note probability must be deterministic");
+        assert!(n1.iter().any(|n| n.key == 60));
+        assert!(
+            !n1.iter().any(|n| n.key == 62),
+            "probability: 0.0 notes must never survive"
+        );
+        let half_count = n1.iter().filter(|n| n.key == 64).count();
+        assert!(
+            (1..32).contains(&half_count),
+            "expected partial subset for probability=0.5, got {half_count}"
+        );
+    }
+
+    #[test]
+    fn test_frame_to_bar_beat_monotonic_on_odd_meters_and_rollover() {
+        let sr = 48_000u32;
+        for ts in [
+            TimeSig { num: 7, den: 8 },
+            TimeSig { num: 5, den: 16 },
+            TimeSig { num: 4, den: 4 },
+        ] {
+            let tm = TempoMap::constant(120.0, ts).unwrap();
+            let mut prev_key = (0u32, 0u32, 0u32);
+            for step in 0..=400 {
+                let beat = (step as f64) * 0.025;
+                let frame = tm.beat_to_frame(beat, sr);
+                let bb = tm.frame_to_bar_beat(frame, sr);
+                let parts: Vec<u32> = bb
+                    .formatted
+                    .split('.')
+                    .map(|p| p.parse().unwrap())
+                    .collect();
+                let key = (parts[0], parts[1], parts[2]);
+                assert!(
+                    key >= prev_key,
+                    "non-monotonic bar_beat on {}/{}: {:?} after {:?} at beat {beat}",
+                    ts.num,
+                    ts.den,
+                    bb.formatted,
+                    prev_key
+                );
+                assert_eq!(bb.bar, parts[0]);
+                assert!(
+                    bb.beat_in_bar >= 1.0 && bb.beat_in_bar <= tm.beats_per_bar() + 1.0,
+                    "beat_in_bar out of range: {bb:?}"
+                );
+                prev_key = key;
+            }
+        }
+        // Specific regression: 7/8 beat 2.999 must stay in bar 1 ("1.4.00"), not jump to "2.1.00"
+        let tm78 = TempoMap::constant(120.0, TimeSig { num: 7, den: 8 }).unwrap();
+        let f_before = tm78.beat_to_frame(2.999, sr);
+        let f_at = tm78.beat_to_frame(3.0, sr);
+        assert_eq!(tm78.frame_to_bar_beat(f_before, sr).formatted, "1.4.00");
+        assert_eq!(tm78.frame_to_bar_beat(f_at, sr).formatted, "1.4.00");
+        // Rollover at 3.499 -> bar 2, beat_in_bar = 1.0, formatted = "2.1.00"
+        let f_roll = tm78.beat_to_frame(3.499, sr);
+        let bb_roll = tm78.frame_to_bar_beat(f_roll, sr);
+        assert_eq!(bb_roll.bar, 2);
+        assert_eq!(bb_roll.formatted, "2.1.00");
+        assert!((bb_roll.beat_in_bar - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn test_is_filesystem_plugin_path_case_insensitive_clap() {
+        assert!(is_filesystem_plugin_path("MySynth.CLAP"));
+        assert!(is_filesystem_plugin_path("MySynth.clap"));
+        assert!(!is_filesystem_plugin_path("org.surge-synth-team.surge-xt"));
     }
 }
