@@ -4,7 +4,8 @@ use std::path::{Component, Path, PathBuf};
 use rand::RngExt;
 use rand::SeedableRng;
 use rand_chacha::ChaCha8Rng;
-use schemars::Schema;
+use schemars::{JsonSchema, Schema};
+use serde::{Deserialize, Serialize};
 
 use crate::audio::{ALLOWED_SAMPLE_RATES, DEFAULT_SAMPLE_RATE};
 use crate::error::SchemaError;
@@ -17,7 +18,7 @@ use crate::ir::{
     CanonicalTrack, DagTopology, NodeId, SidechainEdge, TapKind,
 };
 use crate::param::{
-    AutomationCurve, Breakpoint, CurveKind, LfoOnlySpec, LfoShape, Param, SignalOrParam,
+    AutomationCurve, Breakpoint, CurveKind, LfoOnlySpec, LfoRate, LfoShape, Param, SignalOrParam,
     interpolate_segment, validate_finite_range,
 };
 use crate::spec::{
@@ -1305,49 +1306,18 @@ fn compile_v2(
         p.buses.keys().map(String::as_str),
     )?;
 
-    // Expand subgraphs and fx_chains on working authoring specs BEFORE macro resolution
-    // so macros can target expanded subgraph nodes (`modular.nodes.s1__sat.drive_db`)
-    // and expanded fx_chain slots (`fx.grit__sat.drive`).
-    let mut work_tracks: BTreeMap<String, TrackSpec> = BTreeMap::new();
-    for (name, t) in &p.tracks {
-        let mut wt = t.clone();
-        let mut chain_stack = Vec::new();
-        wt.fx = expand_fx_list(name, &wt.fx, &p.fx_chains, &mut chain_stack)?;
-        if let Some(m) = &wt.modular {
-            wt.modular = Some(expand_modular_subgraphs(name, m, &p.subgraphs)?);
-        }
-        if let Some(dr) = &mut wt.drum_rack {
-            for (idx, pad) in dr.pads.iter_mut().enumerate() {
-                let pad_label = match &pad.name {
-                    Some(pname) => format!("{name}.drum_rack[{pname}]"),
-                    None => format!("{name}.drum_rack[{idx}]"),
-                };
-                pad.modular = expand_modular_subgraphs(&pad_label, &pad.modular, &p.subgraphs)?;
-            }
-        }
-        work_tracks.insert(name.clone(), wt);
-    }
+    let (mut work_tracks, mut work_buses, mut work_master) = expand_v2_working_specs(p)?;
 
-    let mut work_buses: BTreeMap<String, BusSpec> = BTreeMap::new();
-    for (name, b) in &p.buses {
-        let mut wb = b.clone();
-        let mut chain_stack = Vec::new();
-        wb.fx = expand_fx_list(name, &wb.fx, &p.fx_chains, &mut chain_stack)?;
-        work_buses.insert(name.clone(), wb);
-    }
-
-    let mut work_master: MasterSpec = p.master.clone();
-    {
-        let mut chain_stack = Vec::new();
-        work_master.fx = expand_fx_list("master", &work_master.fx, &p.fx_chains, &mut chain_stack)?;
-    }
-
-    let (project_macros, track_macros, bus_macros) = resolve_v2_macros(
-        &p.macros,
-        &mut work_tracks,
-        &mut work_buses,
-        &mut work_master,
-    )?;
+    let ((project_macros, track_macros, bus_macros), _ownership) =
+        resolve_v2_macros_with_ownership(
+            &p.macros,
+            &mut work_tracks,
+            &mut work_buses,
+            &mut work_master,
+            &p.fx_chains,
+            p,
+            false,
+        )?;
 
     let mut tracks = BTreeMap::new();
     for (name, t) in &work_tracks {
@@ -6112,12 +6082,653 @@ type ResolvedMacroMaps = (
     BTreeMap<String, BTreeMap<String, CanonicalMacro>>,
 );
 
-fn resolve_v2_macros(
+/// Macro ownership metadata for a canonical target parameter path.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct MacroOwnershipEntry {
+    /// Canonical target path (e.g. `tracks.Pad.fx.pump.depth`, `buses.DrumBus.gain`,
+    /// `tracks.Pad.macros.pump_amt.value`).
+    pub target: String,
+    /// Immediate macro binding directly to `target` (e.g. `tracks.Pad.macros.pump_amt`
+    /// or `macros.energy`).
+    pub direct_macro: String,
+    /// Root controlling macro: equals `direct_macro` unless a project macro chains into
+    /// `direct_macro.value`, in which case this is `macros.<project_macro>`.
+    pub controlled_by: String,
+    /// Ownership chain from root controlling macro to direct macro (`[root]` or
+    /// `[project_macro, track_or_bus_macro]`).
+    pub chain: Vec<String>,
+    /// Number of OTHER distinct targets sharing `controlled_by` (excluding `target` itself).
+    pub other_targets: usize,
+    /// Number of OTHER targets bound directly to `direct_macro` (excluding `target` itself).
+    pub direct_other_targets: usize,
+    /// Compiled post-macro effective `Param`.
+    pub effective_param: Param,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum EffectiveParamSource {
+    Authored,
+    Default,
+    Macro,
+}
+
+/// Effective value inspection result for a dot-path on a `ProjectV2`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct EffectiveTarget {
+    /// Canonical resolved target path.
+    pub canonical_path: String,
+    /// How the effective value was determined (`authored` | `default` | `macro`).
+    pub source: EffectiveParamSource,
+    /// Authored JSON value before macro resolution (`None` if omitted and using schema default).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authored: Option<serde_json::Value>,
+    /// Effective compiled JSON value after `fx_chains`, `subgraphs`, defaults, and `macros`.
+    pub effective: serde_json::Value,
+    /// Compiled `Param` when the effective value represents an automatable `Param`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_param: Option<Param>,
+    /// Macro ownership metadata when `source == EffectiveParamSource::Macro`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub macro_ownership: Option<MacroOwnershipEntry>,
+    /// Evaluated scalar value at the requested `beat` (when `beat` is provided and evaluable).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value_at_beat: Option<f64>,
+}
+
+/// Single-source-of-truth macro ownership & effective parameter resolver produced directly from
+/// `validate.rs`'s macro expansion pipeline (no duplicate path resolver needed in CLI).
+#[derive(Debug, Clone, Default)]
+pub struct MacroOwnershipMap {
+    /// Canonical target path -> ownership entry.
+    pub entries: BTreeMap<String, MacroOwnershipEntry>,
+    /// Controlling macro key -> sorted canonical targets owned by that macro.
+    pub macro_targets: BTreeMap<String, Vec<String>>,
+    post_tracks: BTreeMap<String, serde_json::Value>,
+    post_buses: BTreeMap<String, serde_json::Value>,
+    post_master: serde_json::Value,
+    post_project_macros: BTreeMap<String, serde_json::Value>,
+    post_project_top: serde_json::Value,
+    fx_chains: BTreeMap<String, FxChainSpec>,
+    authored_fx: BTreeMap<String, Vec<FxSpec>>,
+}
+
+/// Constructs a `TempoMap` directly from a `ProjectV2` without compiling audio assets.
+pub fn tempo_map_from_project_v2(project: &ProjectV2) -> Result<TempoMap, SchemaError> {
+    let time_sig = TimeSig {
+        num: project.time_sig[0],
+        den: project.time_sig[1],
+    };
+    TempoMap::from_points(project.bpm, &project.tempo_map, time_sig)
+}
+
+/// Evaluates a `Param` at musical `beat` using `tempo_map` when static/curve/LFO-evaluable.
+/// Returns `None` if `beat` is invalid or an `LfoRate::Hz` LFO is evaluated without a `TempoMap`.
+pub fn eval_param_at_beat(param: &Param, beat: f64, tempo_map: Option<&TempoMap>) -> Option<f64> {
+    if !beat.is_finite() || beat < 0.0 {
+        return None;
+    }
+    let needs_seconds = match param {
+        Param::LfoOnly(spec) => matches!(spec.lfo.rate, LfoRate::Hz { .. }),
+        Param::Curve(c) => c
+            .lfo
+            .as_ref()
+            .is_some_and(|l| matches!(l.rate, LfoRate::Hz { .. })),
+        Param::Scalar(_) | Param::LegacyPoints(_) => false,
+    };
+    if needs_seconds && tempo_map.is_none() {
+        return None;
+    }
+    let seconds = tempo_map.map_or(0.0, |tm| tm.beat_to_seconds(beat));
+    let val = param.eval_at(beat, seconds, (-1e12, 1e12));
+    val.is_finite().then_some(val)
+}
+
+fn default_wet_for_fx_type(fx_type: &str) -> f64 {
+    match fx_type {
+        "delay" | "room" => 0.18,
+        _ => 1.0,
+    }
+}
+
+type ExpandedWorkingSpecs = (
+    BTreeMap<String, TrackSpec>,
+    BTreeMap<String, BusSpec>,
+    MasterSpec,
+);
+
+fn expand_v2_working_specs(p: &ProjectV2) -> Result<ExpandedWorkingSpecs, SchemaError> {
+    let mut work_tracks: BTreeMap<String, TrackSpec> = BTreeMap::new();
+    for (name, t) in &p.tracks {
+        let mut wt = t.clone();
+        let mut chain_stack = Vec::new();
+        wt.fx = expand_fx_list(name, &wt.fx, &p.fx_chains, &mut chain_stack)?;
+        if let Some(m) = &wt.modular {
+            wt.modular = Some(expand_modular_subgraphs(name, m, &p.subgraphs)?);
+        }
+        if let Some(dr) = &mut wt.drum_rack {
+            for (idx, pad) in dr.pads.iter_mut().enumerate() {
+                let pad_label = match &pad.name {
+                    Some(pname) => format!("{name}.drum_rack[{pname}]"),
+                    None => format!("{name}.drum_rack[{idx}]"),
+                };
+                pad.modular = expand_modular_subgraphs(&pad_label, &pad.modular, &p.subgraphs)?;
+            }
+        }
+        work_tracks.insert(name.clone(), wt);
+    }
+
+    let mut work_buses: BTreeMap<String, BusSpec> = BTreeMap::new();
+    for (name, b) in &p.buses {
+        let mut wb = b.clone();
+        let mut chain_stack = Vec::new();
+        wb.fx = expand_fx_list(name, &wb.fx, &p.fx_chains, &mut chain_stack)?;
+        work_buses.insert(name.clone(), wb);
+    }
+
+    let mut work_master: MasterSpec = p.master.clone();
+    {
+        let mut chain_stack = Vec::new();
+        work_master.fx = expand_fx_list("master", &work_master.fx, &p.fx_chains, &mut chain_stack)?;
+    }
+
+    Ok((work_tracks, work_buses, work_master))
+}
+
+/// Resolves single-source-of-truth macro ownership and effective parameters directly from a
+/// `ProjectV2` (reusing `validate.rs`'s exact `subgraphs`, `fx_chains`, and macro resolution
+/// pipeline without requiring external audio assets on disk).
+pub fn resolve_macro_ownership(project: &ProjectV2) -> Result<MacroOwnershipMap, SchemaError> {
+    validate_subgraphs(&project.subgraphs)?;
+    validate_fx_chains(&project.fx_chains)?;
+    let (mut work_tracks, mut work_buses, mut work_master) = expand_v2_working_specs(project)?;
+    let (_, ownership) = resolve_v2_macros_with_ownership(
+        &project.macros,
+        &mut work_tracks,
+        &mut work_buses,
+        &mut work_master,
+        &project.fx_chains,
+        project,
+        true,
+    )?;
+    Ok(ownership)
+}
+
+fn expand_fx_chain_param_targets(
+    fx_list: &[FxSpec],
+    fx_chains: &BTreeMap<String, FxChainSpec>,
+    slot_seg: &str,
+    param_name: &str,
+    depth: usize,
+) -> Vec<String> {
+    if depth > MAX_FX_CHAIN_DEPTH {
+        return Vec::new();
+    }
+    let found = if let Ok(idx) = slot_seg.parse::<usize>() {
+        fx_list.get(idx).map(|fx| (idx, fx))
+    } else {
+        fx_list.iter().enumerate().find(|(i, fx)| {
+            fx_spec_id(fx) == Some(slot_seg)
+                || (fx_spec_id(fx).is_none()
+                    && format!("{}_{i}", fx_spec_type_name(fx)) == slot_seg)
+        })
+    };
+    let Some((
+        idx,
+        FxSpec::FxChain {
+            id,
+            name,
+            wet,
+            bypass,
+            ..
+        },
+    )) = found
+    else {
+        return Vec::new();
+    };
+    let Some(chain) = fx_chains.get(name) else {
+        return Vec::new();
+    };
+    let Some(targets) = chain.params.get(param_name) else {
+        return Vec::new();
+    };
+
+    let inst_id = id.clone().unwrap_or_else(|| format!("fx_chain_{idx}"));
+    let is_full_wet = wet.as_ref().is_none_or(|w| w.is_constant_approx(1.0, 1e-9));
+    let prefix_wrap = !*bypass && !is_full_wet;
+
+    let raw_targets: Vec<&str> = match targets {
+        ParamTargets::Single(t) => vec![t.as_str()],
+        ParamTargets::Multiple(list) => list.iter().map(String::as_str).collect(),
+    };
+
+    let mut expanded = Vec::new();
+    for raw in raw_targets {
+        let segs: Vec<&str> = raw.split('.').collect();
+        if segs.len() < 2 {
+            continue;
+        }
+        // Check if target forwards into a nested fx_chain's `params.<alias>`
+        if segs.len() == 3 && segs[1] == "params" {
+            let nested =
+                expand_fx_chain_param_targets(&chain.fx, fx_chains, segs[0], segs[2], depth + 1);
+            if !nested.is_empty() {
+                for n in nested {
+                    let tail = if prefix_wrap {
+                        format!("{inst_id}.branches.chain.fx.{inst_id}__{n}")
+                    } else {
+                        format!("{inst_id}__{n}")
+                    };
+                    expanded.push(tail);
+                }
+                continue;
+            }
+        }
+        let inner_found = if let Ok(inner_idx) = segs[0].parse::<usize>() {
+            chain.fx.get(inner_idx).map(|fx| (inner_idx, fx))
+        } else {
+            chain.fx.iter().enumerate().find(|(i, fx)| {
+                fx_spec_id(fx) == Some(segs[0])
+                    || (fx_spec_id(fx).is_none()
+                        && format!("{}_{i}", fx_spec_type_name(fx)) == segs[0])
+            })
+        };
+        let inner_id = match inner_found {
+            Some((inner_idx, inner_fx)) => fx_spec_id(inner_fx)
+                .map(ToOwned::to_owned)
+                .unwrap_or_else(|| format!("{}_{inner_idx}", fx_spec_type_name(inner_fx))),
+            None => segs[0].to_owned(),
+        };
+        let rest = segs[1..].join(".");
+        let tail = if prefix_wrap {
+            format!("{inst_id}.branches.chain.fx.{inst_id}__{inner_id}.{rest}")
+        } else {
+            format!("{inst_id}__{inner_id}.{rest}")
+        };
+        expanded.push(tail);
+    }
+    expanded
+}
+
+/// Traverses a serialized Track/Bus/Master JSON object along `subpath`, returning
+/// `(canonical_subpath, value, enclosing_fx_type)`. Mirrors `splice_json_path` exactly.
+fn traverse_entity_json<'a>(
+    root: &'a serde_json::Value,
+    subpath: &str,
+) -> Option<(String, &'a serde_json::Value, Option<&'a str>)> {
+    let segs: Vec<&str> = subpath.split('.').collect();
+    if segs.is_empty() || segs.iter().any(|s| s.is_empty()) {
+        return None;
+    }
+
+    // Special-case `sends.<bus>` and `sends.<bus>.gain`
+    if segs[0] == "sends" && (segs.len() == 2 || (segs.len() == 3 && segs[2] == "gain")) {
+        let sends_obj = root.get("sends")?.as_object()?;
+        let bus_name = segs[1];
+        let entry = sends_obj.get(bus_name)?;
+        let val = if let Some(detail) = entry.as_object()
+            && let Some(g) = detail.get("gain")
+        {
+            g
+        } else {
+            entry
+        };
+        return Some((format!("sends.{bus_name}.gain"), val, None));
+    }
+
+    // Special-case `clap.params.<param_name>`
+    if segs[0] == "clap" && segs.get(1) == Some(&"params") && segs.len() >= 3 {
+        let param_key = segs[2..].join(".");
+        let val = root.get("clap")?.get("params")?.get(&param_key)?;
+        return Some((format!("clap.params.{param_key}"), val, None));
+    }
+
+    let mut cur = root;
+    let mut canon_parts: Vec<String> = Vec::with_capacity(segs.len());
+    let mut enclosing_fx_type: Option<&'a str> = None;
+    let mut i = 0usize;
+
+    while i < segs.len() {
+        let seg = segs[i];
+        let is_last = i + 1 == segs.len();
+
+        if seg == "fx" && !is_last {
+            let arr = cur.get("fx")?.as_array()?;
+            let (idx, resolved) = resolve_fx_array_index(arr, segs[i + 1])?;
+            cur = &arr[idx];
+            enclosing_fx_type = cur.get("type").and_then(serde_json::Value::as_str);
+            canon_parts.push("fx".to_string());
+            canon_parts.push(resolved);
+            i += 2;
+            continue;
+        }
+
+        if seg == "branches" && !is_last {
+            let arr = cur.get("branches")?.as_array()?;
+            let (idx, resolved) = resolve_branch_array_index(arr, segs[i + 1])?;
+            cur = &arr[idx];
+            enclosing_fx_type = None;
+            canon_parts.push("branches".to_string());
+            canon_parts.push(resolved);
+            i += 2;
+            continue;
+        }
+
+        if seg == "pads" && !is_last {
+            let arr = cur.get("pads")?.as_array()?;
+            let (idx, resolved) = resolve_pad_array_index(arr, segs[i + 1])?;
+            cur = &arr[idx];
+            enclosing_fx_type = None;
+            canon_parts.push("pads".to_string());
+            canon_parts.push(resolved);
+            i += 2;
+            continue;
+        }
+
+        if seg == "params"
+            && !is_last
+            && matches!(
+                cur.get("type").and_then(serde_json::Value::as_str),
+                Some("clap" | "fx_chain")
+            )
+        {
+            let param_key = segs[i + 1..].join(".");
+            let val = cur.get("params")?.get(&param_key)?;
+            canon_parts.push("params".to_string());
+            canon_parts.push(param_key);
+            return Some((canon_parts.join("."), val, enclosing_fx_type));
+        }
+
+        match cur {
+            serde_json::Value::Object(map) => {
+                cur = map.get(seg)?;
+                canon_parts.push(seg.to_string());
+            }
+            serde_json::Value::Array(arr) => {
+                let idx: usize = seg.parse().ok()?;
+                cur = arr.get(idx)?;
+                canon_parts.push(idx.to_string());
+            }
+            _ => return None,
+        }
+        i += 1;
+    }
+
+    Some((canon_parts.join("."), cur, enclosing_fx_type))
+}
+
+/// Reads an authored JSON value along `raw_path` from the raw pre-deserialization document,
+/// returning `None` if the field was omitted.
+fn read_authored_json_value(root: &serde_json::Value, raw_path: &str) -> Option<serde_json::Value> {
+    if let Some(rest) = raw_path.strip_prefix("tracks.") {
+        let (tid, subpath) = rest.split_once('.')?;
+        let track_obj = root.get("tracks")?.get(tid)?;
+        let (_, val, _) = traverse_entity_json(track_obj, subpath)?;
+        return Some(val.clone());
+    }
+    if let Some(rest) = raw_path.strip_prefix("buses.") {
+        let (bid, subpath) = rest.split_once('.')?;
+        let bus_obj = root.get("buses")?.get(bid)?;
+        let (_, val, _) = traverse_entity_json(bus_obj, subpath)?;
+        return Some(val.clone());
+    }
+    if let Some(subpath) = raw_path.strip_prefix("master.") {
+        let master_obj = root.get("master")?;
+        let (_, val, _) = traverse_entity_json(master_obj, subpath)?;
+        return Some(val.clone());
+    }
+    let mut cur = root;
+    for seg in raw_path.split('.') {
+        match cur {
+            serde_json::Value::Object(map) => cur = map.get(seg)?,
+            serde_json::Value::Array(arr) => {
+                let idx: usize = seg.parse().ok()?;
+                cur = arr.get(idx)?;
+            }
+            _ => return None,
+        }
+    }
+    Some(cur.clone())
+}
+
+impl MacroOwnershipMap {
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Canonicalizes an authored dot-path (resolving numeric FX/branch/pad indices, `sends.<bus>`
+    /// shorthand, and `fx.<chain_inst>.params.<alias>` overrides) into canonical target path(s).
+    pub fn canonicalize_path(&self, raw_path: &str) -> Vec<String> {
+        if self.entries.contains_key(raw_path) {
+            return vec![raw_path.to_owned()];
+        }
+
+        let (owner_prefix, entity_val, subpath) = if let Some(rest) =
+            raw_path.strip_prefix("tracks.")
+            && let Some((tid, sub)) = rest.split_once('.')
+        {
+            (format!("tracks.{tid}"), self.post_tracks.get(tid), sub)
+        } else if let Some(rest) = raw_path.strip_prefix("buses.")
+            && let Some((bid, sub)) = rest.split_once('.')
+        {
+            (format!("buses.{bid}"), self.post_buses.get(bid), sub)
+        } else if let Some(sub) = raw_path.strip_prefix("master.") {
+            ("master".to_string(), Some(&self.post_master), sub)
+        } else {
+            return vec![raw_path.to_owned()];
+        };
+
+        // Check `fx.<chain_inst>.params.<alias>` against authored `fx_chains`
+        let sub_segs: Vec<&str> = subpath.split('.').collect();
+        if sub_segs.len() == 4
+            && sub_segs[0] == "fx"
+            && sub_segs[2] == "params"
+            && let Some(authored_list) = self.authored_fx.get(&owner_prefix)
+        {
+            let expanded = expand_fx_chain_param_targets(
+                authored_list,
+                &self.fx_chains,
+                sub_segs[1],
+                sub_segs[3],
+                0,
+            );
+            if !expanded.is_empty() {
+                let mut out = Vec::with_capacity(expanded.len());
+                for tail in expanded {
+                    let expanded_sub = format!("fx.{tail}");
+                    if let Some(ev) = entity_val
+                        && let Some((canon_sub, _, _)) = traverse_entity_json(ev, &expanded_sub)
+                    {
+                        out.push(format!("{owner_prefix}.{canon_sub}"));
+                    } else {
+                        out.push(format!("{owner_prefix}.{expanded_sub}"));
+                    }
+                }
+                return out;
+            }
+        }
+
+        if let Some(ev) = entity_val
+            && let Some((canon_sub, _, _)) = traverse_entity_json(ev, subpath)
+        {
+            return vec![format!("{owner_prefix}.{canon_sub}")];
+        }
+
+        vec![raw_path.to_owned()]
+    }
+
+    /// Looks up macro ownership for an authored or canonical target path.
+    pub fn lookup(&self, raw_path: &str) -> Option<&MacroOwnershipEntry> {
+        for canon in self.canonicalize_path(raw_path) {
+            if let Some(entry) = self.entries.get(&canon) {
+                return Some(entry);
+            }
+        }
+        None
+    }
+
+    /// Looks up ALL macro ownership entries hit by `raw_path` (supports multi-target `fx_chain`
+    /// parameter aliases that fan out to multiple FX slots).
+    pub fn lookup_all(&self, raw_path: &str) -> Vec<&MacroOwnershipEntry> {
+        let mut out = Vec::new();
+        let mut seen = BTreeSet::new();
+        for canon in self.canonicalize_path(raw_path) {
+            if seen.insert(canon.clone())
+                && let Some(entry) = self.entries.get(&canon)
+            {
+                out.push(entry);
+            }
+        }
+        out
+    }
+
+    /// Resolves the effective compiled value, source (`authored` | `default` | `macro`), macro
+    /// ownership metadata, and optional evaluation at `beat` for any dot-path on a `ProjectV2`.
+    /// Distinguishes omitted defaults from genuinely invalid paths (returning `UNKNOWN_PATH`).
+    pub fn resolve_effective(
+        &self,
+        authored_root: &serde_json::Value,
+        raw_path: &str,
+        tempo_map: Option<&TempoMap>,
+        beat: Option<f64>,
+    ) -> Result<EffectiveTarget, SchemaError> {
+        let authored = read_authored_json_value(authored_root, raw_path);
+        let candidates = self.canonicalize_path(raw_path);
+        let primary_canon = candidates
+            .first()
+            .cloned()
+            .unwrap_or_else(|| raw_path.to_owned());
+
+        // Resolve value from post-macro, post-default project representation
+        let (canonical_path, mut effective_val, enclosing_fx_type) = if let Some(rest) =
+            primary_canon.strip_prefix("tracks.")
+        {
+            let (tid, sub) = rest.split_once('.').ok_or_else(|| {
+                SchemaError::validation(format!("UNKNOWN_PATH: invalid path {raw_path:?}"))
+            })?;
+            let entity = self.post_tracks.get(tid).ok_or_else(|| {
+                SchemaError::validation(format!(
+                    "UNKNOWN_PATH: unknown track {tid:?} in {raw_path:?}"
+                ))
+            })?;
+            let (csub, val, fx_ty) = traverse_entity_json(entity, sub).ok_or_else(|| {
+                SchemaError::validation(format!("UNKNOWN_PATH: path {raw_path:?} not found"))
+            })?;
+            (format!("tracks.{tid}.{csub}"), val.clone(), fx_ty)
+        } else if let Some(rest) = primary_canon.strip_prefix("buses.") {
+            let (bid, sub) = rest.split_once('.').ok_or_else(|| {
+                SchemaError::validation(format!("UNKNOWN_PATH: invalid path {raw_path:?}"))
+            })?;
+            let entity = self.post_buses.get(bid).ok_or_else(|| {
+                SchemaError::validation(format!(
+                    "UNKNOWN_PATH: unknown bus {bid:?} in {raw_path:?}"
+                ))
+            })?;
+            let (csub, val, fx_ty) = traverse_entity_json(entity, sub).ok_or_else(|| {
+                SchemaError::validation(format!("UNKNOWN_PATH: path {raw_path:?} not found"))
+            })?;
+            (format!("buses.{bid}.{csub}"), val.clone(), fx_ty)
+        } else if let Some(sub) = primary_canon.strip_prefix("master.") {
+            let (csub, val, fx_ty) =
+                traverse_entity_json(&self.post_master, sub).ok_or_else(|| {
+                    SchemaError::validation(format!("UNKNOWN_PATH: path {raw_path:?} not found"))
+                })?;
+            (format!("master.{csub}"), val.clone(), fx_ty)
+        } else if let Some(rest) = primary_canon.strip_prefix("macros.") {
+            let mut parts = rest.split('.');
+            let mname = parts.next().unwrap_or("");
+            let mval = self.post_project_macros.get(mname).ok_or_else(|| {
+                SchemaError::validation(format!(
+                    "UNKNOWN_PATH: unknown project macro {mname:?} in {raw_path:?}"
+                ))
+            })?;
+            let mut cur = mval;
+            for seg in parts {
+                cur = match cur {
+                    serde_json::Value::Object(map) => map.get(seg),
+                    serde_json::Value::Array(arr) => {
+                        seg.parse::<usize>().ok().and_then(|idx| arr.get(idx))
+                    }
+                    _ => None,
+                }
+                .ok_or_else(|| {
+                    SchemaError::validation(format!("UNKNOWN_PATH: path {raw_path:?} not found"))
+                })?;
+            }
+            (primary_canon.clone(), cur.clone(), None)
+        } else {
+            let mut cur = &self.post_project_top;
+            for seg in primary_canon.split('.') {
+                cur = match cur {
+                    serde_json::Value::Object(map) => map.get(seg),
+                    serde_json::Value::Array(arr) => {
+                        seg.parse::<usize>().ok().and_then(|idx| arr.get(idx))
+                    }
+                    _ => None,
+                }
+                .ok_or_else(|| {
+                    SchemaError::validation(format!("UNKNOWN_PATH: path {raw_path:?} not found"))
+                })?;
+            }
+            (primary_canon.clone(), cur.clone(), None)
+        };
+
+        // Fill lowered default for omitted `fx.*.wet` (`Option<Param>` serializes as `null`)
+        if effective_val.is_null()
+            && canonical_path.ends_with(".wet")
+            && let Some(fx_ty) = enclosing_fx_type
+        {
+            effective_val = serde_json::json!(default_wet_for_fx_type(fx_ty));
+        }
+
+        let macro_ownership = self.entries.get(&canonical_path).cloned();
+        let (source, effective_param) = if let Some(entry) = &macro_ownership {
+            effective_val = serde_json::to_value(&entry.effective_param).unwrap_or(effective_val);
+            (
+                EffectiveParamSource::Macro,
+                Some(entry.effective_param.clone()),
+            )
+        } else {
+            let src = if authored.is_some() {
+                EffectiveParamSource::Authored
+            } else {
+                EffectiveParamSource::Default
+            };
+            let parsed_param = serde_json::from_value::<Param>(effective_val.clone()).ok();
+            (src, parsed_param)
+        };
+
+        let value_at_beat = match (beat, &effective_param) {
+            (Some(b), Some(p)) => eval_param_at_beat(p, b, tempo_map),
+            _ => None,
+        };
+
+        Ok(EffectiveTarget {
+            canonical_path,
+            source,
+            authored,
+            effective: effective_val,
+            effective_param,
+            macro_ownership,
+            value_at_beat,
+        })
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_v2_macros_with_ownership(
     project_macros_in: &BTreeMap<String, MacroSpec>,
     work_tracks: &mut BTreeMap<String, TrackSpec>,
     work_buses: &mut BTreeMap<String, BusSpec>,
     work_master: &mut MasterSpec,
-) -> Result<ResolvedMacroMaps, SchemaError> {
+    fx_chains: &BTreeMap<String, FxChainSpec>,
+    authored_project: &ProjectV2,
+    build_ownership: bool,
+) -> Result<(ResolvedMacroMaps, MacroOwnershipMap), SchemaError> {
     let mut track_native: BTreeMap<String, BTreeMap<String, MacroSpec>> = BTreeMap::new();
     let mut bus_native: BTreeMap<String, BTreeMap<String, MacroSpec>> = BTreeMap::new();
 
@@ -6158,231 +6769,439 @@ fn resolve_v2_macros(
         }
     }
 
-    if project_macros_in.is_empty() && track_native.is_empty() && bus_native.is_empty() {
-        return Ok((BTreeMap::new(), BTreeMap::new(), BTreeMap::new()));
-    }
-
     let mut written_targets: BTreeSet<String> = BTreeSet::new();
-    let mut record_write = |canon_path: String, ctx: &str| -> Result<(), SchemaError> {
+    let mut raw_records: Vec<(String, String, Param, bool)> = Vec::new();
+    let mut macro_chain_parent: BTreeMap<String, String> = BTreeMap::new();
+
+    let mut record_write = |canon_path: String,
+                            direct_macro: String,
+                            mapped: Param,
+                            is_macro_value_link: bool,
+                            ctx: &str|
+     -> Result<(), SchemaError> {
         if !written_targets.insert(canon_path.clone()) {
             return Err(SchemaError::validation(format!(
                 "MACRO_TARGET_CONFLICT: multiple macro bindings target {canon_path:?} ({ctx})"
             )));
         }
-        Ok(())
-    };
-
-    // Pass 1: Resolve 1-level project macro bindings targeting `tracks.<t>.macros.<m>.value`
-    // or `buses.<b>.macros.<m>.value` first.
-    let mut remaining_project_bindings: Vec<(String, Param, MacroBindingSpec)> = Vec::new();
-    for (mname, spec) in project_macros_in {
-        for b in &spec.bindings {
-            let parts: Vec<&str> = b.target.split('.').collect();
-            if parts.len() == 5
-                && parts[0] == "tracks"
-                && parts[2] == "macros"
-                && parts[4] == "value"
-            {
-                let tid = parts[1];
-                let tm = parts[3];
-                let ctx = format!("project.macros.{mname} -> {}", b.target);
-                let target_spec = track_native
-                    .get_mut(tid)
-                    .and_then(|m| m.get_mut(tm))
-                    .ok_or_else(|| {
-                        SchemaError::validation(format!(
-                            "{ctx}: unknown track native macro tracks.{tid}.macros.{tm}"
-                        ))
-                    })?;
-                record_write(format!("tracks.{tid}.macros.{tm}.value"), &ctx)?;
-                let mapped = map_macro_param(&spec.value, b, &ctx)?;
-                mapped.validate(0.0, 1.0, &ctx)?;
-                target_spec.value = mapped;
-            } else if parts.len() == 5
-                && parts[0] == "buses"
-                && parts[2] == "macros"
-                && parts[4] == "value"
-            {
-                let bid = parts[1];
-                let bm = parts[3];
-                let ctx = format!("project.macros.{mname} -> {}", b.target);
-                let target_spec = bus_native
-                    .get_mut(bid)
-                    .and_then(|m| m.get_mut(bm))
-                    .ok_or_else(|| {
-                        SchemaError::validation(format!(
-                            "{ctx}: unknown bus native macro buses.{bid}.macros.{bm}"
-                        ))
-                    })?;
-                record_write(format!("buses.{bid}.macros.{bm}.value"), &ctx)?;
-                let mapped = map_macro_param(&spec.value, b, &ctx)?;
-                mapped.validate(0.0, 1.0, &ctx)?;
-                target_spec.value = mapped;
-            } else {
-                remaining_project_bindings.push((mname.clone(), spec.value.clone(), b.clone()));
-            }
-        }
-    }
-
-    // Serialize working targets lazily into JSON values for uniform path splicing
-    let mut track_json: BTreeMap<String, serde_json::Value> = BTreeMap::new();
-    let mut bus_json: BTreeMap<String, serde_json::Value> = BTreeMap::new();
-    let mut master_json: Option<serde_json::Value> = None;
-
-    let ensure_track_json = |tid: &str,
-                             work_tracks: &BTreeMap<String, TrackSpec>,
-                             track_json: &mut BTreeMap<String, serde_json::Value>,
-                             ctx: &str|
-     -> Result<(), SchemaError> {
-        if !track_json.contains_key(tid) {
-            let t = work_tracks
-                .get(tid)
-                .ok_or_else(|| SchemaError::validation(format!("{ctx}: unknown track {tid:?}")))?;
-            let val = serde_json::to_value(t)
-                .map_err(|e| SchemaError::validation(format!("{ctx}: serialize error: {e}")))?;
-            track_json.insert(tid.to_string(), val);
+        if build_ownership {
+            raw_records.push((canon_path, direct_macro, mapped, is_macro_value_link));
         }
         Ok(())
     };
 
-    let ensure_bus_json = |bid: &str,
-                           work_buses: &BTreeMap<String, BusSpec>,
-                           bus_json: &mut BTreeMap<String, serde_json::Value>,
-                           ctx: &str|
-     -> Result<(), SchemaError> {
-        if !bus_json.contains_key(bid) {
-            let b = work_buses
-                .get(bid)
-                .ok_or_else(|| SchemaError::validation(format!("{ctx}: unknown bus {bid:?}")))?;
-            let val = serde_json::to_value(b)
-                .map_err(|e| SchemaError::validation(format!("{ctx}: serialize error: {e}")))?;
-            bus_json.insert(bid.to_string(), val);
-        }
-        Ok(())
-    };
-
-    // Pass 2A: Remaining project-level macro bindings
-    for (mname, val, b) in &remaining_project_bindings {
-        let ctx = format!("project.macros.{mname} -> {}", b.target);
-        let mapped = map_macro_param(val, b, &ctx)?;
-        let mapped_val = serde_json::to_value(&mapped)
-            .map_err(|e| SchemaError::validation(format!("{ctx}: param serialize error: {e}")))?;
-
-        if let Some(rest) = b.target.strip_prefix("tracks.") {
-            let (tid, subpath) = rest.split_once('.').ok_or_else(|| {
-                SchemaError::validation(format!("{ctx}: invalid track target {:?}", b.target))
-            })?;
-            ensure_track_json(tid, work_tracks, &mut track_json, &ctx)?;
-            let canon_sub = splice_json_path(
-                track_json.get_mut(tid).unwrap(),
-                subpath,
-                mapped_val,
-                false,
-                &ctx,
-            )?;
-            record_write(format!("tracks.{tid}.{canon_sub}"), &ctx)?;
-        } else if let Some(rest) = b.target.strip_prefix("buses.") {
-            let (bid, subpath) = rest.split_once('.').ok_or_else(|| {
-                SchemaError::validation(format!("{ctx}: invalid bus target {:?}", b.target))
-            })?;
-            ensure_bus_json(bid, work_buses, &mut bus_json, &ctx)?;
-            let canon_sub = splice_json_path(
-                bus_json.get_mut(bid).unwrap(),
-                subpath,
-                mapped_val,
-                false,
-                &ctx,
-            )?;
-            record_write(format!("buses.{bid}.{canon_sub}"), &ctx)?;
-        } else if let Some(subpath) = b.target.strip_prefix("master.") {
-            if master_json.is_none() {
-                master_json = Some(serde_json::to_value(&*work_master).map_err(|e| {
-                    SchemaError::validation(format!("{ctx}: serialize master error: {e}"))
-                })?);
-            }
-            let canon_sub = splice_json_path(
-                master_json.as_mut().unwrap(),
-                subpath,
-                mapped_val,
-                false,
-                &ctx,
-            )?;
-            record_write(format!("master.{canon_sub}"), &ctx)?;
-        } else {
-            return Err(SchemaError::validation(format!(
-                "{ctx}: project macro target must start with `tracks.`, `buses.`, or `master.`"
-            )));
-        }
-    }
-
-    // Pass 2B: Track-scoped native macros
-    for (tid, tmap) in &track_native {
-        for (mname, spec) in tmap {
+    if !(project_macros_in.is_empty() && track_native.is_empty() && bus_native.is_empty()) {
+        // Pass 1: Resolve 1-level project macro bindings targeting `tracks.<t>.macros.<m>.value`
+        // or `buses.<b>.macros.<m>.value` first.
+        let mut remaining_project_bindings: Vec<(String, Param, MacroBindingSpec)> = Vec::new();
+        for (mname, spec) in project_macros_in {
+            let proj_key = format!("macros.{mname}");
             for b in &spec.bindings {
-                let ctx = format!("tracks.{tid}.macros.{mname} -> {}", b.target);
-                let mapped = map_macro_param(&spec.value, b, &ctx)?;
-                let mapped_val = serde_json::to_value(&mapped).map_err(|e| {
-                    SchemaError::validation(format!("{ctx}: param serialize error: {e}"))
+                let parts: Vec<&str> = b.target.split('.').collect();
+                if parts.len() == 5
+                    && parts[0] == "tracks"
+                    && parts[2] == "macros"
+                    && parts[4] == "value"
+                {
+                    let tid = parts[1];
+                    let tm = parts[3];
+                    let ctx = format!("project.macros.{mname} -> {}", b.target);
+                    let target_spec = track_native
+                        .get_mut(tid)
+                        .and_then(|m| m.get_mut(tm))
+                        .ok_or_else(|| {
+                            SchemaError::validation(format!(
+                                "{ctx}: unknown track native macro tracks.{tid}.macros.{tm}"
+                            ))
+                        })?;
+                    let mapped = map_macro_param(&spec.value, b, &ctx)?;
+                    mapped.validate(0.0, 1.0, &ctx)?;
+                    record_write(
+                        format!("tracks.{tid}.macros.{tm}.value"),
+                        proj_key.clone(),
+                        mapped.clone(),
+                        true,
+                        &ctx,
+                    )?;
+                    macro_chain_parent
+                        .insert(format!("tracks.{tid}.macros.{tm}"), proj_key.clone());
+                    target_spec.value = mapped;
+                } else if parts.len() == 5
+                    && parts[0] == "buses"
+                    && parts[2] == "macros"
+                    && parts[4] == "value"
+                {
+                    let bid = parts[1];
+                    let bm = parts[3];
+                    let ctx = format!("project.macros.{mname} -> {}", b.target);
+                    let target_spec = bus_native
+                        .get_mut(bid)
+                        .and_then(|m| m.get_mut(bm))
+                        .ok_or_else(|| {
+                            SchemaError::validation(format!(
+                                "{ctx}: unknown bus native macro buses.{bid}.macros.{bm}"
+                            ))
+                        })?;
+                    let mapped = map_macro_param(&spec.value, b, &ctx)?;
+                    mapped.validate(0.0, 1.0, &ctx)?;
+                    record_write(
+                        format!("buses.{bid}.macros.{bm}.value"),
+                        proj_key.clone(),
+                        mapped.clone(),
+                        true,
+                        &ctx,
+                    )?;
+                    macro_chain_parent.insert(format!("buses.{bid}.macros.{bm}"), proj_key.clone());
+                    target_spec.value = mapped;
+                } else {
+                    remaining_project_bindings.push((mname.clone(), spec.value.clone(), b.clone()));
+                }
+            }
+        }
+
+        // Serialize working targets lazily into JSON values for uniform path splicing
+        let mut track_json: BTreeMap<String, serde_json::Value> = BTreeMap::new();
+        let mut bus_json: BTreeMap<String, serde_json::Value> = BTreeMap::new();
+        let mut master_json: Option<serde_json::Value> = None;
+
+        let ensure_track_json = |tid: &str,
+                                 work_tracks: &BTreeMap<String, TrackSpec>,
+                                 track_json: &mut BTreeMap<String, serde_json::Value>,
+                                 ctx: &str|
+         -> Result<(), SchemaError> {
+            if !track_json.contains_key(tid) {
+                let t = work_tracks.get(tid).ok_or_else(|| {
+                    SchemaError::validation(format!("{ctx}: unknown track {tid:?}"))
+                })?;
+                let val = serde_json::to_value(t)
+                    .map_err(|e| SchemaError::validation(format!("{ctx}: serialize error: {e}")))?;
+                track_json.insert(tid.to_string(), val);
+            }
+            Ok(())
+        };
+
+        let ensure_bus_json = |bid: &str,
+                               work_buses: &BTreeMap<String, BusSpec>,
+                               bus_json: &mut BTreeMap<String, serde_json::Value>,
+                               ctx: &str|
+         -> Result<(), SchemaError> {
+            if !bus_json.contains_key(bid) {
+                let b = work_buses.get(bid).ok_or_else(|| {
+                    SchemaError::validation(format!("{ctx}: unknown bus {bid:?}"))
+                })?;
+                let val = serde_json::to_value(b)
+                    .map_err(|e| SchemaError::validation(format!("{ctx}: serialize error: {e}")))?;
+                bus_json.insert(bid.to_string(), val);
+            }
+            Ok(())
+        };
+
+        // Pass 2A: Remaining project-level macro bindings
+        for (mname, val, b) in &remaining_project_bindings {
+            let ctx = format!("project.macros.{mname} -> {}", b.target);
+            let proj_key = format!("macros.{mname}");
+            let mapped = map_macro_param(val, b, &ctx)?;
+            let mapped_val = serde_json::to_value(&mapped).map_err(|e| {
+                SchemaError::validation(format!("{ctx}: param serialize error: {e}"))
+            })?;
+
+            if let Some(rest) = b.target.strip_prefix("tracks.") {
+                let (tid, subpath) = rest.split_once('.').ok_or_else(|| {
+                    SchemaError::validation(format!("{ctx}: invalid track target {:?}", b.target))
                 })?;
                 ensure_track_json(tid, work_tracks, &mut track_json, &ctx)?;
                 let canon_sub = splice_json_path(
                     track_json.get_mut(tid).unwrap(),
-                    &b.target,
+                    subpath,
                     mapped_val,
                     false,
                     &ctx,
                 )?;
-                record_write(format!("tracks.{tid}.{canon_sub}"), &ctx)?;
-            }
-        }
-    }
-
-    // Pass 2C: Bus-scoped native macros
-    for (bid, bmap) in &bus_native {
-        for (mname, spec) in bmap {
-            for b in &spec.bindings {
-                let ctx = format!("buses.{bid}.macros.{mname} -> {}", b.target);
-                let mapped = map_macro_param(&spec.value, b, &ctx)?;
-                let mapped_val = serde_json::to_value(&mapped).map_err(|e| {
-                    SchemaError::validation(format!("{ctx}: param serialize error: {e}"))
+                record_write(
+                    format!("tracks.{tid}.{canon_sub}"),
+                    proj_key,
+                    mapped,
+                    false,
+                    &ctx,
+                )?;
+            } else if let Some(rest) = b.target.strip_prefix("buses.") {
+                let (bid, subpath) = rest.split_once('.').ok_or_else(|| {
+                    SchemaError::validation(format!("{ctx}: invalid bus target {:?}", b.target))
                 })?;
                 ensure_bus_json(bid, work_buses, &mut bus_json, &ctx)?;
                 let canon_sub = splice_json_path(
                     bus_json.get_mut(bid).unwrap(),
-                    &b.target,
+                    subpath,
                     mapped_val,
                     false,
                     &ctx,
                 )?;
-                record_write(format!("buses.{bid}.{canon_sub}"), &ctx)?;
+                record_write(
+                    format!("buses.{bid}.{canon_sub}"),
+                    proj_key,
+                    mapped,
+                    false,
+                    &ctx,
+                )?;
+            } else if let Some(subpath) = b.target.strip_prefix("master.") {
+                if master_json.is_none() {
+                    master_json = Some(serde_json::to_value(&*work_master).map_err(|e| {
+                        SchemaError::validation(format!("{ctx}: serialize master error: {e}"))
+                    })?);
+                }
+                let canon_sub = splice_json_path(
+                    master_json.as_mut().unwrap(),
+                    subpath,
+                    mapped_val,
+                    false,
+                    &ctx,
+                )?;
+                record_write(format!("master.{canon_sub}"), proj_key, mapped, false, &ctx)?;
+            } else {
+                return Err(SchemaError::validation(format!(
+                    "{ctx}: project macro target must start with `tracks.`, `buses.`, or `master.`"
+                )));
             }
+        }
+
+        // Pass 2B: Track-scoped native macros
+        for (tid, tmap) in &track_native {
+            for (mname, spec) in tmap {
+                let track_key = format!("tracks.{tid}.macros.{mname}");
+                for b in &spec.bindings {
+                    let ctx = format!("tracks.{tid}.macros.{mname} -> {}", b.target);
+                    let mapped = map_macro_param(&spec.value, b, &ctx)?;
+                    let mapped_val = serde_json::to_value(&mapped).map_err(|e| {
+                        SchemaError::validation(format!("{ctx}: param serialize error: {e}"))
+                    })?;
+                    ensure_track_json(tid, work_tracks, &mut track_json, &ctx)?;
+                    let canon_sub = splice_json_path(
+                        track_json.get_mut(tid).unwrap(),
+                        &b.target,
+                        mapped_val,
+                        false,
+                        &ctx,
+                    )?;
+                    record_write(
+                        format!("tracks.{tid}.{canon_sub}"),
+                        track_key.clone(),
+                        mapped,
+                        false,
+                        &ctx,
+                    )?;
+                }
+            }
+        }
+
+        // Pass 2C: Bus-scoped native macros
+        for (bid, bmap) in &bus_native {
+            for (mname, spec) in bmap {
+                let bus_key = format!("buses.{bid}.macros.{mname}");
+                for b in &spec.bindings {
+                    let ctx = format!("buses.{bid}.macros.{mname} -> {}", b.target);
+                    let mapped = map_macro_param(&spec.value, b, &ctx)?;
+                    let mapped_val = serde_json::to_value(&mapped).map_err(|e| {
+                        SchemaError::validation(format!("{ctx}: param serialize error: {e}"))
+                    })?;
+                    ensure_bus_json(bid, work_buses, &mut bus_json, &ctx)?;
+                    let canon_sub = splice_json_path(
+                        bus_json.get_mut(bid).unwrap(),
+                        &b.target,
+                        mapped_val,
+                        false,
+                        &ctx,
+                    )?;
+                    record_write(
+                        format!("buses.{bid}.{canon_sub}"),
+                        bus_key.clone(),
+                        mapped,
+                        false,
+                        &ctx,
+                    )?;
+                }
+            }
+        }
+
+        // Deserialize modified specs back into strongly-typed structs (catches invalid fields/types!)
+        for (tid, val) in track_json {
+            let updated: TrackSpec = serde_json::from_value(val).map_err(|e| {
+                SchemaError::validation(format!(
+                    "tracks.{tid}: macro binding produced invalid field or type: {e}"
+                ))
+            })?;
+            work_tracks.insert(tid, updated);
+        }
+        for (bid, val) in bus_json {
+            let updated: BusSpec = serde_json::from_value(val).map_err(|e| {
+                SchemaError::validation(format!(
+                    "buses.{bid}: macro binding produced invalid field or type: {e}"
+                ))
+            })?;
+            work_buses.insert(bid, updated);
+        }
+        if let Some(val) = master_json {
+            *work_master = serde_json::from_value(val).map_err(|e| {
+                SchemaError::validation(format!(
+                    "master: macro binding produced invalid field or type: {e}"
+                ))
+            })?;
         }
     }
 
-    // Deserialize modified specs back into strongly-typed structs (catches invalid fields/types!)
-    for (tid, val) in track_json {
-        let updated: TrackSpec = serde_json::from_value(val).map_err(|e| {
-            SchemaError::validation(format!(
-                "tracks.{tid}: macro binding produced invalid field or type: {e}"
-            ))
-        })?;
-        work_tracks.insert(tid, updated);
-    }
-    for (bid, val) in bus_json {
-        let updated: BusSpec = serde_json::from_value(val).map_err(|e| {
-            SchemaError::validation(format!(
-                "buses.{bid}: macro binding produced invalid field or type: {e}"
-            ))
-        })?;
-        work_buses.insert(bid, updated);
-    }
-    if let Some(val) = master_json {
-        *work_master = serde_json::from_value(val).map_err(|e| {
-            SchemaError::validation(format!(
-                "master: macro binding produced invalid field or type: {e}"
-            ))
-        })?;
-    }
+    let ownership = if build_ownership {
+        let mut direct_targets: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        let mut root_leaf_targets: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+
+        for (target, direct_macro, _, is_link) in &raw_records {
+            direct_targets
+                .entry(direct_macro.clone())
+                .or_default()
+                .insert(target.clone());
+            if !*is_link {
+                let root = macro_chain_parent
+                    .get(direct_macro)
+                    .cloned()
+                    .unwrap_or_else(|| direct_macro.clone());
+                root_leaf_targets
+                    .entry(root)
+                    .or_default()
+                    .insert(target.clone());
+            }
+        }
+
+        let mut entries: BTreeMap<String, MacroOwnershipEntry> = BTreeMap::new();
+        let mut macro_targets_sets: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+
+        for (target, direct_macro, effective_param, is_link) in raw_records {
+            let (controlled_by, chain, other_targets) = if is_link {
+                let direct_count = direct_targets.get(&direct_macro).map_or(0, BTreeSet::len);
+                (
+                    direct_macro.clone(),
+                    vec![direct_macro.clone()],
+                    direct_count.saturating_sub(1),
+                )
+            } else if let Some(parent) = macro_chain_parent.get(&direct_macro) {
+                let root_count = root_leaf_targets.get(parent).map_or(0, BTreeSet::len);
+                (
+                    parent.clone(),
+                    vec![parent.clone(), direct_macro.clone()],
+                    root_count.saturating_sub(1),
+                )
+            } else {
+                let root_count = root_leaf_targets
+                    .get(&direct_macro)
+                    .map_or(0, BTreeSet::len);
+                (
+                    direct_macro.clone(),
+                    vec![direct_macro.clone()],
+                    root_count.saturating_sub(1),
+                )
+            };
+            let direct_other_targets = direct_targets
+                .get(&direct_macro)
+                .map_or(0, BTreeSet::len)
+                .saturating_sub(1);
+
+            macro_targets_sets
+                .entry(controlled_by.clone())
+                .or_default()
+                .insert(target.clone());
+            if direct_macro != controlled_by {
+                macro_targets_sets
+                    .entry(direct_macro.clone())
+                    .or_default()
+                    .insert(target.clone());
+            }
+
+            entries.insert(
+                target.clone(),
+                MacroOwnershipEntry {
+                    target,
+                    direct_macro,
+                    controlled_by,
+                    chain,
+                    other_targets,
+                    direct_other_targets,
+                    effective_param,
+                },
+            );
+        }
+
+        let macro_targets = macro_targets_sets
+            .into_iter()
+            .map(|(k, v)| (k, v.into_iter().collect()))
+            .collect();
+
+        let mut post_tracks = BTreeMap::new();
+        for (tid, t) in work_tracks.iter() {
+            let mut val = serde_json::to_value(t).map_err(|e| {
+                SchemaError::validation(format!("tracks.{tid}: serialize error: {e}"))
+            })?;
+            // Sync chained track macro values into post_tracks snapshot
+            if let Some(tmap) = track_native.get(tid)
+                && let Some(mobj) = val
+                    .get_mut("macros")
+                    .and_then(serde_json::Value::as_object_mut)
+            {
+                for (mname, spec) in tmap {
+                    if let Ok(mval) = serde_json::to_value(spec) {
+                        mobj.insert(mname.clone(), mval);
+                    }
+                }
+            }
+            post_tracks.insert(tid.clone(), val);
+        }
+        let mut post_buses = BTreeMap::new();
+        for (bid, b) in work_buses.iter() {
+            let mut val = serde_json::to_value(b).map_err(|e| {
+                SchemaError::validation(format!("buses.{bid}: serialize error: {e}"))
+            })?;
+            if let Some(bmap) = bus_native.get(bid)
+                && let Some(mobj) = val
+                    .get_mut("macros")
+                    .and_then(serde_json::Value::as_object_mut)
+            {
+                for (mname, spec) in bmap {
+                    if let Ok(mval) = serde_json::to_value(spec) {
+                        mobj.insert(mname.clone(), mval);
+                    }
+                }
+            }
+            post_buses.insert(bid.clone(), val);
+        }
+        let post_master = serde_json::to_value(&*work_master)
+            .map_err(|e| SchemaError::validation(format!("master: serialize error: {e}")))?;
+        let mut post_project_macros = BTreeMap::new();
+        for (mname, spec) in project_macros_in {
+            if let Ok(v) = serde_json::to_value(spec) {
+                post_project_macros.insert(mname.clone(), v);
+            }
+        }
+        let post_project_top = serde_json::to_value(authored_project).unwrap_or_default();
+
+        let mut authored_fx = BTreeMap::new();
+        for (tid, t) in &authored_project.tracks {
+            authored_fx.insert(format!("tracks.{tid}"), t.fx.clone());
+        }
+        for (bid, b) in &authored_project.buses {
+            authored_fx.insert(format!("buses.{bid}"), b.fx.clone());
+        }
+        authored_fx.insert("master".to_string(), authored_project.master.fx.clone());
+
+        MacroOwnershipMap {
+            entries,
+            macro_targets,
+            post_tracks,
+            post_buses,
+            post_master,
+            post_project_macros,
+            post_project_top,
+            fx_chains: fx_chains.clone(),
+            authored_fx,
+        }
+    } else {
+        MacroOwnershipMap::default()
+    };
 
     let c_proj = project_macros_in
         .iter()
@@ -6435,7 +7254,7 @@ fn resolve_v2_macros(
         })
         .collect();
 
-    Ok((c_proj, c_tracks, c_buses))
+    Ok(((c_proj, c_tracks, c_buses), ownership))
 }
 
 // ---------------------------------------------------------------------------
@@ -7774,5 +8593,314 @@ mod tests {
         assert!((g_add.eval_at(0.0, 0.0, bounds) - (-6.0)).abs() < 1e-9);
         assert!((g_add.eval_at(0.5, 0.25, bounds) - 0.0).abs() < 1e-9);
         assert!((g_add.eval_at(1.5, 0.75, bounds) - (-12.0)).abs() < 1e-9);
+    }
+
+    #[test]
+    fn test_issue3_macro_ownership_single_shared_chained_and_effective_eval() {
+        let json = r#"{
+            "format": 2,
+            "bpm": 120,
+            "bars": 4,
+            "fx_chains": {
+                "warmth": {
+                    "params": {"drive": "sat.drive"},
+                    "fx": [{"id": "sat", "type": "saturate", "drive": 3.0}]
+                }
+            },
+            "macros": {
+                "energy": {
+                    "value": {"points": [{"beat": 0.0, "value": 0.0}, {"beat": 4.0, "value": 1.0}]},
+                    "bindings": [
+                        {"target": "tracks.Pad.macros.pump_amt.value", "min": 0.2, "max": 1.0},
+                        {"target": "buses.DrumBus.gain", "min": -6.0, "max": 0.0}
+                    ]
+                },
+                "wobble": {
+                    "value": {"lfo": {"shape": "sine", "rate": {"hz": 1.0}, "center": 0.5, "depth": 0.5}},
+                    "bindings": [
+                        {"target": "tracks.Lead.modular.nodes.flt.hz", "min": 400.0, "max": 1200.0}
+                    ]
+                }
+            },
+            "tracks": {
+                "Kick": {
+                    "stack": {"voices": [[0, 1, 0]], "harmonics": [1.0]},
+                    "notes": [[0, 0.25, 36, 1.0]],
+                    "output": "DrumBus"
+                },
+                "Pad": {
+                    "stack": {"voices": [[0, 0.5, 0]], "harmonics": [1.0]},
+                    "notes": [[0, 8, 60, 0.8]],
+                    "sends": {"Verb": -12.0},
+                    "fx": [
+                        {"id": "pump", "type": "duck", "key": "Kick", "depth": 6.0},
+                        {"id": "w", "type": "fx_chain", "name": "warmth", "params": {"drive": 4.0}}
+                    ],
+                    "macros": {
+                        "pump_amt": {
+                            "value": 0.5,
+                            "bindings": [
+                                {"target": "fx.pump.depth", "min": 2.0, "max": 12.0},
+                                {"target": "fx.w__sat.drive", "min": 1.0, "max": 9.0}
+                            ]
+                        },
+                        "solo_send": {
+                            "value": 0.5,
+                            "bindings": [
+                                {"target": "sends.Verb", "min": -20.0, "max": 0.0}
+                            ]
+                        }
+                    }
+                },
+                "Lead": {
+                    "notes": [[0, 8, 60, 0.8]],
+                    "modular": {
+                        "nodes": {
+                            "p": {"type": "pitch"},
+                            "o": {"type": "osc", "wave": "saw", "freq": "p"},
+                            "flt": {"type": "svf", "input": "o", "mode": "lp", "hz": 800.0}
+                        },
+                        "output": "flt"
+                    }
+                }
+            },
+            "buses": {
+                "DrumBus": {"output": "master"},
+                "Verb": {"output": "master"}
+            }
+        }"#;
+        let raw_val: serde_json::Value = serde_json::from_str(json).unwrap();
+        let ProjectDocument::V2(project) = parse_project(json).unwrap() else {
+            panic!("expected V2");
+        };
+        let tm = tempo_map_from_project_v2(&project).unwrap();
+        let map = resolve_macro_ownership(&project).unwrap();
+
+        // 1. Chained ownership on tracks.Pad.fx.pump.depth (direct & numeric index alias)
+        let e_pump = map.lookup("tracks.Pad.fx.pump.depth").expect("pump owned");
+        assert_eq!(e_pump.target, "tracks.Pad.fx.pump.depth");
+        assert_eq!(e_pump.direct_macro, "tracks.Pad.macros.pump_amt");
+        assert_eq!(e_pump.controlled_by, "macros.energy");
+        assert_eq!(
+            e_pump.chain,
+            vec!["macros.energy", "tracks.Pad.macros.pump_amt"]
+        );
+        assert_eq!(e_pump.direct_other_targets, 1); // fx.w__sat.drive
+        assert_eq!(e_pump.other_targets, 2); // fx.w__sat.drive + buses.DrumBus.gain
+        assert_eq!(map.lookup("tracks.Pad.fx.0.depth"), Some(e_pump));
+
+        // 2. fx_chain instance param override alias resolves through to expanded macro-owned slot
+        let e_chain_alias = map
+            .lookup("tracks.Pad.fx.w.params.drive")
+            .expect("fx_chain param alias resolves to macro-owned slot");
+        assert_eq!(e_chain_alias.target, "tracks.Pad.fx.w__sat.drive");
+        assert_eq!(e_chain_alias.controlled_by, "macros.energy");
+
+        // 3. Intermediate chained macro value target
+        let e_link = map
+            .lookup("tracks.Pad.macros.pump_amt.value")
+            .expect("chained macro value owned");
+        assert_eq!(e_link.controlled_by, "macros.energy");
+        assert_eq!(e_link.other_targets, 1); // buses.DrumBus.gain
+
+        // 4. Single unchained macro binding via sends shorthand
+        let e_send = map.lookup("tracks.Pad.sends.Verb").expect("send owned");
+        assert_eq!(e_send.target, "tracks.Pad.sends.Verb.gain");
+        assert_eq!(e_send.controlled_by, "tracks.Pad.macros.solo_send");
+        assert_eq!(e_send.other_targets, 0);
+        assert_eq!(map.lookup("tracks.Pad.sends.Verb.gain"), Some(e_send));
+
+        // 5. Effective target inspection: macro + beat evaluation, authored, default, and unknown path
+        // At beat 2.0 (energy=0.5 -> pump_amt=0.6 -> depth=2 + 0.6*10 = 8.0)
+        let eff_pump = map
+            .resolve_effective(&raw_val, "tracks.Pad.fx.pump.depth", Some(&tm), Some(2.0))
+            .unwrap();
+        assert_eq!(eff_pump.source, EffectiveParamSource::Macro);
+        assert_eq!(eff_pump.authored, Some(serde_json::json!(6.0)));
+        assert!((eff_pump.value_at_beat.unwrap() - 8.0).abs() < 1e-9);
+
+        // Hz LFO macro evaluated with TempoMap at beat 0.5 (0.25s at 120 BPM -> sine=+1 -> 1200 Hz)
+        let eff_lfo = map
+            .resolve_effective(
+                &raw_val,
+                "tracks.Lead.modular.nodes.flt.hz",
+                Some(&tm),
+                Some(0.5),
+            )
+            .unwrap();
+        assert_eq!(eff_lfo.source, EffectiveParamSource::Macro);
+        assert!((eff_lfo.value_at_beat.unwrap() - 1200.0).abs() < 1e-9);
+        // Without TempoMap, Hz LFO cannot evaluate beat->seconds and cleanly returns None
+        assert_eq!(
+            eval_param_at_beat(eff_lfo.effective_param.as_ref().unwrap(), 0.5, None),
+            None
+        );
+
+        // Omitted default: tracks.Pad.fx.pump.wet -> Default = 1.0, authored = None
+        let eff_wet = map
+            .resolve_effective(&raw_val, "tracks.Pad.fx.pump.wet", Some(&tm), Some(0.0))
+            .unwrap();
+        assert_eq!(eff_wet.source, EffectiveParamSource::Default);
+        assert_eq!(eff_wet.authored, None);
+        assert_eq!(eff_wet.effective, serde_json::json!(1.0));
+        assert_eq!(eff_wet.value_at_beat, Some(1.0));
+
+        // Omitted default: tracks.Kick.gain -> Default = 0.0
+        let eff_gain = map
+            .resolve_effective(&raw_val, "tracks.Kick.gain", Some(&tm), None)
+            .unwrap();
+        assert_eq!(eff_gain.source, EffectiveParamSource::Default);
+        assert_eq!(eff_gain.authored, None);
+        assert_eq!(eff_gain.effective, serde_json::json!(0.0));
+
+        // Authored non-macro field: tracks.Pad.fx.pump.key -> Authored = "Kick"
+        let eff_key = map
+            .resolve_effective(&raw_val, "tracks.Pad.fx.pump.key", Some(&tm), None)
+            .unwrap();
+        assert_eq!(eff_key.source, EffectiveParamSource::Authored);
+        assert_eq!(eff_key.authored, Some(serde_json::json!("Kick")));
+        assert_eq!(eff_key.effective, serde_json::json!("Kick"));
+
+        // Invalid path -> UNKNOWN_PATH error
+        let err = map
+            .resolve_effective(
+                &raw_val,
+                "tracks.Pad.fx.pump.nonexistent_field",
+                Some(&tm),
+                None,
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("UNKNOWN_PATH"), "got {err}");
+    }
+
+    #[test]
+    fn test_issue3_report_coverage_backward_compat_deserialization() {
+        use crate::report::{
+            AudioAnalysis, BandMetrics, BandsProfile, CacheReport, ChannelInventory, MaskingStatus,
+            PdcReport, PeakLocation, RenderCoverage, RenderMode, RenderRangeReport, RenderReport,
+        };
+
+        let band = BandMetrics {
+            hz_low: 20.0,
+            hz_high: 60.0,
+            rms_dbfs: -20.0,
+            relative_db: 0.0,
+            width: 0.0,
+            side_to_mid_db: -60.0,
+            correlation: Some(1.0),
+            mono_loss_db: Some(0.0),
+        };
+        let analysis = AudioAnalysis {
+            seconds: 2.0,
+            frames: 96_000,
+            peak_dbfs: -6.0,
+            true_peak_dbtp: -5.9,
+            lufs_i: Some(-14.0),
+            rms_dbfs: -15.0,
+            correlation: Some(1.0),
+            lufs_s_max: None,
+            lufs_s_min: None,
+            lufs_m_max: None,
+            lra_lu: None,
+            crest_db: 9.0,
+            plr_db: Some(8.1),
+            dc_offset_dbfs: -120.0,
+            spectral_centroid_hz: 500.0,
+            sub_mono_safe: true,
+            bands: BandsProfile {
+                sub: band.clone(),
+                bass: band.clone(),
+                low_mid: band.clone(),
+                mid: band.clone(),
+                hi_mid: band.clone(),
+                presence: band.clone(),
+                air: band,
+            },
+            peak_location: PeakLocation {
+                bar: Some(1),
+                beat: Some(0.0),
+                bar_beat: Some("1.1.00".into()),
+                frame: 0,
+                seconds: 0.0,
+                value_dbtp: -5.9,
+                top_contributors: Vec::new(),
+            },
+            per_bar: Vec::new(),
+            warnings: Vec::new(),
+        };
+        let report = RenderReport {
+            preview: true,
+            coverage: Some(RenderCoverage {
+                render_mode: RenderMode::Preview,
+                masking_status: MaskingStatus::SkippedInPreview,
+                stems_exported: false,
+                mix_per_bar: false,
+                channel_per_bar: false,
+                peak_attribution: false,
+                verbose_report: false,
+                bar_range: Some((1, 2)),
+                solo: None,
+                focused_channels: vec!["Lead".into()],
+                channel_inventory: ChannelInventory {
+                    tracks: vec!["Lead".into(), "Muted".into()],
+                    buses: vec!["BusA".into()],
+                    rendered_tracks: Vec::new(),
+                    rendered_buses: Vec::new(),
+                    muted_tracks: vec!["Muted".into()],
+                    muted_buses: Vec::new(),
+                    skipped_tracks: vec!["Lead".into()],
+                    skipped_buses: vec!["BusA".into()],
+                },
+            }),
+            path: "take/mix.wav".into(),
+            report: "take/report.json".into(),
+            bpm: 120.0,
+            bars: 1,
+            loop_render: false,
+            sample_rate: 48_000,
+            render_range: RenderRangeReport {
+                start_bar: 1,
+                end_bar: 2,
+                preroll_frames: 0,
+                sim_frames: 96_000,
+            },
+            timing_ms: BTreeMap::new(),
+            safety_gain_db: 0.0,
+            mix: analysis,
+            tracks: BTreeMap::new(),
+            buses: BTreeMap::new(),
+            fx_telemetry: BTreeMap::new(),
+            masking_clashes: Vec::new(),
+            pdc: PdcReport::default(),
+            cache: CacheReport::default(),
+            warnings: Vec::new(),
+        };
+
+        // Round-trip with coverage present
+        let mut val = serde_json::to_value(&report).unwrap();
+        let parsed: RenderReport = serde_json::from_value(val.clone()).unwrap();
+        assert_eq!(parsed.coverage, report.coverage);
+        assert!(
+            parsed
+                .coverage
+                .as_ref()
+                .unwrap()
+                .channel_inventory
+                .contains_channel("Lead")
+        );
+        assert!(
+            !parsed
+                .coverage
+                .as_ref()
+                .unwrap()
+                .channel_inventory
+                .contains_channel("Bogus")
+        );
+
+        // Backward compatibility: legacy report JSON without `coverage` deserializes cleanly
+        val.as_object_mut().unwrap().remove("coverage");
+        let legacy: RenderReport = serde_json::from_value(val).unwrap();
+        assert_eq!(legacy.coverage, None);
+        assert!(legacy.preview);
     }
 }

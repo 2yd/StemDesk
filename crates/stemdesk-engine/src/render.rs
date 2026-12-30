@@ -9,8 +9,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use rayon::prelude::*;
 use stemdesk_schema::{
-    AudioAnalysis, CanonicalProject, NodeId, OutputFormat, ProjectDocument, RenderOptions,
-    RenderReport, StereoBuffer, amp_to_db, db_to_amp, rewrite_project_paths,
+    AudioAnalysis, CanonicalProject, ChannelInventory, MaskingStatus, NodeId, OutputFormat,
+    ProjectDocument, RenderCoverage, RenderMode, RenderOptions, RenderReport, StereoBuffer,
+    amp_to_db, db_to_amp, rewrite_project_paths,
 };
 
 use crate::EngineError;
@@ -395,8 +396,70 @@ pub fn render_with_reuse(
 
     let final_mix_path = opts.output_dir.join("mix.wav");
     let final_report_path = opts.output_dir.join("report.json");
+    let render_mode = if opts.preview {
+        RenderMode::Preview
+    } else if opts.export_stems {
+        RenderMode::Full
+    } else {
+        RenderMode::MixOnly
+    };
+    let masking_status = if opts.preview {
+        MaskingStatus::SkippedInPreview
+    } else {
+        MaskingStatus::Measured
+    };
+    let channel_inventory = ChannelInventory {
+        tracks: ir.tracks.keys().cloned().collect(),
+        buses: ir.buses.keys().cloned().collect(),
+        rendered_tracks: track_reports.keys().cloned().collect(),
+        rendered_buses: bus_reports.keys().cloned().collect(),
+        muted_tracks: ir
+            .tracks
+            .keys()
+            .filter(|id| !dag.audible_nodes.contains(&NodeId::Track((*id).clone())))
+            .cloned()
+            .collect(),
+        muted_buses: ir
+            .buses
+            .keys()
+            .filter(|id| !dag.audible_nodes.contains(&NodeId::Bus((*id).clone())))
+            .cloned()
+            .collect(),
+        skipped_tracks: ir
+            .tracks
+            .keys()
+            .filter(|id| {
+                dag.audible_nodes.contains(&NodeId::Track((*id).clone()))
+                    && !track_reports.contains_key(*id)
+            })
+            .cloned()
+            .collect(),
+        skipped_buses: ir
+            .buses
+            .keys()
+            .filter(|id| {
+                dag.audible_nodes.contains(&NodeId::Bus((*id).clone()))
+                    && !bus_reports.contains_key(*id)
+            })
+            .cloned()
+            .collect(),
+    };
+    let coverage = Some(RenderCoverage {
+        render_mode,
+        masking_status,
+        stems_exported: opts.export_stems && !opts.preview,
+        mix_per_bar: !opts.preview,
+        channel_per_bar: !opts.preview && opts.verbose_report,
+        peak_attribution: !opts.preview,
+        verbose_report: opts.verbose_report,
+        bar_range: opts.bar_range.map(|r| (r.start_bar, r.end_bar)),
+        solo: opts.solo.clone(),
+        focused_channels: opts.focused_channels.clone(),
+        channel_inventory,
+    });
     let report = RenderReport {
         preview: opts.preview,
+        coverage,
         path: final_mix_path.to_string_lossy().into_owned(),
         report: final_report_path.to_string_lossy().into_owned(),
         bpm: ir.tempo_map.initial_bpm(),
