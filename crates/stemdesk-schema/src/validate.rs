@@ -2365,6 +2365,79 @@ fn canonical_event_to_note_input(ev: &CanonicalNoteEvent, clip_start_beat: f64) 
     }
 }
 
+/// Insert split fragments next to their source, except that later randomized
+/// clips must keep their index (part of the compiler's RNG seed). Return None
+/// if crossing those clips would reverse the stable ordering of tied voices.
+pub fn detach_insertion_index(
+    project: &ProjectV2,
+    track_id: &str,
+    source: usize,
+    fragments: &[MidiClipSpec],
+) -> Result<Option<usize>, SchemaError> {
+    let track = project
+        .tracks
+        .get(track_id)
+        .ok_or_else(|| SchemaError::validation(format!("Unknown track {track_id:?}")))?;
+    let clips = track.clips.as_deref().unwrap_or_default();
+    let later = clips
+        .get(source.saturating_add(1)..)
+        .ok_or_else(|| SchemaError::validation("Missing source clip"))?;
+    let last_random = later.iter().rposition(|clip| {
+        let TrackClipSpec::Midi(mc) = clip else {
+            return false;
+        };
+        let notes = mc
+            .notes
+            .as_ref()
+            .or_else(|| project.patterns.get(mc.pattern.as_ref()?)?.notes.as_ref());
+        mc.humanize
+            .as_ref()
+            .is_some_and(|h| h.timing_ms > 0.0 || h.velocity > 0.0)
+            || notes.is_some_and(|notes| {
+                notes.iter().any(|n| {
+                    matches!(n, NoteInput::Rich(r) if r.probability > 0.0 && r.probability < 1.0)
+                })
+            })
+    });
+    let Some(last) = last_random else {
+        return Ok(Some(source + 1));
+    };
+    let insert = source + 2 + last;
+    let zones = extract_track_zone_map_in_memory(track)?;
+    let tempo = tempo_map_from_project_v2(project)?;
+    let mut events = Vec::new();
+    let lower = |idx, clip: &MidiClipSpec, out: &mut Vec<CanonicalNoteEvent>| {
+        lower_midi_clip(
+            track_id,
+            idx,
+            clip,
+            &project.patterns,
+            zones.as_ref(),
+            &tempo,
+            out,
+        )
+    };
+    for (i, clip) in fragments.iter().enumerate() {
+        lower(insert + i, clip, &mut events)?;
+    }
+    // Use precisely the same tie criteria as sort_notes, including f64 total order.
+    events.sort_by(note_order);
+    let mut crossed = Vec::new();
+    for (i, clip) in later[..=last].iter().enumerate() {
+        if let TrackClipSpec::Midi(mc) = clip {
+            crossed.clear();
+            lower(source + 1 + i, mc, &mut crossed)?;
+            if crossed
+                .iter()
+                .any(|n| events.binary_search_by(|e| note_order(e, n)).is_ok())
+            {
+                return Ok(None);
+            }
+        }
+    }
+    Ok(Some(insert))
+}
+
 /// Realized single-repeat clip produced by `realize_clip_repeat_for_detach` using the compiler's
 /// exact RNG, `humanize`, `probability`, `swing`, `transpose`, and `velocity_scale` pipeline.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -5405,13 +5478,15 @@ fn validate_dyn_params(
     Ok(())
 }
 
+fn note_order(a: &CanonicalNoteEvent, b: &CanonicalNoteEvent) -> std::cmp::Ordering {
+    a.beat
+        .total_cmp(&b.beat)
+        .then_with(|| a.key.cmp(&b.key))
+        .then_with(|| a.duration_beats.total_cmp(&b.duration_beats))
+}
+
 fn sort_notes(notes: &mut [CanonicalNoteEvent]) {
-    notes.sort_by(|a, b| {
-        a.beat
-            .total_cmp(&b.beat)
-            .then_with(|| a.key.cmp(&b.key))
-            .then_with(|| a.duration_beats.total_cmp(&b.duration_beats))
-    });
+    notes.sort_by(note_order);
 }
 
 // ---------------------------------------------------------------------------

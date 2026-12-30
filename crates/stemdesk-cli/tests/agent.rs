@@ -3632,3 +3632,82 @@ fn receipt_bounds_large_edits_by_default_and_supports_full_edits() {
         244
     );
 }
+
+#[test]
+fn detach_keeps_coincident_mono_voices_and_unrelated_random_streams_in_order() {
+    let mut song: Value =
+        serde_json::from_str(include_str!("../../../examples/cookbook/neuro-bass.json")).unwrap();
+    let bass = song["tracks"]["Bass"].as_object_mut().unwrap();
+    bass.remove("notes");
+    bass.insert(
+        "clips".into(),
+        json!([
+            {"notes":[[0,0.5,36,0.15]],"repeat":2,"loop_beats":4},
+            {"notes":[[0,0.5,36,1]],"start_beat":4}
+        ]),
+    );
+    // Cover moving the suffix alone, the detached repeat alone, and both.
+    for (repeat, count, random_source, random_neighbor) in [
+        (0, 2, false, false),
+        (1, 2, false, false),
+        (1, 3, false, false),
+        (1, 2, true, false),
+        (1, 2, true, true),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let d = tmp.path();
+        let mut p = song.clone();
+        p["bars"] = json!(count);
+        let clips = &mut p["tracks"]["Bass"]["clips"];
+        clips[0]["repeat"] = json!(count);
+        if random_source {
+            clips[0]["humanize"] = json!({"timing_ms":0,"velocity":0.01,"seed":42});
+        }
+        if random_neighbor {
+            clips[1]["humanize"] = json!({"timing_ms":0,"velocity":0.1,"seed":7});
+            clips[1]["notes"][0][2] = json!(37);
+        }
+        fs::write(d.join("p.json"), p.to_string()).unwrap();
+        let ir = || run(d, &["show", "p.json", "--ir", "--track", "Bass"]);
+        let before = ir();
+        let ops = json!({"tracks.Bass.clips":{"$detach":{"clip":0,"repeat":repeat}}});
+        let result = run(
+            d,
+            &[
+                "iterate",
+                "p.json",
+                "--edit",
+                &ops.to_string(),
+                "--compare",
+                "previous",
+                "--no-cache",
+                "--pcm-check",
+                "-o",
+                "det",
+            ],
+        );
+        assert_eq!(result["delta"]["audio_identical"], true);
+        assert_eq!(before["source"]["notes"], ir()["source"]["notes"]);
+    }
+
+    // A later randomized voice tied on all sort keys cannot be moved or crossed.
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path();
+    let file = d.join("p.json");
+    song["tracks"]["Bass"]["clips"][1]["humanize"] = json!({"timing_ms":0,"velocity":0.1,"seed":7});
+    let original = song.to_string();
+    fs::write(&file, &original).unwrap();
+    let err = invoke(
+        d,
+        &[
+            "edit",
+            "p.json",
+            "--ops",
+            r#"{"tracks.Bass.clips":{"$detach":{"clip":0,"repeat":1,"allow_reroll":true}}}"#,
+        ],
+        "",
+        1,
+    );
+    assert_eq!(err["code"], "NON_PRESERVING_DETACH");
+    assert_eq!(fs::read_to_string(file).unwrap(), original);
+}

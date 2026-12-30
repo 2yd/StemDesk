@@ -1026,8 +1026,8 @@ pub fn apply_detach(
     // For stochastic clips, materialize exact compiler-realized events so prefix + detached repeat
     // produce byte-identical compiled `CanonicalTrack.notes`. For deterministic clips, preserve
     // authored source notes and clip transforms (transpose/velocity_scale/swing) verbatim.
-    let (detached_val, materialized) = if is_stochastic {
-        (serde_json::to_value(&realized.realized_clip)?, true)
+    let detached = if is_stochastic {
+        realized.realized_clip
     } else {
         let detached_notes: Vec<NoteInput> = if let Some(pat_name) = &mc.pattern {
             let pat = p
@@ -1045,7 +1045,7 @@ pub fn apply_detach(
         } else {
             mc.notes.clone().unwrap_or_default()
         };
-        let detached_spec = MidiClipSpec {
+        MidiClipSpec {
             pattern: None,
             notes: Some(detached_notes),
             start_beat: occ_start,
@@ -1056,84 +1056,64 @@ pub fn apply_detach(
             swing: mc.swing,
             swing_grid_beats: mc.swing_grid_beats,
             humanize: mc.humanize.clone(),
-        };
-        (serde_json::to_value(&detached_spec)?, false)
+        }
     };
 
     let mut clips_arr = mutate::get(root, path)?
         .as_array()
         .cloned()
         .ok_or_else(|| anyhow::anyhow!("Expected clips array"))?;
-    let orig_len = clips_arr.len();
     let mut warnings = Vec::new();
-
-    let (detached_clip_index, prefix_repeats, suffix_repeats, suffix_clip_index) = if repeat_idx
-        == 0
-        && total_repeats == 1
-    {
-        // Single-occurrence clip: materialize in place at clip_idx.
-        clips_arr[clip_idx] = detached_val;
-        (clip_idx, 0usize, 0usize, None)
-    } else if repeat_idx == 0 {
-        // First repeat of N > 1: place detached repeat in-place at clip_idx so later clips keep
-        // their clip_idx, and append suffix [1..N) at the end with pinned loop_beats.
-        let mut suffix_val = clips_arr[clip_idx].clone();
-        if let Some(obj) = suffix_val.as_object_mut() {
-            obj.insert("start_beat".into(), json!(mc.start_beat + loop_beats));
-            obj.insert("repeat".into(), json!(total_repeats - 1));
-            obj.insert("loop_beats".into(), json!(loop_beats));
-        }
-        clips_arr[clip_idx] = detached_val;
-        clips_arr.push(suffix_val);
-        if is_stochastic {
-            warnings.push(json!({
-                "code": "SUFFIX_RNG_STREAM_CHANGED",
-                "path": path,
-                "clip": clip_idx,
-                "suffix_clip_index": orig_len,
-                "hint": "Suffix repeats start a fresh RNG stream at the appended clip index because allow_reroll was enabled on a stochastic clip",
-            }));
-        }
-        (clip_idx, 0usize, total_repeats - 1, Some(orig_len))
+    let suffix_count = total_repeats - repeat_idx - 1;
+    let mut fragments = Vec::with_capacity(2);
+    if repeat_idx == 0 {
+        clips_arr[clip_idx] = serde_json::to_value(detached)?;
     } else {
-        // Keep prefix [0..r) IN PLACE at clip_idx with pinned loop_beats so earlier repeats
-        // consume identical RNG draws and remain 100% byte-identical!
-        if let Some(obj) = clips_arr[clip_idx].as_object_mut() {
-            obj.insert("repeat".into(), json!(repeat_idx));
-            obj.insert("loop_beats".into(), json!(loop_beats));
-        }
-        // Append detached repeat at END so later unrelated clips j > clip_idx keep their clip_idx.
-        let det_idx = orig_len;
-        clips_arr.push(detached_val);
+        // The prefix retains its original clip index and consumes the same RNG draws.
+        clips_arr[clip_idx]["repeat"] = json!(repeat_idx);
+        clips_arr[clip_idx]["loop_beats"] = json!(loop_beats);
+        fragments.push(detached);
+    }
+    if suffix_count > 0 {
+        fragments.push(MidiClipSpec {
+            start_beat: mc.start_beat + ((repeat_idx + 1) as f64) * loop_beats,
+            repeat: suffix_count as u32,
+            loop_beats: Some(loop_beats),
+            ..mc.clone()
+        });
+    }
 
-        let suffix_count = total_repeats - repeat_idx - 1;
-        let suf_idx_opt = if suffix_count > 0 {
-            let mut suffix_val = serde_json::to_value(mc)?;
-            if let Some(obj) = suffix_val.as_object_mut() {
-                obj.insert(
-                    "start_beat".into(),
-                    json!(mc.start_beat + ((repeat_idx + 1) as f64) * loop_beats),
-                );
-                obj.insert("repeat".into(), json!(suffix_count));
-                obj.insert("loop_beats".into(), json!(loop_beats));
-            }
-            let suf_idx = orig_len + 1;
-            clips_arr.push(suffix_val);
+    let mut detached_clip_index = clip_idx;
+    let mut suffix_clip_index = None;
+    if !fragments.is_empty() {
+        let insert = stemdesk_schema::validate::detach_insertion_index(p, tid, clip_idx, &fragments)?
+            .ok_or_else(|| failure(
+                "NON_PRESERVING_DETACH",
+                json!({"path": path, "clip_index": clip_idx, "repeat_index": repeat_idx}),
+                "Detaching would reorder coincident notes or change a later clip's random stream. Materialize the later randomized clip first.",
+            ))?;
+        if repeat_idx > 0 {
+            detached_clip_index = insert;
+        }
+        if suffix_count > 0 {
+            let idx = insert + fragments.len() - 1;
+            suffix_clip_index = Some(idx);
             if is_stochastic {
                 warnings.push(json!({
                     "code": "SUFFIX_RNG_STREAM_CHANGED",
                     "path": path,
                     "clip": clip_idx,
-                    "suffix_clip_index": suf_idx,
-                    "hint": "Prefix and detached repeats stay IR-identical, but suffix repeats start a fresh RNG stream at the appended clip index because allow_reroll was enabled",
+                    "suffix_clip_index": idx,
+                    "hint": "Suffix repeats start a fresh RNG stream because allow_reroll was enabled",
                 }));
             }
-            Some(suf_idx)
-        } else {
-            None
-        };
-        (det_idx, repeat_idx, suffix_count, suf_idx_opt)
-    };
+        }
+        let values = fragments
+            .into_iter()
+            .map(serde_json::to_value)
+            .collect::<Result<Vec<_>, _>>()?;
+        clips_arr.splice(insert..insert, values);
+    }
 
     mutate::apply_dot_set(root, path, Value::Array(clips_arr))?;
 
@@ -1149,9 +1129,9 @@ pub fn apply_detach(
     summary.insert("source_pattern".into(), json!(source_pattern));
     summary.insert("repeat_index".into(), json!(repeat_idx));
     summary.insert("occurrence_beat_range".into(), json!([occ_start, occ_end]));
-    summary.insert("prefix_repeats".into(), json!(prefix_repeats));
-    summary.insert("suffix_repeats".into(), json!(suffix_repeats));
-    if materialized {
+    summary.insert("prefix_repeats".into(), json!(repeat_idx));
+    summary.insert("suffix_repeats".into(), json!(suffix_count));
+    if is_stochastic {
         summary.insert("materialized".into(), json!(true));
     }
     if let Some(si) = suffix_clip_index {
