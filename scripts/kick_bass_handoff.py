@@ -227,14 +227,10 @@ def parse_time_sig(project: dict[str, Any]) -> float:
     return 4.0
 
 
-def beat_to_seconds_fn(project: dict[str, Any], fallback_bpm: float):
-    """Returns a beat -> seconds converter supporting constant BPM and Format 2 tempo_map."""
-    base_bpm = float(project.get("bpm", fallback_bpm))
-    tmap = project.get("tempo_map")
-    if not isinstance(tmap, list) or not tmap:
-        sec_per_beat = 60.0 / base_bpm
-        return lambda b: max(0.0, b) * sec_per_beat
-
+def tempo_points(project: dict[str, Any]) -> list[tuple[float, float, str]]:
+    """Normalize the implicit initial tempo just as TempoMap.from_points does."""
+    base_bpm = float(project["bpm"])
+    tmap = project.get("tempo_map") or []
     pts: list[tuple[float, float, str]] = []
     for p in tmap:
         if isinstance(p, dict):
@@ -249,6 +245,11 @@ def beat_to_seconds_fn(project: dict[str, Any], fallback_bpm: float):
     if not pts or pts[0][0] > 0.0:
         pts.insert(0, (0.0, base_bpm, "step"))
 
+    return pts
+
+
+def beat_to_seconds_fn(project: dict[str, Any]):
+    pts = tempo_points(project)
     # Precompute cumulative segment start times
     seg_times = [0.0]
     for i in range(len(pts) - 1):
@@ -713,6 +714,40 @@ def _read_render_start_bar(report: dict[str, Any]) -> int:
     return 1
 
 
+def take_settings(
+    render_dir: Path, project_path: Path, desk_bin: str | None,
+) -> tuple[Path, dict[str, Any]]:
+    """Use the saved performance, even if the live project has since been edited."""
+    settings = render_dir / "settings.json"
+    if settings.is_file():
+        return settings, json.loads(settings.read_text(encoding="utf-8"))
+
+    # A partial copy without settings can still be identified by its take revision.
+    receipt = render_dir / "take.json"
+    if receipt.is_file():
+        rev = json.loads(receipt.read_text(encoding="utf-8")).get("current_rev")
+        if rev:
+            check = subprocess.run(
+                [resolve_desk_bin(desk_bin), "check", str(project_path)],
+                capture_output=True, text=True, check=True,
+            )
+            if json.loads(check.stdout)["result"]["rev"] == rev:
+                return project_path, json.loads(project_path.read_text(encoding="utf-8"))
+    raise ValueError(
+        f"Cannot verify timing for {render_dir}: restore its settings.json or render a new take"
+    )
+
+
+def check_timelines(a: dict[str, Any], b: dict[str, Any]) -> None:
+    if (
+        a.get("time_sig", [4, 4]) != b.get("time_sig", [4, 4])
+        or tempo_points(a) != tempo_points(b)
+    ):
+        raise ValueError(
+            "Incompatible A/B timelines: render both takes with the same meter and tempo map"
+        )
+
+
 def _load_render_mix_with_project_span(
     render_dir: Path,
     label: str,
@@ -882,7 +917,6 @@ def analyze_handoff(args: argparse.Namespace) -> dict[str, Any]:
     project_path = Path(args.project)
     if not project_path.is_file():
         raise FileNotFoundError(f"Project file not found: {project_path}")
-    project = json.loads(project_path.read_text(encoding="utf-8"))
 
     tmp_dir_obj: tempfile.TemporaryDirectory[str] | None = None
     try:
@@ -916,6 +950,11 @@ def analyze_handoff(args: argparse.Namespace) -> dict[str, Any]:
             raise FileNotFoundError(f"report.json not found in {render_dir}")
         report = json.loads(report_path.read_text(encoding="utf-8"))
 
+        timing_path, project = take_settings(render_dir, project_path, args.desk_bin)
+        if args.audition_out and compare_dir is not None:
+            _, comparison = take_settings(compare_dir, project_path, args.desk_bin)
+            check_timelines(project, comparison)
+
         target_wav = locate_stem_wav(render_dir, args.target)
         sr, tgt_l, tgt_r = read_wav_stereo(target_wav)
         n_frames = len(tgt_l)
@@ -933,8 +972,7 @@ def analyze_handoff(args: argparse.Namespace) -> dict[str, Any]:
                 src_mono = [0.5 * (sl[i] + sr_r[i]) for i in range(n_frames)]
 
         beats_per_bar = parse_time_sig(project)
-        report_bpm = float(report.get("bpm", project.get("bpm", 120.0)))
-        b2s = beat_to_seconds_fn(project, report_bpm)
+        b2s = beat_to_seconds_fn(project)
 
         # Align WAV frame 0 to rendered start bar
         rr = report.get("render_range") or {}
@@ -959,7 +997,7 @@ def analyze_handoff(args: argparse.Namespace) -> dict[str, Any]:
             win_start_beat = render_start_beat
             win_end_beat = (render_end_bar - 1) * beats_per_bar
 
-        compiled_beats = fetch_compiled_ir_onsets(args.desk_bin, project_path, args.source)
+        compiled_beats = fetch_compiled_ir_onsets(args.desk_bin, timing_path, args.source)
         if compiled_beats is not None:
             all_source_beats = compiled_beats
             onset_source = "compiled_ir"

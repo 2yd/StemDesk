@@ -731,6 +731,49 @@ def main() -> int:
             "Disjoint A/B render ranges must fail BEFORE creating --audition-out WAV"
         )
 
+        # A take keeps the rendered kick sequence even after the live file changes.
+        saved = proj_inline.read_bytes()
+        changed = copy.deepcopy(inline_proj_data)
+        changed["tracks"]["Kick"]["clips"][0]["start_beat"] = 0.25
+        proj_inline.write_text(json.dumps(changed), encoding="utf-8")
+        existing = [
+            "--project", str(proj_inline), "--render-dir", str(dir_inline),
+            "--source", "Kick", "--target", "Bass",
+        ]
+        for binary in (desk_bin, root / "no_such_desk_bin"):
+            result = run_handoff(script, existing + ["--desk-bin", str(binary)])
+            assert result["worst_event"]["beat"] in (0, 1.5, 3)
+            assert result["median_event"]["beat"] in (0, 1.5, 3)
+
+        # A partial take without settings may use only a verified matching revision.
+        snapshot = dir_inline / "settings.json"
+        snapshot.rename(dir_inline / "saved.json")
+        args_checked = existing + ["--desk-bin", str(desk_bin)]
+        assert "Cannot verify timing" in run_handoff(script, args_checked, expect_ok=False)
+        proj_inline.write_bytes(saved)
+        assert run_handoff(script, args_checked)["event_count"] == 3
+        (dir_inline / "saved.json").rename(snapshot)
+
+        # Same bar numbers do not imply the same timeline. Keep the positive
+        # offset-window and different-mix cases on compatible timelines.
+        for label, change in [
+            ("tempo", {"bpm": 60}),
+            ("map", {"tempo_map": [{"beat": 2, "bpm": 90}]}),
+            ("meter", {"time_sig": [2, 2]}),
+        ]:
+            other = root / f"{label}.json"
+            other.write_text(json.dumps({**json.loads(proj_base.read_text()), **change}))
+            other_dir = root / label
+            output = root / f"{label}.wav"
+            run_cmd([str(desk_bin), "render", str(other), "--bars", "2..3", "-o", str(other_dir)])
+            err = run_handoff(script, [
+                "--project", str(proj_base), "--render-dir", str(dir_bar2),
+                "--compare-dir", str(other_dir), "--audition-out", str(output),
+                "--source", "Kick", "--target", "Bass", "--desk-bin", str(desk_bin),
+            ], expect_ok=False)
+            assert "Incompatible A/B timelines" in err, err
+            assert not output.exists()
+
         # 5e) Overlapping offset A/B render ranges (--bars 1..3 vs --bars 2..3, bar 2 event)
         # aligns independently by project time (`offset_a_s != offset_b_s`)!
         offset_wav = root / "offset_aligned_ab.wav"

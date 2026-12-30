@@ -56,6 +56,12 @@ python3 scripts/kick_bass_handoff.py \
 | `--audition-out <wav>` | *(none)* | Output path for the RMS-matched stereo A/B WAV (refuses overwriting any existing file or input WAV alias). |
 | `--audition-event <worst\|median>` | `worst` | Centers the A/B audition slice on the worst (longest `recovery_ms`) or median kick event. |
 
+### Timing for saved takes
+
+For an existing render, the recipe reads onsets, meter and tempo from that take’s `settings.json`. Later edits to the live project do not move events in the recorded audio. If the snapshot is missing, the recipe checks the live project revision against `take.json` using `desk check`. Restore the snapshot or render again if the revision cannot be verified.
+
+A/B export requires matching meter and tempo maps. Different mix settings and overlapping bar selections are supported. The selected event must fall within both takes.
+
 ### Reading the JSON Output
 
 - `onset_source`: `"compiled_ir"` when onsets were resolved directly from `desk check --track-onsets` (exact compiled IR timing including `swing`, `humanize`, `probability`, `loop_beats`, and `midi_file`), or `"parsed_json"` when using the deterministic pure-Python fallback parser.
