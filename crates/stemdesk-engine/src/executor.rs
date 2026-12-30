@@ -1,7 +1,7 @@
 //! Level-parallel (`rayon`) streaming DAG executor with two-layer BLAKE3 caching,
 //! main-thread CLAP preparation, and consumer-refcounted buffer release.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -29,8 +29,8 @@ use crate::pdc::{
 };
 use crate::range::{RenderWindow, compute_render_window_with_assets};
 use crate::strip::{
-    NodeOutputs, apply_gain_pan, delay_buffer_in_place, make_delayed_copy, render_builtin_source,
-    run_builtin_fx_slot, sum_incoming_edges,
+    NodeOutputs, add_audio_edge, apply_gain_pan, delay_buffer_in_place, make_delayed_copy,
+    render_builtin_source, run_builtin_fx_slot, sum_incoming_edges,
 };
 
 pub struct ExecutionOutput {
@@ -209,7 +209,101 @@ impl BatchReuse {
     }
 }
 
+// Target the in-flight post-fader audio, not a hard limit on process RSS.
+// Dry taps, sidechains, latency and processor state can require additional memory.
+fn preview_batch_size(frames: usize) -> usize {
+    const TARGET: usize = 768 * 1024 * 1024;
+    (TARGET / frames.saturating_mul(size_of::<[f64; 2]>()).max(1)).clamp(1, 16)
+}
+
+// PendingMix drains only the ready prefix of a bus. Processing a whole
+// level first can strand all subsequent tracks behind a single sidechain.
+// Visit sources in mix order and pull their dependencies forward. Only
+// execution order changes, not edge summation or upstream cache keys.
+fn preview_batches(dag: &AudioDag, limit: usize) -> Vec<Vec<NodeId>> {
+    let mut inputs: HashMap<&NodeId, Vec<&NodeId>> = HashMap::new();
+    for edge in &dag.audio_edges {
+        inputs.entry(&edge.to).or_default().push(&edge.from);
+    }
+    for edge in &dag.sidechain_edges {
+        inputs.entry(&edge.to).or_default().push(&edge.from);
+    }
+
+    let mut batches = Vec::new();
+    let mut batch = Vec::new();
+    let mut scheduled: HashMap<&NodeId, usize> = HashMap::new();
+    let mut stack = Vec::new();
+    // The graph is already cycle checked. Use a stack for deep routes.
+    for source in dag
+        .audio_edges
+        .iter()
+        .map(|e| &e.from)
+        .chain(&dag.topo_order)
+    {
+        stack.push((source, false));
+        while let Some((node, expanded)) = stack.pop() {
+            if scheduled.contains_key(node) {
+                continue;
+            }
+            let deps = inputs.get(node).map(Vec::as_slice).unwrap_or_default();
+            if !expanded && !deps.is_empty() {
+                stack.push((node, true));
+                stack.extend(deps.iter().rev().map(|&dep| (dep, false)));
+                continue;
+            }
+            // Tasks in a batch execute in parallel, so inputs must be in earlier batches.
+            if batch.len() == limit || deps.iter().any(|dep| scheduled[*dep] == batches.len()) {
+                batches.push(std::mem::take(&mut batch));
+            }
+            scheduled.insert(node, batches.len());
+            batch.push(node.clone());
+        }
+    }
+    if !batch.is_empty() {
+        batches.push(batch);
+    }
+    batches
+}
+
+#[derive(Default)]
+struct PendingMix {
+    edges: VecDeque<usize>,
+    sum: Option<StereoBuffer>,
+}
+
+impl PendingMix {
+    // Only consume the contiguous ready prefix. Sidechains can cause a source
+    // to run in a later level than its neighbours in canonical summation order.
+    fn advance(
+        &mut self,
+        dag: &AudioDag,
+        pdc: &PdcPlan,
+        window: &RenderWindow,
+        ir: &CanonicalProject,
+        outputs: &mut HashMap<NodeId, NodeOutputs>,
+        refs: &mut HashMap<(NodeId, TapKind), usize>,
+    ) {
+        while let Some(&idx) = self.edges.front() {
+            let edge = &dag.audio_edges[idx];
+            let Some(up) = outputs.get(&edge.from) else {
+                break;
+            };
+            let sum = self.sum.get_or_insert_with(|| {
+                StereoBuffer::zeros(
+                    window.sim_len + pdc.node_plan(&edge.to).dry_delay,
+                    ir.sample_rate,
+                )
+            });
+            add_audio_edge(sum, idx, edge, up, pdc, window.sim_start, &ir.tempo_map);
+            self.edges.pop_front();
+            // Keep keys for cache lookups, but release the PCM at the last tap.
+            release_tap_if_unused(refs, outputs, &edge.from, edge.from_tap);
+        }
+    }
+}
+
 struct LevelTask {
+    input_sum: Option<StereoBuffer>,
     node: NodeId,
     layer_a_key: Option<blake3::Hash>,
     cached_dry: Option<Arc<StereoBuffer>>,
@@ -466,8 +560,34 @@ pub(crate) fn execute_with_reuse(
     let mut bus_stems_raw: BTreeMap<String, Arc<StereoBuffer>> = BTreeMap::new();
     let mut fx_telemetry: BTreeMap<String, Vec<ProcessorTelemetry>> = BTreeMap::new();
 
+    // Chunk before cache lookup, otherwise even a warm cache loads an entire level.
+    // Full analysis needs all stems, so keep its existing parallel scheduling.
+    let batch_size = if opts.preview {
+        preview_batch_size(window.sim_len)
+    } else {
+        usize::MAX
+    };
+    let incremental = opts.preview && dag.topo_order.len() > batch_size;
+    let preview;
+    let batches = if incremental {
+        preview = preview_batches(dag, batch_size);
+        &preview
+    } else {
+        &dag.levels
+    };
+    let mut pending = HashMap::<NodeId, PendingMix>::new();
+    if incremental {
+        for (idx, edge) in dag.audio_edges.iter().enumerate() {
+            pending
+                .entry(edge.to.clone())
+                .or_default()
+                .edges
+                .push_back(idx);
+        }
+    }
+
     let exec_result = (|| -> Result<(), EngineError> {
-        for level in &dag.levels {
+        for level in batches {
             let mut main_handles_source: Vec<(NodeId, ClapMainHandle)> = Vec::new();
             let mut main_handles_fx: Vec<((NodeId, usize), ClapMainHandle)> = Vec::new();
             let mut tasks: Vec<LevelTask> = Vec::with_capacity(level.len());
@@ -674,8 +794,13 @@ pub(crate) fn execute_with_reuse(
                     let retain_source_for_reuse = cache.is_enabled()
                         && reuse.remaining > 0
                         && matches!(node, NodeId::Track(id) if !matches!(ir.tracks[id].source, CanonicalSource::AudioClips { .. }));
+                    let input_sum = pending.remove(node).and_then(|mix| {
+                        debug_assert!(mix.edges.is_empty());
+                        mix.sum
+                    });
 
                     tasks.push(LevelTask {
+                        input_sum,
                         node: node.clone(),
                         layer_a_key,
                         cached_dry,
@@ -796,13 +921,15 @@ pub(crate) fn execute_with_reuse(
                     }
                 }
 
-                for (_, edge) in dag.incoming_audio_edges(&node) {
-                    release_tap_if_unused(
-                        &mut consumer_refs,
-                        &mut node_outputs,
-                        &edge.from,
-                        edge.from_tap,
-                    );
+                if !incremental {
+                    for (_, edge) in dag.incoming_audio_edges(&node) {
+                        release_tap_if_unused(
+                            &mut consumer_refs,
+                            &mut node_outputs,
+                            &edge.from,
+                            edge.from_tap,
+                        );
+                    }
                 }
                 for sc in dag.incoming_sidechain_edges(&node) {
                     release_tap_if_unused(
@@ -814,6 +941,16 @@ pub(crate) fn execute_with_reuse(
                 }
 
                 node_outputs.insert(node, out);
+            }
+            for mix in pending.values_mut() {
+                mix.advance(
+                    dag,
+                    &pdc,
+                    &window,
+                    ir,
+                    &mut node_outputs,
+                    &mut consumer_refs,
+                );
             }
         }
         Ok(())
@@ -924,16 +1061,18 @@ fn execute_node_task(
             NodeId::Bus(_) | NodeId::Master => {
                 let need_sum = dag.needs_dry(&node) || (task.need_fx && task.cached_node.is_none());
                 if need_sum {
-                    let sum = sum_incoming_edges(
-                        dag,
-                        pdc,
-                        &node,
-                        node_outputs,
-                        window.sim_start,
-                        window.sim_len + node_pdc.dry_delay,
-                        sr,
-                        &ir.tempo_map,
-                    );
+                    let sum = task.input_sum.take().unwrap_or_else(|| {
+                        sum_incoming_edges(
+                            dag,
+                            pdc,
+                            &node,
+                            node_outputs,
+                            window.sim_start,
+                            window.sim_len + node_pdc.dry_delay,
+                            sr,
+                            &ir.tempo_map,
+                        )
+                    });
                     Some(Arc::new(sum))
                 } else {
                     None
@@ -1171,5 +1310,49 @@ fn node_strip_spec<'a>(
             (&b.fx, &b.gain, &b.pan)
         }
         NodeId::Master => (&ir.master.fx, &ir.master.gain, &ir.master.pan),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use stemdesk_schema::{compile_project, parse_project};
+
+    #[test]
+    fn preview_prioritizes_a_blocked_mix_prefix() {
+        let mut project = json!({"format":2,"bars":1,"bpm":150,"tracks":{}});
+        for i in 0..48 {
+            project["tracks"][format!("T{i:02}")] = json!({
+                "stack":{"voices":[[0,0.2,0]],"harmonics":[1]},
+                "notes":[[0,0.5,48,0.5]]
+            });
+        }
+        for (target, source) in [("T00", "T46"), ("T46", "T47")] {
+            project["tracks"][target]["fx"] = json!([{
+                "type":"duck", "id":"duck", "sidechain":{"source":source,"tap":"dry"}
+            }]);
+        }
+        let doc = parse_project(&project.to_string()).unwrap();
+        let ir = compile_project(&doc, std::path::Path::new("."), None).unwrap();
+        let dag = crate::dag::compile_dag(&ir, None).unwrap();
+        for limit in [1, 4, 16] {
+            let batches = preview_batches(&dag, limit);
+            let mut positions = HashMap::new();
+            for (idx, batch) in batches.iter().enumerate() {
+                assert!(!batch.is_empty() && batch.len() <= limit);
+                for node in batch {
+                    assert!(positions.insert(node, idx).is_none());
+                }
+            }
+            assert_eq!(positions.len(), dag.topo_order.len());
+            assert!(positions[&NodeId::Track("T00".into())] <= 2);
+            for edge in &dag.audio_edges {
+                assert!(positions[&edge.from] < positions[&edge.to]);
+            }
+            for edge in &dag.sidechain_edges {
+                assert!(positions[&edge.from] < positions[&edge.to]);
+            }
+        }
     }
 }

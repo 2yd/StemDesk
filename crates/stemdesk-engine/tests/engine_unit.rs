@@ -1070,3 +1070,49 @@ fn test_phase2_container_ir_asset_hash_invalidates_cache() {
         "editing IR inside parallel container must invalidate Layer B cache key"
     );
 }
+
+#[test]
+fn wide_preview_matches_stems_with_delayed_sends_and_sidechains() {
+    use serde_json::json;
+    use stemdesk_engine::executor::execute_dag;
+    let mut project = json!({
+        "format":2,"bars":1,"bpm":150,"tail":0.1,"tracks":{},
+        "buses":{"Group":{"output":"master"},"Room":{"output":"master"}},
+        "master":{"fx":[{"id":"lim","type":"limit","lookahead_ms":3}]}
+    });
+    for i in 0..24 {
+        project["tracks"][format!("T{i:02}")] = json!({
+            "stack":{"voices":[[0,0.2,0]],"harmonics":[1,0.25],"seed":i+1},
+            "notes":[[0,0.6,48+i,0.62]],"output":"Group"
+        });
+    }
+    let tracks = &mut project["tracks"];
+    tracks["T00"]["output"] = json!("master");
+    tracks["T01"]["sends"] = json!({"Room":{"gain":-12,"tap":"pre_fader"}});
+    tracks["T01"]["fx"] =
+        json!([{"type":"image","id":"wide","hz":200,"phase":"linear","low":0.0,"high":1.2}]);
+    // T04 delays the rest of Group's ordered mix until the second level.
+    tracks["T04"]["fx"] =
+        json!([{"type":"duck","id":"duck","sidechain":{"source":"T01","tap":"dry"}}]);
+    tracks["T19"]["fx"] =
+        json!([{"type":"duck","id":"pump","sidechain":{"source":"T00","tap":"post_fader"}}]);
+    let doc = parse_project(&project.to_string()).unwrap();
+    let ir = compile_project(&doc, Path::new("."), None).unwrap();
+    let dag = compile_dag(&ir, None).unwrap();
+    assert!(dag.levels[0].len() > 16);
+    let tmp = tempfile::tempdir().unwrap();
+    let mut opts = RenderOptions::new(tmp.path().join("out"));
+    let off = CacheStore::new(tmp.path().join("off"), false);
+    let reference = execute_dag(&ir, &dag, &opts, &off).unwrap();
+    assert_eq!(reference.track_stems_raw.len(), 24);
+    assert!(reference.master_raw.left.iter().any(|v| v.abs() > 0.01));
+    opts.preview = true;
+    let cache = CacheStore::new(tmp.path().join("cache"), true);
+    for (store, warm) in [(&off, false), (&cache, false), (&cache, true)] {
+        let result = execute_dag(&ir, &dag, &opts, store).unwrap();
+        assert_eq!(result.cache_report.node_hits > 0, warm);
+        assert!(result.track_stems_raw.is_empty() && result.bus_stems_raw.is_empty());
+        assert!(reference.master_raw.left == result.master_raw.left);
+        assert!(reference.master_raw.right == result.master_raw.right);
+    }
+}
