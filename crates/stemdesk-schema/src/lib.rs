@@ -23,8 +23,9 @@ pub use ir::{
     CanonicalTrack, DagTopology, NodeId, SidechainEdge, TapKind,
 };
 pub use param::{
-    AutomationCurve, Breakpoint, CurveKind, LfoOnlySpec, LfoRate, LfoShape, LfoSpec, Param,
-    SignalOrParam, eval_breakpoints, interpolate_segment,
+    AutomationCurve, Breakpoint, CurveKind, LfoOnlySpec, LfoRate, LfoShape, LfoSpec,
+    LinearRampOutcome, Param, SignalOrParam, apply_linear_local_ramp, eval_breakpoints,
+    interpolate_segment,
 };
 pub use report::{
     AudioAnalysis, BandDelta, BandMetrics, BandsProfile, BarMetrics, CacheReport, ChannelInventory,
