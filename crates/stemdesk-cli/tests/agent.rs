@@ -3035,13 +3035,14 @@ fn pattern_repeat_attribution_detach_pcm_proof_and_rng_warning() {
     );
     assert_eq!(cmp_late["audio_identical"], false);
 
-    // 5. Splitting a non-last repeat with active humanize emits SUFFIX_RNG_STREAM_CHANGED
-    //    and appends detached + suffix at the end while keeping prefix at index 0.
+    // 5. Splitting a non-last repeat with active humanize is rejected by default
+    //    (NON_PRESERVING_DETACH) and succeeds with `allow_reroll: true` (emitting
+    //    SUFFIX_RNG_STREAM_CHANGED + materializing the detached repeat).
     let pre_mid_rev = run(d, &["get", "pat.json", "bpm"])["rev"]
         .as_str()
         .unwrap()
         .to_owned();
-    let mid_det = run(
+    let mid_err = invoke(
         d,
         &[
             "edit",
@@ -3049,9 +3050,23 @@ fn pattern_repeat_attribution_detach_pcm_proof_and_rng_warning() {
             "--ops",
             r#"{"tracks.HumanLead.clips":{"$detach":{"clip":0,"repeat":1}}}"#,
         ],
+        "",
+        1,
+    );
+    assert_eq!(mid_err["code"], "NON_PRESERVING_DETACH");
+
+    let mid_det = run(
+        d,
+        &[
+            "edit",
+            "pat.json",
+            "--ops",
+            r#"{"tracks.HumanLead.clips":{"$detach":{"clip":0,"repeat":1,"allow_reroll":true}}}"#,
+        ],
     );
     assert_eq!(mid_det["transforms"][0]["detached_clip_index"], 1);
     assert_eq!(mid_det["transforms"][0]["suffix_clip_index"], 2);
+    assert_eq!(mid_det["transforms"][0]["materialized"], true);
     let warns = mid_det["warnings"].as_array().unwrap();
     assert!(
         warns
@@ -3067,7 +3082,8 @@ fn pattern_repeat_attribution_detach_pcm_proof_and_rng_warning() {
     assert_eq!(hclips.len(), 3);
     assert_eq!(hclips[0]["repeat"], 1);
     assert_eq!(hclips[0]["loop_beats"], 4.0);
-    assert_eq!(hclips[1]["start_beat"], 4.0);
+    let det_start = hclips[1]["start_beat"].as_f64().unwrap();
+    assert!((3.9..=4.0).contains(&det_start), "det_start={det_start}");
     assert_eq!(hclips[1]["repeat"], 1);
     assert!(hclips[1]["notes"].is_array());
     assert_eq!(hclips[2]["start_beat"], 8.0);
@@ -3195,4 +3211,424 @@ fn receipt_inspects_take_batch_staleness_legacy_and_missing() {
     // 5. Missing / invalid dir returns RECEIPT_NOT_FOUND
     let err = invoke(d, &["receipt", "does_not_exist"], "", 1);
     assert_eq!(err["code"], "RECEIPT_NOT_FOUND");
+}
+
+#[test]
+fn scoped_clip_swing_compiled_timing_and_stochastic_rejection() {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path();
+    let proj = json!({
+        "format": 2,
+        "bpm": 120,
+        "bars": 4,
+        "tracks": {
+            "Pulse": {
+                "stack": {"voices": [[0, 0.25, 0]], "harmonics": [1.0]},
+                "clips": [{
+                    "start_beat": 3.4,
+                    "notes": [[0.5, 0.2, 36, 1.0]],
+                    "swing": 0.5,
+                    "swing_grid_beats": 0.5
+                }]
+            },
+            "Jitter": {
+                "stack": {"voices": [[0, 0.25, 0]], "harmonics": [1.0]},
+                "clips": [{
+                    "start_beat": 0.0,
+                    "notes": [[0.0, 0.5, 60, 0.8]],
+                    "humanize": {"timing_ms": 8.0, "seed": 7}
+                }]
+            }
+        }
+    });
+    fs::write(
+        d.join("swing.json"),
+        serde_json::to_string_pretty(&proj).unwrap(),
+    )
+    .unwrap();
+
+    // Swung note compiles to 3.4 + (0.5 + 0.5*0.5) = 4.15 (Bar 2!), NOT 3.9 (Bar 1).
+    let g1 = run(
+        d,
+        &[
+            "get",
+            "swing.json",
+            "--bars",
+            "1..2",
+            "tracks.Pulse.clips.0.notes",
+        ],
+    );
+    assert_eq!(g1["values"]["tracks.Pulse.clips.0.notes"]["matched"], 0);
+
+    let g2 = run(
+        d,
+        &[
+            "get",
+            "swing.json",
+            "--bars",
+            "2..3",
+            "tracks.Pulse.clips.0.notes",
+        ],
+    );
+    let bar2 = &g2["values"]["tracks.Pulse.clips.0.notes"];
+    assert_eq!(bar2["matched"], 1);
+    assert_eq!(bar2["notes"][0]["index"], 0);
+    assert_eq!(bar2["notes"][0]["beat"], 0.5);
+    assert!((bar2["notes"][0]["project_beat"].as_f64().unwrap() - 4.15).abs() < 1e-6);
+
+    // `$transform` on Bar 1 matches 0 notes -> key remains 36.
+    let tf1 = run(
+        d,
+        &[
+            "edit",
+            "swing.json",
+            "--ops",
+            r#"{"tracks.Pulse.clips.0.notes":{"$transform":{"bars":[1,2],"transpose":2}}}"#,
+        ],
+    );
+    assert_eq!(tf1["transforms"][0]["matched"], 0);
+    let after1: Value =
+        serde_json::from_str(&fs::read_to_string(d.join("swing.json")).unwrap()).unwrap();
+    assert_eq!(after1["tracks"]["Pulse"]["clips"][0]["notes"][0][2], 36);
+
+    // `$transform` on Bar 2 matches 1 note -> key becomes 38.
+    let tf2 = run(
+        d,
+        &[
+            "edit",
+            "swing.json",
+            "--ops",
+            r#"{"tracks.Pulse.clips.0.notes":{"$transform":{"bars":[2,3],"transpose":2}}}"#,
+        ],
+    );
+    assert_eq!(tf2["transforms"][0]["matched"], 1);
+    let after2: Value =
+        serde_json::from_str(&fs::read_to_string(d.join("swing.json")).unwrap()).unwrap();
+    assert_eq!(after2["tracks"]["Pulse"]["clips"][0]["notes"][0][2], 38);
+
+    // Stochastic timing (`humanize.timing_ms > 0`) rejects bar-scoped `$transform`.
+    let err = invoke(
+        d,
+        &[
+            "edit",
+            "swing.json",
+            "--ops",
+            r#"{"tracks.Jitter.clips.0.notes":{"$transform":{"bars":[1,2],"scale_vel":0.5}}}"#,
+        ],
+        "",
+        1,
+    );
+    assert_eq!(err["code"], "UNSUPPORTED_SCOPED_TIMING");
+}
+
+#[test]
+fn stochastic_detach_preserves_compiled_ir_and_guards_reroll() {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path();
+    let proj = json!({
+        "format": 2,
+        "bpm": 128,
+        "bars": 4,
+        "patterns": {
+            "beat": {
+                "length_beats": 4.0,
+                "notes": [
+                    {"beat": 0.0, "dur": 0.2, "key": 36, "vel": 0.8, "probability": 0.5},
+                    {"beat": 1.0, "dur": 0.2, "key": 36, "vel": 0.8, "probability": 0.5},
+                    {"beat": 2.0, "dur": 0.2, "key": 36, "vel": 0.8, "probability": 0.5},
+                    {"beat": 3.0, "dur": 0.2, "key": 36, "vel": 0.8, "probability": 0.5}
+                ]
+            }
+        },
+        "tracks": {
+            "Pulse": {
+                "stack": {"voices": [[0, 0.25, 0]], "harmonics": [1.0]},
+                "clips": [{
+                    "pattern": "beat",
+                    "repeat": 3,
+                    "humanize": {"timing_ms": 8.0, "velocity": 0.1, "seed": 42}
+                }]
+            }
+        }
+    });
+    let file = d.join("stoch.json");
+    let orig_text = serde_json::to_string_pretty(&proj).unwrap();
+    fs::write(&file, &orig_text).unwrap();
+    let orig_rev = run(d, &["get", "stoch.json", "bpm"])["rev"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Capture full compiled track IR BEFORE detaching repeat 2 (last repeat).
+    let ir_before = run(d, &["show", "stoch.json", "--ir", "--track", "Pulse"]);
+
+    let det = run(
+        d,
+        &[
+            "edit",
+            "stoch.json",
+            "--ops",
+            r#"{"tracks.Pulse.clips":{"$detach":{"clip":0,"repeat":2}}}"#,
+        ],
+    );
+    assert_eq!(det["transforms"][0]["materialized"], true);
+    assert_eq!(det["transforms"][0]["detached_clip_index"], 1);
+    assert!(det.get("warnings").is_none());
+
+    // Capture full compiled track IR AFTER detaching repeat 2 -> identical note count & fields
+    // (within 1e-12 float ULP from `start_beat + local_beat` decomposition).
+    let ir_after = run(d, &["show", "stoch.json", "--ir", "--track", "Pulse"]);
+    let notes_before = ir_before["source"]["notes"].as_array().unwrap();
+    let notes_after = ir_after["source"]["notes"].as_array().unwrap();
+    assert_eq!(notes_after.len(), notes_before.len());
+    for (a, b) in notes_after.iter().zip(notes_before.iter()) {
+        assert!(
+            (a["beat"].as_f64().unwrap() - b["beat"].as_f64().unwrap()).abs() < 1e-12,
+            "beat mismatch: {a} vs {b}"
+        );
+        assert!(
+            (a["velocity"].as_f64().unwrap() - b["velocity"].as_f64().unwrap()).abs() < 1e-12,
+            "vel mismatch: {a} vs {b}"
+        );
+        assert_eq!(a["duration_beats"], b["duration_beats"]);
+        assert_eq!(a["key"], b["key"]);
+        assert_eq!(a["pitch_offset_cents"], b["pitch_offset_cents"]);
+        assert_eq!(a["pan"], b["pan"]);
+        assert_eq!(a["channel"], b["channel"]);
+        assert_eq!(a["slide"], b["slide"]);
+        assert_eq!(a["bend"], b["bend"]);
+    }
+
+    // Undo restores exact original project & rev.
+    let undone = run(d, &["undo", "stoch.json"]);
+    assert_eq!(undone["rev"], orig_rev);
+    assert_eq!(fs::read_to_string(&file).unwrap(), orig_text);
+
+    // Middle repeat (repeat 1) rejected by default (NON_PRESERVING_DETACH), file unchanged.
+    let err = invoke(
+        d,
+        &[
+            "edit",
+            "stoch.json",
+            "--ops",
+            r#"{"tracks.Pulse.clips":{"$detach":{"clip":0,"repeat":1}}}"#,
+        ],
+        "",
+        1,
+    );
+    assert_eq!(err["code"], "NON_PRESERVING_DETACH");
+    assert_eq!(fs::read_to_string(&file).unwrap(), orig_text);
+
+    // Opting in with `allow_reroll: true` succeeds with SUFFIX_RNG_STREAM_CHANGED + materialized.
+    let reroll = run(
+        d,
+        &[
+            "edit",
+            "stoch.json",
+            "--ops",
+            r#"{"tracks.Pulse.clips":{"$detach":{"clip":0,"repeat":1,"allow_reroll":true}}}"#,
+        ],
+    );
+    assert_eq!(reroll["transforms"][0]["materialized"], true);
+    assert!(
+        reroll["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w["code"] == "SUFFIX_RNG_STREAM_CHANGED")
+    );
+}
+
+#[test]
+fn mixed_dry_run_includes_transforms_assignments_and_deletes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path();
+    let proj = json!({
+        "format": 2,
+        "bpm": 120,
+        "bars": 2,
+        "tracks": {
+            "Lead": {
+                "stack": {"voices": [[0, 0.2, 0]], "harmonics": [1.0]},
+                "notes": [[0.0, 1.0, 60, 0.8], [2.0, 1.0, 64, 0.8]]
+            },
+            "Pad": {
+                "stack": {"voices": [[0, 0.2, 0]], "harmonics": [1.0]},
+                "notes": [[0.0, 4.0, 48, 0.6]],
+                "fx": [
+                    {"id": "cut", "type": "hp", "hz": 80.0}
+                ]
+            }
+        }
+    });
+    let file = d.join("mix.json");
+    let orig = serde_json::to_string_pretty(&proj).unwrap();
+    fs::write(&file, &orig).unwrap();
+
+    // Exact 3-op mixed dry-run: `$transform` + scalar assignment + `--delete`
+    let dry = run(
+        d,
+        &[
+            "edit",
+            "mix.json",
+            "--ops",
+            r#"{"tracks.Lead.notes":{"$transform":{"bars":[1,2],"scale_vel":0.8}},"tracks.Pad.mute":true}"#,
+            "--delete",
+            "tracks.Pad.fx.0",
+            "--dry-run",
+        ],
+    );
+    assert_eq!(dry["dry_run"], true);
+    assert_eq!(dry["valid"], true);
+    assert_eq!(dry["operations"], 3);
+    assert!(dry["candidate_rev"].as_str().unwrap().len() == 24);
+    assert_eq!(dry["transforms"].as_array().unwrap().len(), 1);
+    assert_eq!(dry["transforms"][0]["path"], "tracks.Lead.notes");
+    assert_eq!(
+        dry["assignments"],
+        json!([{"path": "tracks.Pad.mute", "value": true}])
+    );
+    assert_eq!(dry["deletes"], json!(["tracks.Pad.fx.0"]));
+    assert_eq!(fs::read_to_string(&file).unwrap(), orig);
+}
+
+#[test]
+fn check_track_onsets_returns_exact_compiled_ir_onsets() {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path();
+    let proj = json!({
+        "format": 2,
+        "bpm": 120,
+        "bars": 4,
+        "tracks": {
+            "Pulse": {
+                "stack": {"voices": [[0, 0.25, 0]], "harmonics": [1.0]},
+                "clips": [{"notes": [[0.0, 1.5, 36, 1.0]], "repeat": 3}]
+            },
+            "ProbKick": {
+                "stack": {"voices": [[0, 0.25, 0]], "harmonics": [1.0]},
+                "notes": [
+                    {"beat": 0.0, "dur": 0.25, "key": 36, "vel": 0.9, "probability": 1.0},
+                    {"beat": 1.0, "dur": 0.25, "key": 36, "vel": 0.9, "probability": 0.0},
+                    {"beat": 2.0, "dur": 0.25, "key": 36, "vel": 0.9, "probability": 1.0},
+                    {"beat": 3.0, "dur": 0.25, "key": 36, "vel": 0.9, "probability": 1.0}
+                ]
+            }
+        }
+    });
+    fs::write(
+        d.join("onsets.json"),
+        serde_json::to_string_pretty(&proj).unwrap(),
+    )
+    .unwrap();
+
+    let c1 = run(d, &["check", "onsets.json", "--track-onsets", "Pulse"]);
+    assert_eq!(c1["track_onsets"]["track"], "Pulse");
+    assert_eq!(c1["track_onsets"]["onsets_beats"], json!([0.0, 1.5, 3.0]));
+
+    let c2 = run(d, &["check", "onsets.json", "--track-onsets", "ProbKick"]);
+    assert_eq!(c2["track_onsets"]["track"], "ProbKick");
+    assert_eq!(c2["track_onsets"]["onsets_beats"], json!([0.0, 2.0, 3.0]));
+
+    let bad = invoke(
+        d,
+        &["check", "onsets.json", "--track-onsets", "Missing"],
+        "",
+        1,
+    );
+    assert_eq!(bad["code"], "TRACK_NOT_FOUND");
+}
+
+#[test]
+fn receipt_bounds_large_edits_by_default_and_supports_full_edits() {
+    let tmp = project();
+    let d = tmp.path();
+
+    // Build a 244-note array payload fitting inside the 1-bar (4-beat) project
+    let big_notes: Vec<Value> = (0..244)
+        .map(|i| json!([(i as f64) * 0.015, 0.01, 48 + (i % 12), 0.7]))
+        .collect();
+    let edit_obj = json!({"tracks.Bass.notes": big_notes});
+    let edit_path = d.join("big_edit.json");
+    fs::write(&edit_path, edit_obj.to_string()).unwrap();
+
+    // 1. Iterate with large 244-note edit -> default receipt bounded, --full-edits untruncated.
+    run(
+        d,
+        &[
+            "iterate",
+            "p.json",
+            "--bars",
+            "1..2",
+            "--file",
+            "big_edit.json",
+            "-o",
+            "big_take",
+        ],
+    );
+    let rec = run(d, &["receipt", "big_take"]);
+    assert!(
+        rec.to_string().len() < 2500,
+        "default take receipt too large: {} bytes",
+        rec.to_string().len()
+    );
+    assert_eq!(
+        rec["edits"]["tracks.Bass.notes"],
+        json!({"type": "array", "count": 244, "truncated": true})
+    );
+    assert!(
+        rec["manifest_path"]
+            .as_str()
+            .unwrap()
+            .ends_with("take.json")
+    );
+    let rec_full = run(d, &["receipt", "big_take", "--full-edits"]);
+    assert_eq!(
+        rec_full["edits"]["tracks.Bass.notes"]
+            .as_array()
+            .unwrap()
+            .len(),
+        244
+    );
+
+    // 2. Batch-ab with large 244-note variant -> default receipt bounded, --full-edits untruncated.
+    let batch_vars_path = d.join("big_variants.json");
+    fs::write(&batch_vars_path, json!([edit_obj]).to_string()).unwrap();
+    run(
+        d,
+        &[
+            "batch-ab",
+            "p.json",
+            "--bars",
+            "1..2",
+            "--file",
+            "big_variants.json",
+            "-o",
+            "big_batch",
+        ],
+    );
+    let brec = run(d, &["receipt", "big_batch"]);
+    assert!(
+        brec.to_string().len() < 2500,
+        "default batch receipt too large: {} bytes",
+        brec.to_string().len()
+    );
+    assert_eq!(
+        brec["variants"][0]["edits"]["tracks.Bass.notes"],
+        json!({"type": "array", "count": 244, "truncated": true})
+    );
+    assert!(
+        brec["manifest_path"]
+            .as_str()
+            .unwrap()
+            .ends_with("batch.json")
+    );
+    let brec_full = run(d, &["receipt", "big_batch", "--full-edits"]);
+    assert_eq!(
+        brec_full["variants"][0]["edits"]["tracks.Bass.notes"]
+            .as_array()
+            .unwrap()
+            .len(),
+        244
+    );
 }

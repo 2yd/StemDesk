@@ -24,10 +24,11 @@ use crate::param::{
 use crate::spec::{
     AudioClipSpec, BusSpec, ClapFxSpec, ClapInstrumentSpec, DrumRackSpec, FxBranchSpec,
     FxChainSpec, FxSpec, FxV1, MacroBindingSpec, MacroCurve, MacroSpec, MasterSpec, MidiClipSpec,
-    ModularNodeSpec, ModularSpec, NoteBendInput, NoteBendPoint, NoteBendTimeUnit, NoteInput,
-    NoteKey, ParamTargets, PatternSpec, PolyphonyMode, PresetRef, ProjectDocument, ProjectV1,
-    ProjectV2, RoomMode, SamplerSpec, SendSpec, SendTap, SidechainSpec, SidechainTap, StackSpec,
-    StretchMode, SubgraphSpec, TrackClipSpec, TrackMacroEntry, TrackSpec, TrackV1,
+    ModularNodeSpec, ModularSpec, NoteBendDetailedSpec, NoteBendInput, NoteBendPoint,
+    NoteBendTimeUnit, NoteInput, NoteKey, ParamTargets, PatternSpec, PolyphonyMode, PresetRef,
+    ProjectDocument, ProjectV1, ProjectV2, RichNoteSpec, RoomMode, SamplerSpec, SendSpec, SendTap,
+    SidechainSpec, SidechainTap, StackSpec, StretchMode, SubgraphSpec, TrackClipSpec,
+    TrackMacroEntry, TrackSpec, TrackV1,
 };
 use crate::tempo::{TempoMap, TimeSig};
 
@@ -2012,15 +2013,33 @@ struct ProtoNote {
     probability: f64,
 }
 
-fn lower_midi_clip(
+#[inline]
+fn apply_clip_swing(local_beat: f64, swing: f64, swing_grid_beats: f64) -> f64 {
+    if swing > 0.0 {
+        let grid_pos = local_beat / swing_grid_beats;
+        let nearest = grid_pos.round();
+        if (grid_pos - nearest).abs() < 1e-3 && (nearest as i64).rem_euclid(2) == 1 {
+            return local_beat + swing * swing_grid_beats;
+        }
+    }
+    local_beat
+}
+
+fn midi_clip_rng_seed(track_name: &str, clip_idx: usize, mc: &MidiClipSpec) -> u64 {
+    let mut seed_val = mc.humanize.as_ref().map_or(0u64, |h| h.seed);
+    for b in track_name.as_bytes() {
+        seed_val = seed_val.wrapping_mul(0x100000001b3) ^ (*b as u64);
+    }
+    seed_val ^ (clip_idx as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+}
+
+fn prepare_midi_clip_proto(
     track_name: &str,
     clip_idx: usize,
     mc: &MidiClipSpec,
     patterns: &BTreeMap<String, PatternSpec>,
     zone_map: Option<&BTreeMap<String, u8>>,
-    tempo_map: &TempoMap,
-    out: &mut Vec<CanonicalNoteEvent>,
-) -> Result<(), SchemaError> {
+) -> Result<(Vec<ProtoNote>, f64), SchemaError> {
     if mc.pattern.is_some() == mc.notes.is_some() {
         return Err(SchemaError::validation(format!(
             "{track_name}: clip[{clip_idx}] must specify exactly one of `pattern` or `notes`"
@@ -2071,17 +2090,26 @@ fn lower_midi_clip(
         validate_finite_range(h.velocity, 0.0, 1.0, "humanize.velocity")?;
     }
 
-    // Deterministic RNG seeded by (track_name, clip_idx, humanize.seed)
-    let mut seed_val = mc.humanize.as_ref().map_or(0u64, |h| h.seed);
-    for b in track_name.as_bytes() {
-        seed_val = seed_val.wrapping_mul(0x100000001b3) ^ (*b as u64);
-    }
-    seed_val ^= (clip_idx as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-    let mut rng = ChaCha8Rng::seed_from_u64(seed_val);
+    Ok((base_notes, loop_beats))
+}
 
-    for rep in 0..mc.repeat {
+#[allow(clippy::too_many_arguments)]
+fn lower_midi_clip_reps(
+    track_name: &str,
+    clip_idx: usize,
+    mc: &MidiClipSpec,
+    base_notes: &[ProtoNote],
+    loop_beats: f64,
+    tempo_map: &TempoMap,
+    rep_limit: u32,
+    only_rep: Option<u32>,
+    out: &mut Vec<CanonicalNoteEvent>,
+) -> Result<(), SchemaError> {
+    let mut rng = ChaCha8Rng::seed_from_u64(midi_clip_rng_seed(track_name, clip_idx, mc));
+
+    for rep in 0..rep_limit {
         let rep_offset = mc.start_beat + (rep as f64) * loop_beats;
-        for proto in &base_notes {
+        for proto in base_notes {
             // Transpose: strictly fail validation if outside 0..=127 (#9)
             let transposed = (proto.event.key as i16) + (mc.transpose as i16);
             if !(0..=127).contains(&transposed) {
@@ -2099,14 +2127,7 @@ fn lower_midi_clip(
             }
 
             // Swing: shift odd grid positions
-            let mut local_beat = proto.event.beat;
-            if mc.swing > 0.0 {
-                let grid_pos = local_beat / mc.swing_grid_beats;
-                let nearest = grid_pos.round();
-                if (grid_pos - nearest).abs() < 1e-3 && (nearest as i64).rem_euclid(2) == 1 {
-                    local_beat += mc.swing * mc.swing_grid_beats;
-                }
-            }
+            let local_beat = apply_clip_swing(proto.event.beat, mc.swing, mc.swing_grid_beats);
 
             let mut abs_beat = rep_offset + local_beat;
             let mut vel = (proto.event.velocity * mc.velocity_scale).clamp(1e-4, 1.0);
@@ -2125,20 +2146,490 @@ fn lower_midi_clip(
                 }
             }
 
-            out.push(CanonicalNoteEvent {
-                beat: abs_beat,
-                duration_beats: proto.event.duration_beats,
-                key: transposed as u8,
-                velocity: vel,
-                pitch_offset_cents: proto.event.pitch_offset_cents,
-                pan: proto.event.pan,
-                channel: proto.event.channel,
-                slide: proto.event.slide,
-                bend: proto.event.bend.clone(),
-            });
+            if only_rep.is_none_or(|target| target == rep) {
+                out.push(CanonicalNoteEvent {
+                    beat: abs_beat,
+                    duration_beats: proto.event.duration_beats,
+                    key: transposed as u8,
+                    velocity: vel,
+                    pitch_offset_cents: proto.event.pitch_offset_cents,
+                    pan: proto.event.pan,
+                    channel: proto.event.channel,
+                    slide: proto.event.slide,
+                    bend: proto.event.bend.clone(),
+                });
+            }
         }
     }
     Ok(())
+}
+
+fn lower_midi_clip(
+    track_name: &str,
+    clip_idx: usize,
+    mc: &MidiClipSpec,
+    patterns: &BTreeMap<String, PatternSpec>,
+    zone_map: Option<&BTreeMap<String, u8>>,
+    tempo_map: &TempoMap,
+    out: &mut Vec<CanonicalNoteEvent>,
+) -> Result<(), SchemaError> {
+    let (base_notes, loop_beats) =
+        prepare_midi_clip_proto(track_name, clip_idx, mc, patterns, zone_map)?;
+    lower_midi_clip_reps(
+        track_name,
+        clip_idx,
+        mc,
+        &base_notes,
+        loop_beats,
+        tempo_map,
+        mc.repeat,
+        None,
+        out,
+    )
+}
+
+/// Compiled project-beat timing for one source note inside an inline single-repeat `MidiClipSpec`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct CompiledClipNoteTiming {
+    pub source_idx: usize,
+    pub local_beat: f64,
+    pub swung_local_beat: f64,
+    pub compiled_beat: f64,
+    pub compiled_end_beat: f64,
+    pub duration_beats: f64,
+    pub key: u8,
+    pub velocity: f64,
+    pub probability: f64,
+}
+
+/// Timing analysis for an inline single-repeat `MidiClipSpec` (`pattern.is_none()`, `repeat == 1`),
+/// sharing `validate.rs`'s exact `swing`, `transpose`, and `velocity_scale` compiler rules.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct CompiledInlineClipTimings {
+    pub start_beat: f64,
+    pub has_stochastic_timing: bool,
+    pub has_stochastic_velocity: bool,
+    pub has_probability: bool,
+    pub notes: Vec<CompiledClipNoteTiming>,
+}
+
+/// Maps each source note of an inline `MidiClipSpec` (`pattern.is_none()`, `repeat == 1`)
+/// to its exact compiled project onset & end beats using `validate.rs`'s clip-lowering math.
+pub fn compile_inline_midi_clip_note_timings(
+    track_name: &str,
+    clip: &MidiClipSpec,
+) -> Result<CompiledInlineClipTimings, SchemaError> {
+    if clip.pattern.is_some() || clip.notes.is_none() {
+        return Err(SchemaError::validation(format!(
+            "{track_name}: compile_inline_midi_clip_note_timings requires an inline `notes` clip without `pattern`"
+        )));
+    }
+    if clip.repeat != 1 {
+        return Err(SchemaError::validation(format!(
+            "{track_name}: compile_inline_midi_clip_note_timings requires `repeat == 1` (got {})",
+            clip.repeat
+        )));
+    }
+    validate_finite_range(clip.start_beat, 0.0, 1e6, "clip.start_beat")?;
+    validate_finite_range(clip.velocity_scale, 1e-4, 16.0, "clip.velocity_scale")?;
+    validate_finite_range(clip.swing, 0.0, 0.5, "clip.swing")?;
+    validate_finite_range(clip.swing_grid_beats, 1e-4, 16.0, "clip.swing_grid_beats")?;
+    if let Some(h) = &clip.humanize {
+        validate_finite_range(h.timing_ms, 0.0, 250.0, "humanize.timing_ms")?;
+        validate_finite_range(h.velocity, 0.0, 1.0, "humanize.velocity")?;
+    }
+
+    let raw_notes = clip.notes.as_ref().unwrap();
+    let mut notes = Vec::with_capacity(raw_notes.len());
+    let mut has_probability = false;
+    for (source_idx, n) in raw_notes.iter().enumerate() {
+        let prob = match n {
+            NoteInput::Rich(r) => r.probability,
+            NoteInput::Tuple(_) => 1.0,
+        };
+        if prob < 1.0 {
+            has_probability = true;
+        }
+        let ev = parse_note_input(track_name, n)?;
+        let transposed = (ev.key as i16) + (clip.transpose as i16);
+        if !(0..=127).contains(&transposed) {
+            return Err(SchemaError::validation(format!(
+                "{track_name}: clip transpose {} moves key {} outside 0..=127 ({transposed})",
+                clip.transpose, ev.key
+            )));
+        }
+        let swung_local_beat = apply_clip_swing(ev.beat, clip.swing, clip.swing_grid_beats);
+        let compiled_beat = clip.start_beat + swung_local_beat;
+        let compiled_end_beat = compiled_beat + ev.duration_beats;
+        let velocity = (ev.velocity * clip.velocity_scale).clamp(1e-4, 1.0);
+        notes.push(CompiledClipNoteTiming {
+            source_idx,
+            local_beat: ev.beat,
+            swung_local_beat,
+            compiled_beat,
+            compiled_end_beat,
+            duration_beats: ev.duration_beats,
+            key: transposed as u8,
+            velocity,
+            probability: prob,
+        });
+    }
+
+    let has_stochastic_timing = clip.humanize.as_ref().is_some_and(|h| h.timing_ms > 0.0);
+    let has_stochastic_velocity = clip.humanize.as_ref().is_some_and(|h| h.velocity > 0.0);
+
+    Ok(CompiledInlineClipTimings {
+        start_beat: clip.start_beat,
+        has_stochastic_timing,
+        has_stochastic_velocity,
+        has_probability,
+        notes,
+    })
+}
+
+fn extract_track_zone_map_in_memory(
+    track: &TrackSpec,
+) -> Result<Option<BTreeMap<String, u8>>, SchemaError> {
+    let resolve_root = |key: Option<&NoteKey>,
+                        key_range: Option<&[NoteKey; 2]>,
+                        root_key: Option<&NoteKey>|
+     -> Result<Option<u8>, SchemaError> {
+        let key_lo = match (key, key_range) {
+            (Some(k), None) => Some(parse_note_key(k)?),
+            (None, Some([lo, _])) => Some(parse_note_key(lo)?),
+            _ => None,
+        };
+        match root_key {
+            Some(rk) => Ok(Some(parse_note_key(rk)?)),
+            None => Ok(key_lo),
+        }
+    };
+    if let Some(s) = &track.sampler {
+        let mut zm = BTreeMap::new();
+        for z in &s.zones {
+            if let Some(zname) = &z.name
+                && let Some(root) =
+                    resolve_root(z.key.as_ref(), z.key_range.as_ref(), z.root_key.as_ref())?
+            {
+                zm.insert(zname.clone(), root);
+            }
+        }
+        return Ok(Some(zm));
+    }
+    if let Some(dr) = &track.drum_rack {
+        let mut zm = BTreeMap::new();
+        for pad in &dr.pads {
+            if let Some(pname) = &pad.name
+                && let Some(root) = resolve_root(
+                    pad.key.as_ref(),
+                    pad.key_range.as_ref(),
+                    pad.root_key.as_ref(),
+                )?
+            {
+                zm.insert(pname.clone(), root);
+            }
+        }
+        return Ok(Some(zm));
+    }
+    Ok(None)
+}
+
+fn canonical_event_to_note_input(ev: &CanonicalNoteEvent, clip_start_beat: f64) -> NoteInput {
+    let rel_beat = (ev.beat - clip_start_beat).max(0.0);
+    if ev.pitch_offset_cents == 0.0
+        && ev.pan == 0.0
+        && ev.channel == 0
+        && !ev.slide
+        && ev.bend.is_none()
+    {
+        NoteInput::Tuple([rel_beat, ev.duration_beats, ev.key as f64, ev.velocity])
+    } else {
+        let bend = ev.bend.as_ref().map(|b| {
+            NoteBendInput::Detailed(NoteBendDetailedSpec {
+                unit: b.unit,
+                points: b.points.clone(),
+            })
+        });
+        NoteInput::Rich(RichNoteSpec {
+            beat: rel_beat,
+            dur: ev.duration_beats,
+            key: NoteKey::Midi(ev.key),
+            vel: ev.velocity,
+            pitch_cents: ev.pitch_offset_cents,
+            pan: ev.pan,
+            probability: 1.0,
+            channel: ev.channel,
+            slide: ev.slide,
+            bend,
+        })
+    }
+}
+
+/// Realized single-repeat clip produced by `realize_clip_repeat_for_detach` using the compiler's
+/// exact RNG, `humanize`, `probability`, `swing`, `transpose`, and `velocity_scale` pipeline.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct RealizedDetachClip {
+    pub clip_idx: usize,
+    pub repeat_idx: usize,
+    pub orig_repeat: u32,
+    pub loop_beats: f64,
+    pub nominal_start_beat: f64,
+    pub detached_start_beat: f64,
+    pub is_stochastic: bool,
+    pub has_prefix: bool,
+    pub has_suffix: bool,
+    /// Fully realized single-repeat inline `MidiClipSpec` reproducing repetition `repeat_idx`
+    /// identically (with `humanize: None`, `swing: 0.0`, `transpose: 0`, `velocity_scale: 1.0`,
+    /// `repeat: 1`, and `probability: 1.0` baked into `notes`).
+    pub realized_clip: MidiClipSpec,
+    /// Number of surviving `CanonicalNoteEvent`s realized for `repeat_idx`.
+    pub realized_event_count: usize,
+}
+
+/// Realizes repetition `repeat_idx` of `tracks[track_id].clips[clip_idx]` using the compiler's
+/// exact `ChaCha8Rng` + `swing` + `humanize` + `probability` + `transpose` + `velocity_scale`
+/// loop over `rep = 0..=repeat_idx`.
+pub fn realize_clip_repeat_for_detach(
+    project: &ProjectV2,
+    track_id: &str,
+    clip_idx: usize,
+    repeat_idx: usize,
+) -> Result<RealizedDetachClip, SchemaError> {
+    let track = project
+        .tracks
+        .get(track_id)
+        .ok_or_else(|| SchemaError::validation(format!("Unknown track {track_id:?}")))?;
+    let clips = track.clips.as_ref().ok_or_else(|| {
+        SchemaError::validation(format!("{track_id}: track has no `clips` array"))
+    })?;
+    let tc = clips.get(clip_idx).ok_or_else(|| {
+        SchemaError::validation(format!(
+            "{track_id}: clip index {clip_idx} out of bounds (len {})",
+            clips.len()
+        ))
+    })?;
+    let TrackClipSpec::Midi(mc) = tc else {
+        return Err(SchemaError::validation(format!(
+            "{track_id}: clip[{clip_idx}] is an audio clip, not a MIDI clip"
+        )));
+    };
+    if repeat_idx >= mc.repeat as usize {
+        return Err(SchemaError::validation(format!(
+            "{track_id}: clip[{clip_idx}] repeat index {repeat_idx} out of bounds (repeat={})",
+            mc.repeat
+        )));
+    }
+
+    let tempo_map = tempo_map_from_project_v2(project)?;
+    let zone_map = extract_track_zone_map_in_memory(track)?;
+    let (base_notes, loop_beats) =
+        prepare_midi_clip_proto(track_id, clip_idx, mc, &project.patterns, zone_map.as_ref())?;
+
+    let has_stochastic_humanize = mc
+        .humanize
+        .as_ref()
+        .is_some_and(|h| h.timing_ms > 0.0 || h.velocity > 0.0);
+    let has_probability = base_notes.iter().any(|p| p.probability < 1.0);
+    let is_stochastic = has_stochastic_humanize || has_probability;
+
+    let mut realized_events = Vec::new();
+    lower_midi_clip_reps(
+        track_id,
+        clip_idx,
+        mc,
+        &base_notes,
+        loop_beats,
+        &tempo_map,
+        (repeat_idx as u32) + 1,
+        Some(repeat_idx as u32),
+        &mut realized_events,
+    )?;
+
+    let nominal_start_beat = mc.start_beat + (repeat_idx as f64) * loop_beats;
+    let min_abs_beat = realized_events
+        .iter()
+        .map(|ev| ev.beat)
+        .fold(nominal_start_beat, f64::min);
+    // Shift start_beat down cleanly when negative timing humanization nudged a beat-0 note
+    // earlier than nominal_start_beat so every relative beat stays >= 0.0 and compiles back
+    // to the exact same absolute beat.
+    let detached_start_beat = nominal_start_beat.min(min_abs_beat).max(0.0);
+    let realized_notes: Vec<NoteInput> = realized_events
+        .iter()
+        .map(|ev| canonical_event_to_note_input(ev, detached_start_beat))
+        .collect();
+    let realized_clip = MidiClipSpec {
+        pattern: None,
+        notes: Some(realized_notes),
+        start_beat: detached_start_beat,
+        repeat: 1,
+        loop_beats: Some(loop_beats),
+        transpose: 0,
+        velocity_scale: 1.0,
+        swing: 0.0,
+        swing_grid_beats: mc.swing_grid_beats,
+        humanize: None,
+    };
+
+    Ok(RealizedDetachClip {
+        clip_idx,
+        repeat_idx,
+        orig_repeat: mc.repeat,
+        loop_beats,
+        nominal_start_beat,
+        detached_start_beat,
+        is_stochastic,
+        has_prefix: repeat_idx > 0,
+        has_suffix: repeat_idx + 1 < mc.repeat as usize,
+        realized_clip,
+        realized_event_count: realized_events.len(),
+    })
+}
+
+/// Returns the sorted compiled project-beat note onsets for `track_id` using the schema
+/// compiler's exact lowering (`Track.start`, `patterns`/`steps`, `loop_beats`, `swing`,
+/// `probability`, and `humanize`), without validating unrelated tracks' external audio files.
+/// For tracks sourced from external `.mid` files, use `compiled_track_note_onsets_with_validator`.
+pub fn compiled_track_note_onsets(
+    doc: &ProjectDocument,
+    track_id: &str,
+) -> Result<Vec<f64>, SchemaError> {
+    compiled_track_note_onsets_with_validator(doc, Path::new("."), None, track_id)
+}
+
+/// Same as `compiled_track_note_onsets`, accepting an optional `base_dir` and `AssetValidator`
+/// so external `.mid` tracks can also be lowered cleanly.
+pub fn compiled_track_note_onsets_with_validator(
+    doc: &ProjectDocument,
+    base_dir: &Path,
+    validator: Option<&dyn AssetValidator>,
+    track_id: &str,
+) -> Result<Vec<f64>, SchemaError> {
+    match doc {
+        ProjectDocument::V1(p) => {
+            let t = p
+                .tracks
+                .get(track_id)
+                .ok_or_else(|| SchemaError::validation(format!("Unknown track {track_id:?}")))?;
+            let tempo_map = TempoMap::constant(p.bpm, TimeSig::default())?;
+            let musical_beats = (p.bars as f64) * tempo_map.beats_per_bar();
+            let total_secs = tempo_map.beat_to_seconds(musical_beats) + p.tail;
+            let total_frames = (total_secs * (DEFAULT_SAMPLE_RATE as f64)).round() as u64;
+            if t.file.is_some() {
+                return Ok(Vec::new());
+            }
+            validate_finite_range(t.start, 0.0, musical_beats - 1e-6, "start")?;
+            let mut notes: Vec<CanonicalNoteEvent> = if let Some(list) = &t.notes {
+                let mut out = Vec::with_capacity(list.len());
+                for &[b, d, k_f, v] in list {
+                    validate_finite_range(b, 0.0, 1e6, "beat")?;
+                    validate_finite_range(d, 1e-5, 1e6, "duration")?;
+                    if !k_f.is_finite() || k_f.fract() != 0.0 || !(0.0..=127.0).contains(&k_f) {
+                        return Err(SchemaError::validation(format!(
+                            "{track_id}: Expected integer MIDI key 0..=127, got {k_f}"
+                        )));
+                    }
+                    validate_finite_range(v, 1e-5, 1.0, "velocity")?;
+                    out.push(CanonicalNoteEvent {
+                        beat: b + t.start,
+                        duration_beats: d,
+                        key: k_f as u8,
+                        velocity: v,
+                        pitch_offset_cents: 0.0,
+                        pan: 0.0,
+                        channel: 0,
+                        slide: false,
+                        bend: None,
+                    });
+                }
+                out
+            } else if let Some(midi_str) = &t.midi {
+                let v = validator.ok_or_else(|| {
+                    SchemaError::UnsupportedFeature(format!(
+                        "{track_id}: compiling external MIDI file {midi_str:?} requires an AssetValidator"
+                    ))
+                })?;
+                let midi_path = resolve_asset(base_dir, midi_str)?;
+                let loaded = v
+                    .load_midi_notes(&midi_path, t.midi_track)
+                    .map_err(|message| SchemaError::AssetError {
+                        path: midi_path.display().to_string(),
+                        message,
+                    })?;
+                loaded
+                    .into_iter()
+                    .map(|n| CanonicalNoteEvent {
+                        beat: n.beat + t.start,
+                        duration_beats: n.duration_beats,
+                        key: n.key,
+                        velocity: n.velocity,
+                        pitch_offset_cents: 0.0,
+                        pan: 0.0,
+                        channel: n.channel,
+                        slide: false,
+                        bend: None,
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let total_secs_limit = (total_frames as f64) / (DEFAULT_SAMPLE_RATE as f64) + 2e-5;
+            for note in &notes {
+                if note.beat >= musical_beats
+                    || tempo_map.beat_to_seconds(note.beat + note.duration_beats) > total_secs_limit
+                {
+                    return Err(SchemaError::validation(format!(
+                        "{track_id}: note outside timeline at beat {}",
+                        note.beat - t.start
+                    )));
+                }
+            }
+            sort_notes(&mut notes);
+            Ok(notes.into_iter().map(|n| n.beat).collect())
+        }
+        ProjectDocument::V2(p) => {
+            let t = p
+                .tracks
+                .get(track_id)
+                .ok_or_else(|| SchemaError::validation(format!("Unknown track {track_id:?}")))?;
+            if t.file.is_some()
+                || t.clips
+                    .as_ref()
+                    .is_some_and(|c| c.iter().all(|x| matches!(x, TrackClipSpec::Audio(_))))
+            {
+                return Ok(Vec::new());
+            }
+            if t.midi.is_some() && validator.is_none() {
+                return Err(SchemaError::UnsupportedFeature(format!(
+                    "{track_id}: compiling external MIDI file requires an AssetValidator"
+                )));
+            }
+            let tempo_map = tempo_map_from_project_v2(p)?;
+            let (total_bars, _) = resolve_sections_and_bars(p.bars, p.sections.as_deref())?;
+            let musical_beats = (total_bars as f64) * tempo_map.beats_per_bar();
+            let total_secs = tempo_map.beat_to_seconds(musical_beats) + p.tail;
+            let total_frames = (total_secs * (p.sample_rate as f64)).round() as u64;
+            let zone_map = extract_track_zone_map_in_memory(t)?;
+            let allow_empty_notes = matches!(
+                t.modular.as_ref().map(|m| m.polyphony),
+                Some(PolyphonyMode::Drone)
+            );
+            let notes = lower_v2_performance(
+                track_id,
+                t,
+                &p.patterns,
+                zone_map.as_ref(),
+                base_dir,
+                &tempo_map,
+                p.sample_rate,
+                musical_beats,
+                total_frames,
+                allow_empty_notes,
+                validator,
+            )?;
+            Ok(notes.into_iter().map(|n| n.beat).collect())
+        }
+    }
 }
 
 fn expand_pattern(
@@ -9109,6 +9600,207 @@ mod tests {
             )
             .unwrap_err();
         assert!(err.to_string().contains("UNKNOWN_PATH"), "got {err}");
+    }
+
+    #[test]
+    fn test_pr5_compile_inline_midi_clip_note_timings_swing_repro() {
+        // Exact Codex repro: start_beat=3.4, notes=[[0.5, 0.2, 36, 1]], swing=0.5, swing_grid_beats=0.5
+        // compiles to onset beat 4.15 (Bar 2), NOT 3.9 (Bar 1)!
+        let json = r#"{
+            "format": 2,
+            "bpm": 120,
+            "bars": 2,
+            "tracks": {
+                "Kick": {
+                    "stack": {"voices": [[0, 1, 0]], "harmonics": [1.0]},
+                    "clips": [
+                        {
+                            "start_beat": 3.4,
+                            "notes": [[0.5, 0.2, 36, 1.0]],
+                            "swing": 0.5,
+                            "swing_grid_beats": 0.5
+                        }
+                    ]
+                }
+            }
+        }"#;
+        let doc = parse_project(json).unwrap();
+        let ProjectDocument::V2(ref p) = doc else {
+            panic!("expected V2");
+        };
+        let TrackClipSpec::Midi(ref mc) = p.tracks["Kick"].clips.as_ref().unwrap()[0] else {
+            panic!("expected Midi clip");
+        };
+
+        let timings = compile_inline_midi_clip_note_timings("Kick", mc).unwrap();
+        assert!(!timings.has_stochastic_timing);
+        assert!(!timings.has_stochastic_velocity);
+        assert!(!timings.has_probability);
+        assert_eq!(timings.notes.len(), 1);
+        assert_eq!(timings.notes[0].source_idx, 0);
+        assert!((timings.notes[0].compiled_beat - 4.15).abs() < 1e-12);
+        assert!((timings.notes[0].compiled_end_beat - 4.35).abs() < 1e-12);
+
+        // Matches full compiled IR exactly
+        let ir = compile_project(&doc, Path::new("."), None).unwrap();
+        let ir_notes = ir.tracks["Kick"].source.notes();
+        assert_eq!(ir_notes.len(), 1);
+        assert!((ir_notes[0].beat - timings.notes[0].compiled_beat).abs() < 1e-12);
+    }
+
+    #[test]
+    fn test_pr5_realize_clip_repeat_for_detach_stochastic_ir_identity() {
+        // Exact Codex repro: 4-bar 128 BPM Pulse clip with repeat=3, seed=42, timing_ms=8,
+        // velocity=0.1, 4 rich notes at beats 0,1,2,3 (dur=0.2, key=36, vel=0.8, probability=0.5)
+        let json = r#"{
+            "format": 2,
+            "bpm": 128,
+            "bars": 4,
+            "patterns": {
+                "beat": {
+                    "length_beats": 4.0,
+                    "notes": [
+                        {"beat": 0.0, "dur": 0.2, "key": 36, "vel": 0.8, "probability": 0.5, "pitch_cents": 15.0, "pan": -0.2, "slide": true},
+                        {"beat": 1.0, "dur": 0.2, "key": 36, "vel": 0.8, "probability": 0.5},
+                        {"beat": 2.0, "dur": 0.2, "key": 36, "vel": 0.8, "probability": 0.5, "bend": [[0.0, 0.0], [0.1, -200.0]]},
+                        {"beat": 3.0, "dur": 0.2, "key": 36, "vel": 0.8, "probability": 0.5}
+                    ]
+                }
+            },
+            "tracks": {
+                "Pulse": {
+                    "stack": {"voices": [[0, 1, 0]], "harmonics": [1.0]},
+                    "clips": [
+                        {
+                            "pattern": "beat",
+                            "start_beat": 0.0,
+                            "repeat": 3,
+                            "humanize": {"timing_ms": 8.0, "velocity": 0.1, "seed": 42}
+                        }
+                    ]
+                }
+            }
+        }"#;
+        let orig_doc = parse_project(json).unwrap();
+        let orig_ir = compile_project(&orig_doc, Path::new("."), None).unwrap();
+        let orig_notes = orig_ir.tracks["Pulse"].source.notes().to_vec();
+
+        let ProjectDocument::V2(mut detached_proj) = orig_doc.clone() else {
+            panic!("expected V2");
+        };
+        let realized = realize_clip_repeat_for_detach(&detached_proj, "Pulse", 0, 2).unwrap();
+        assert!(realized.is_stochastic);
+        assert!(realized.has_prefix);
+        assert!(!realized.has_suffix);
+        assert!(realized.realized_clip.humanize.is_none());
+        assert_eq!(realized.realized_clip.repeat, 1);
+        assert_eq!(realized.realized_clip.swing, 0.0);
+        assert_eq!(realized.realized_clip.transpose, 0);
+        assert_eq!(realized.realized_clip.velocity_scale, 1.0);
+
+        // Mutate clips: keep prefix [0..2) in place at clip_idx=0, append realized_clip at clip_idx=1
+        {
+            let clips = detached_proj
+                .tracks
+                .get_mut("Pulse")
+                .unwrap()
+                .clips
+                .as_mut()
+                .unwrap();
+            if let TrackClipSpec::Midi(mc) = &mut clips[0] {
+                mc.repeat = 2;
+            }
+            clips.push(TrackClipSpec::Midi(realized.realized_clip.clone()));
+        }
+
+        let detached_doc = ProjectDocument::V2(detached_proj);
+        let detached_ir = compile_project(&detached_doc, Path::new("."), None).unwrap();
+        let detached_notes = detached_ir.tracks["Pulse"].source.notes();
+
+        // Exact IR identity across every note and every expressive field!
+        assert_eq!(
+            detached_notes.len(),
+            orig_notes.len(),
+            "detached track note count must match original IR exactly"
+        );
+        for (idx, (a, b)) in orig_notes.iter().zip(detached_notes.iter()).enumerate() {
+            assert!(
+                (a.beat - b.beat).abs() < 1e-12,
+                "note[{idx}] beat mismatch: {} vs {}",
+                a.beat,
+                b.beat
+            );
+            assert!((a.duration_beats - b.duration_beats).abs() < 1e-12);
+            assert_eq!(a.key, b.key);
+            assert!((a.velocity - b.velocity).abs() < 1e-12);
+            assert!((a.pitch_offset_cents - b.pitch_offset_cents).abs() < 1e-12);
+            assert!((a.pan - b.pan).abs() < 1e-12);
+            assert_eq!(a.channel, b.channel);
+            assert_eq!(a.slide, b.slide);
+            assert_eq!(a.bend, b.bend);
+        }
+    }
+
+    #[test]
+    fn test_pr5_compiled_track_note_onsets_matches_compiler_without_unrelated_assets() {
+        let json = r#"{
+            "format": 2,
+            "bpm": 120,
+            "bars": 4,
+            "patterns": {
+                "p": {
+                    "length_beats": 4.0,
+                    "steps": {
+                        "step_beats": 0.5,
+                        "lanes": {"C2": "x.x.|..x~"}
+                    }
+                }
+            },
+            "tracks": {
+                "Kick": {
+                    "stack": {"voices": [[0, 1, 0]], "harmonics": [1.0]},
+                    "clips": [
+                        {
+                            "pattern": "p",
+                            "start_beat": 0.0,
+                            "repeat": 2,
+                            "swing": 0.25,
+                            "swing_grid_beats": 0.5,
+                            "humanize": {"timing_ms": 5.0, "velocity": 0.05, "seed": 7}
+                        }
+                    ]
+                },
+                "Shifted": {
+                    "stack": {"voices": [[0, 1, 0]], "harmonics": [1.0]},
+                    "start": 4.0,
+                    "notes": [[0.0, 0.5, 48, 0.9], [2.0, 0.5, 50, 0.8]]
+                },
+                "MissingAudio": {
+                    "file": "does_not_exist_on_disk.wav"
+                }
+            }
+        }"#;
+        let doc = parse_project(json).unwrap();
+        let kick_onsets = compiled_track_note_onsets(&doc, "Kick").unwrap();
+        assert_eq!(kick_onsets.len(), 6);
+        let shifted_onsets = compiled_track_note_onsets(&doc, "Shifted").unwrap();
+        assert_eq!(shifted_onsets, vec![4.0, 6.0]);
+        let audio_onsets = compiled_track_note_onsets(&doc, "MissingAudio").unwrap();
+        assert!(audio_onsets.is_empty());
+
+        // Compare Kick onsets against full compile_project (dropping MissingAudio so compile_project passes)
+        let ProjectDocument::V2(mut p_clean) = doc else {
+            panic!("expected V2");
+        };
+        p_clean.tracks.remove("MissingAudio");
+        let ir = compile_project(&ProjectDocument::V2(p_clean), Path::new("."), None).unwrap();
+        let ir_kick: Vec<f64> = ir.tracks["Kick"]
+            .source
+            .notes()
+            .iter()
+            .map(|n| n.beat)
+            .collect();
+        assert_eq!(kick_onsets, ir_kick);
     }
 
     #[test]

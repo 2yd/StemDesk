@@ -149,7 +149,12 @@ enum Command {
     },
 
     /// Validate project schema, assets, and DAG acyclicity
-    Check { file: PathBuf },
+    Check {
+        file: PathBuf,
+        /// Include compiled note onset beats for this track ID
+        #[arg(long)]
+        track_onsets: Option<String>,
+    },
 
     /// Render an offline, interactive HTML view of a project and its stems
     View {
@@ -200,6 +205,9 @@ enum Command {
     Receipt {
         /// Take directory (report.json / take.json) or batch directory (batch.json)
         dir: PathBuf,
+        /// Return untruncated raw edit payloads instead of compact bounded summaries
+        #[arg(long)]
+        full_edits: bool,
     },
 
     /// Inspect a saved render summary or one channel / effect
@@ -658,7 +666,7 @@ fn dispatch(cli: Cli) -> Result<Value> {
                 query::read(&file, &keys)
             }
         }
-        Command::Receipt { dir } => receipt::inspect(&dir),
+        Command::Receipt { dir, full_edits } => receipt::inspect(&dir, full_edits),
         Command::Report {
             file,
             track,
@@ -759,7 +767,7 @@ fn dispatch(cli: Cli) -> Result<Value> {
             mix_only,
             single_file,
         }),
-        Command::Check { file } => {
+        Command::Check { file, track_onsets } => {
             let path = fs::canonicalize(&file).unwrap_or(file);
             let raw = fs::read_to_string(&path)?;
             let rev = revision(&raw);
@@ -881,6 +889,25 @@ fn dispatch(cli: Cli) -> Result<Value> {
             }
             if !macros.is_empty() {
                 out["macros"] = json!(macros);
+            }
+            if let Some(tid) = track_onsets {
+                if !ir.tracks.contains_key(&tid) {
+                    return Err(diagnostic::failure(
+                        "TRACK_NOT_FOUND",
+                        json!({"track": tid, "available": tracks}),
+                        format!("Unknown track {tid:?}"),
+                    ));
+                }
+                let onsets = stemdesk_schema::compiled_track_note_onsets_with_validator(
+                    &doc,
+                    path.parent().unwrap_or(Path::new(".")),
+                    Some(&stemdesk_engine::DefaultAssetValidator),
+                    &tid,
+                )?;
+                out["track_onsets"] = json!({
+                    "track": tid,
+                    "onsets_beats": onsets,
+                });
             }
             Ok(out)
         }

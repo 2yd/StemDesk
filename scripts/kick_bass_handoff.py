@@ -284,28 +284,38 @@ def beat_to_seconds_fn(project: dict[str, Any], fallback_bpm: float):
     return convert
 
 
-def _extract_note_beats_from_list(notes: list[Any]) -> list[float]:
-    beats: list[float] = []
+def _extract_note_entries_from_list(notes: list[Any]) -> list[tuple[float, float, float]]:
+    """Extracts `(beat, duration_beats, probability)` tuples from Format 2 note arrays."""
+    entries: list[tuple[float, float, float]] = []
     for item in notes:
         if isinstance(item, list) and len(item) >= 1:
-            beats.append(float(item[0]))
+            beat = float(item[0])
+            dur = float(item[1]) if len(item) >= 2 else 0.25
+            entries.append((beat, dur, 1.0))
         elif isinstance(item, dict) and "beat" in item:
-            beats.append(float(item["beat"]))
-    return beats
+            beat = float(item["beat"])
+            dur = float(item.get("dur", 0.25))
+            prob = float(item.get("probability", 1.0))
+            entries.append((beat, dur, prob))
+    return entries
 
 
-def _parse_step_sequence(seq: str, step_beats: float) -> list[float]:
+def _parse_step_sequence(seq: str, step_beats: float) -> list[tuple[float, float, float]]:
     """Parses a StemDesk step-grid lane string, matching `stemdesk-schema/src/validate.rs`:
     strips ASCII whitespace and barlines (`|`) before indexing, ignores rests (`.`, `-`)
     and sustain ties (`~`), and emits onsets only for `X`, `x`, `o`, `g`."""
     chars = [ch for ch in seq if not ch.isspace() and ch != "|"]
-    return [idx * step_beats for idx, ch in enumerate(chars) if ch in ("X", "x", "o", "g")]
+    return [
+        (idx * step_beats, step_beats, 1.0)
+        for idx, ch in enumerate(chars)
+        if ch in ("X", "x", "o", "g")
+    ]
 
 
-def _extract_pattern_notes(pattern: dict[str, Any]) -> tuple[list[float], float]:
-    beats: list[float] = []
+def _extract_pattern_notes(pattern: dict[str, Any]) -> tuple[list[tuple[float, float, float]], float]:
+    entries: list[tuple[float, float, float]] = []
     if isinstance(pattern.get("notes"), list):
-        beats.extend(_extract_note_beats_from_list(pattern["notes"]))
+        entries.extend(_extract_note_entries_from_list(pattern["notes"]))
     steps = pattern.get("steps")
     if isinstance(steps, dict):
         step_beats = float(steps.get("step_beats", 0.25))
@@ -313,21 +323,76 @@ def _extract_pattern_notes(pattern: dict[str, Any]) -> tuple[list[float], float]
         if isinstance(lanes, dict):
             for seq in lanes.values():
                 if isinstance(seq, str):
-                    beats.extend(_parse_step_sequence(seq, step_beats))
+                    entries.extend(_parse_step_sequence(seq, step_beats))
         grid = steps.get("grid")
         if isinstance(grid, str):
-            beats.extend(_parse_step_sequence(grid, step_beats))
+            entries.extend(_parse_step_sequence(grid, step_beats))
     length_beats = pattern.get("length_beats")
     if length_beats is not None:
         loop_len = float(length_beats)
-    elif beats:
-        loop_len = math.ceil(max(beats) + 1e-6)
+    elif entries:
+        loop_len = max(max(b + d for b, d, _ in entries), 1.0)
     else:
         loop_len = 4.0
-    return beats, max(loop_len, 1e-6)
+    return entries, max(loop_len, 1e-6)
+
+
+def _dedup_sorted_beats(beats: list[float]) -> list[float]:
+    beats.sort()
+    deduped: list[float] = []
+    for b in beats:
+        if not deduped or (b - deduped[-1]) > 1e-4:
+            deduped.append(b)
+    return deduped
+
+
+def fetch_compiled_ir_onsets(
+    desk_bin: str | None,
+    project_path: Path,
+    source_id: str,
+) -> list[float] | None:
+    """Queries `desk check <project> --track-onsets <source>` for exact compiled IR onsets.
+    Returns `None` only if the binary is unavailable or predates `--track-onsets`, allowing
+    clean fallback to the pure-Python parser. Raises on real project/track errors."""
+    resolved = resolve_desk_bin(desk_bin)
+    cmd = [resolved, "check", str(project_path), "--track-onsets", source_id]
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    except OSError:
+        return None
+
+    combined_err = (proc.stderr or "") + "\n" + (proc.stdout or "")
+    if proc.returncode != 0:
+        err_lower = combined_err.lower()
+        # Older `desk` binary without `--track-onsets` flag -> fall back cleanly
+        if "unexpected argument" in err_lower and "--track-onsets" in err_lower:
+            return None
+        if "unrecognized" in err_lower and "--track-onsets" in err_lower:
+            return None
+        # Real project validation or TRACK_NOT_FOUND error -> surface directly
+        raise RuntimeError(
+            f"desk check --track-onsets failed (exit {proc.returncode}): "
+            f"{proc.stderr.strip() or proc.stdout.strip()}"
+        )
+
+    try:
+        payload = json.loads(proc.stdout)
+    except json.JSONDecodeError:
+        return None
+
+    result = payload.get("result") if isinstance(payload, dict) else None
+    track_onsets = result.get("track_onsets") if isinstance(result, dict) else None
+    if not isinstance(track_onsets, dict) or not isinstance(track_onsets.get("onsets_beats"), list):
+        return None
+    beats = [float(b) for b in track_onsets["onsets_beats"]]
+    return _dedup_sorted_beats(beats)
 
 
 def extract_source_event_beats(project: dict[str, Any], source_id: str) -> list[float]:
+    """Pure-Python fallback parser for source track note onsets.
+    Matches `stemdesk-schema` default inline `loop_beats = max(beat + dur).max(1.0)` and
+    skips `probability <= 0.0`. Explicitly refuses stochastic/swung/humanized timing that
+    requires compiled IR onsets (`desk check --track-onsets`)."""
     tracks = project.get("tracks")
     if not isinstance(tracks, dict) or source_id not in tracks:
         raise ValueError(f"Source track '{source_id}' not found in project tracks")
@@ -339,38 +404,74 @@ def extract_source_event_beats(project: dict[str, Any], source_id: str) -> list[
     track_start = float(track.get("start", 0.0))
 
     if isinstance(track.get("notes"), list):
-        for b in _extract_note_beats_from_list(track["notes"]):
+        for b, _d, prob in _extract_note_entries_from_list(track["notes"]):
+            if prob <= 0.0:
+                continue
+            if prob < 1.0:
+                raise ValueError(
+                    f"Track '{source_id}' has stochastic note probability ({prob}); "
+                    "compiled IR onsets via `desk check --track-onsets` are required."
+                )
             raw_beats.append(track_start + b)
 
     patterns = project.get("patterns") if isinstance(project.get("patterns"), dict) else {}
     if isinstance(track.get("clips"), list):
-        for clip in track["clips"]:
+        for clip_idx, clip in enumerate(track["clips"]):
             if not isinstance(clip, dict):
                 continue
+            if clip.get("midi_file"):
+                raise ValueError(
+                    f"Track '{source_id}' clip[{clip_idx}] uses midi_file; "
+                    "compiled IR onsets via `desk check --track-onsets` are required."
+                )
+            swing = float(clip.get("swing", 0.0))
+            if swing > 0.0:
+                raise ValueError(
+                    f"Track '{source_id}' clip[{clip_idx}] uses swing ({swing}); "
+                    "compiled IR onsets via `desk check --track-onsets` are required."
+                )
+            humanize = clip.get("humanize")
+            if isinstance(humanize, dict) and float(humanize.get("timing_ms", 0.0)) > 0.0:
+                raise ValueError(
+                    f"Track '{source_id}' clip[{clip_idx}] uses humanize.timing_ms > 0; "
+                    "compiled IR onsets via `desk check --track-onsets` are required."
+                )
+
             start_beat = float(clip.get("start_beat", 0.0))
             repeat = max(1, int(clip.get("repeat", 1)))
-            local_beats: list[float] = []
-            default_loop = 4.0
+            local_entries: list[tuple[float, float, float]] = []
+            default_loop = 1.0
             pat_name = clip.get("pattern")
-            if isinstance(pat_name, str) and pat_name in patterns:
-                local_beats, default_loop = _extract_pattern_notes(patterns[pat_name])
+            if isinstance(pat_name, str):
+                if pat_name not in patterns:
+                    raise ValueError(
+                        f"Pattern '{pat_name}' referenced by track '{source_id}' clip[{clip_idx}] not found"
+                    )
+                local_entries, default_loop = _extract_pattern_notes(patterns[pat_name])
             elif isinstance(clip.get("notes"), list):
-                local_beats = _extract_note_beats_from_list(clip["notes"])
-                if local_beats:
-                    default_loop = math.ceil(max(local_beats) + 1e-6)
+                local_entries = _extract_note_entries_from_list(clip["notes"])
+                if local_entries:
+                    max_end = max(b + d for b, d, _ in local_entries)
+                    default_loop = max(max_end, 1.0)
             loop_beats = float(clip.get("loop_beats", default_loop))
+
+            active_local_beats: list[float] = []
+            for b, _d, prob in local_entries:
+                if prob <= 0.0:
+                    continue
+                if prob < 1.0:
+                    raise ValueError(
+                        f"Track '{source_id}' clip[{clip_idx}] has stochastic note probability ({prob}); "
+                        "compiled IR onsets via `desk check --track-onsets` are required."
+                    )
+                active_local_beats.append(b)
+
             for r in range(repeat):
                 rep_offset = start_beat + r * loop_beats
-                for lb in local_beats:
+                for lb in active_local_beats:
                     raw_beats.append(rep_offset + lb)
 
-    raw_beats.sort()
-    # Deduplicate simultaneous hits within 1e-4 beats (e.g. layered chord/pad notes)
-    deduped: list[float] = []
-    for b in raw_beats:
-        if not deduped or (b - deduped[-1]) > 1e-4:
-            deduped.append(b)
-    return deduped
+    return _dedup_sorted_beats(raw_beats)
 
 
 def parse_bar_range_arg(spec: str) -> tuple[int, int]:
@@ -600,48 +701,117 @@ def apply_fade(left: list[float], right: list[float], fade_samples: int) -> None
         right[j] *= g
 
 
+def _read_render_start_bar(report: dict[str, Any]) -> int:
+    rr = report.get("render_range")
+    if isinstance(rr, dict) and rr.get("start_bar") is not None:
+        return int(rr["start_bar"])
+    cov = report.get("coverage")
+    if isinstance(cov, dict):
+        br = cov.get("bar_range")
+        if isinstance(br, list) and len(br) >= 1:
+            return int(br[0])
+    return 1
+
+
+def _load_render_mix_with_project_span(
+    render_dir: Path,
+    label: str,
+    b2s,
+    beats_per_bar: float,
+) -> tuple[float, float, int, list[float], list[float]]:
+    report_path = render_dir / "report.json"
+    if not report_path.is_file():
+        raise FileNotFoundError(f"Missing report.json in {label}: {report_path}")
+    mix_path = render_dir / "mix.wav"
+    if not mix_path.is_file():
+        raise FileNotFoundError(f"Missing mix.wav in {label}: {mix_path}")
+
+    report = json.loads(report_path.read_text(encoding="utf-8"))
+    start_bar = _read_render_start_bar(report)
+    start_s = b2s((start_bar - 1) * beats_per_bar)
+    sr, left, right = read_wav_stereo(mix_path)
+    if not left:
+        raise ValueError(f"Empty mix.wav in {label}: {mix_path}")
+    end_s = start_s + len(left) / float(sr)
+    return start_s, end_s, sr, left, right
+
+
 def build_audition_pair(
     render_dir_a: Path,
     render_dir_b: Path,
     out_path: Path,
     event: dict[str, Any],
+    event_time_exact_s: float,
     event_selection: str,
+    b2s,
+    beats_per_bar: float,
     protected_paths: set[Path],
     protected_inodes: set[tuple[int, int]],
 ) -> dict[str, Any]:
     ensure_safe_audition_out_path(out_path, protected_paths, protected_inodes)
 
-    mix_a = render_dir_a / "mix.wav"
-    mix_b = render_dir_b / "mix.wav"
-    if not mix_a.is_file():
-        raise FileNotFoundError(f"Missing mix.wav in --render-dir: {mix_a}")
-    if not mix_b.is_file():
-        raise FileNotFoundError(f"Missing mix.wav in --compare-dir: {mix_b}")
-
-    sr_a, l_a, r_a = read_wav_stereo(mix_a)
-    sr_b, l_b, r_b = read_wav_stereo(mix_b)
+    a_start_s, a_end_s, sr_a, l_a, r_a = _load_render_mix_with_project_span(
+        render_dir_a, "--render-dir", b2s, beats_per_bar
+    )
+    b_start_s, b_end_s, sr_b, l_b, r_b = _load_render_mix_with_project_span(
+        render_dir_b, "--compare-dir", b2s, beats_per_bar
+    )
     if sr_a != sr_b:
         raise ValueError(
             f"Sample rate mismatch between --render-dir ({sr_a} Hz) and --compare-dir ({sr_b} Hz)"
         )
     sr = sr_a
 
-    # Short slice around selected kick onset: [-150 ms, +650 ms] = 0.80 s
-    t_ev = float(event["wav_time_s"])
+    # Align audition window independently by project time across A and B
+    t_ev = float(event_time_exact_s)
+    common_start_s = max(a_start_s, b_start_s)
+    common_end_s = min(a_end_s, b_end_s)
+    if common_end_s - common_start_s < 0.05:
+        raise ValueError(
+            f"Disjoint or insufficient A/B render ranges for audition pair: "
+            f"A=[{a_start_s:.3f}s, {a_end_s:.3f}s], B=[{b_start_s:.3f}s, {b_end_s:.3f}s]"
+        )
+    if t_ev < common_start_s - 1e-6 or t_ev > common_end_s - 0.05:
+        raise ValueError(
+            f"Selected audition event at project time {t_ev:.3f}s (beat {event['beat']}) is outside "
+            f"common A/B project range [{common_start_s:.3f}s, {common_end_s:.3f}s] "
+            f"(A=[{a_start_s:.3f}s, {a_end_s:.3f}s], B=[{b_start_s:.3f}s, {b_end_s:.3f}s])"
+        )
+
     pre_s = 0.15
     post_s = 0.65
-    start_f = max(0, int(round((t_ev - pre_s) * sr)))
-    end_f = int(round((t_ev + post_s) * sr))
-    max_len = min(len(l_a), len(l_b))
-    end_f = min(end_f, max_len)
-    if end_f <= start_f:
-        start_f = 0
-        end_f = min(max_len, int(round(0.80 * sr)))
+    win_start_s = max(common_start_s, t_ev - pre_s)
+    win_end_s = min(common_end_s, t_ev + post_s)
+    if win_end_s - win_start_s < 0.05:
+        raise ValueError(
+            f"Aligned audition window around {t_ev:.3f}s is too short "
+            f"([{win_start_s:.3f}s, {win_end_s:.3f}s])"
+        )
 
-    slice_la = list(l_a[start_f:end_f])
-    slice_ra = list(r_a[start_f:end_f])
-    slice_lb = list(l_b[start_f:end_f])
-    slice_rb = list(r_b[start_f:end_f])
+    offset_a_s = win_start_s - a_start_s
+    offset_b_s = win_start_s - b_start_s
+    start_a = int(round(offset_a_s * sr))
+    start_b = int(round(offset_b_s * sr))
+    end_a = min(len(l_a), int(round((win_end_s - a_start_s) * sr)))
+    end_b = min(len(l_b), int(round((win_end_s - b_start_s) * sr)))
+    win_frames = min(end_a - start_a, end_b - start_b)
+    if (
+        start_a < 0
+        or start_b < 0
+        or win_frames <= 0
+        or start_a + win_frames > len(l_a)
+        or start_b + win_frames > len(l_b)
+    ):
+        raise ValueError(
+            f"Aligned audition slice out of WAV bounds: "
+            f"A[{start_a}:{start_a + win_frames}]/{len(l_a)}, "
+            f"B[{start_b}:{start_b + win_frames}]/{len(l_b)}"
+        )
+
+    slice_la = list(l_a[start_a : start_a + win_frames])
+    slice_ra = list(r_a[start_a : start_a + win_frames])
+    slice_lb = list(l_b[start_b : start_b + win_frames])
+    slice_rb = list(r_b[start_b : start_b + win_frames])
 
     fade_samps = max(16, int(round(0.010 * sr)))
     apply_fade(slice_la, slice_ra, fade_samps)
@@ -650,7 +820,7 @@ def build_audition_pair(
     rms_a = stereo_rms(slice_la, slice_ra)
     rms_b = stereo_rms(slice_lb, slice_rb)
 
-    # Match RMS to the quieter half (capped to avoid clipping > -1 dBFS)
+    # Match RMS to the quieter half (capped to avoid clipping > -0.5 dBFS)
     if rms_a > 1e-9 and rms_b > 1e-9:
         target_rms = min(rms_a, rms_b)
         gain_a = target_rms / rms_a
@@ -684,7 +854,7 @@ def build_audition_pair(
 
     matched_rms_a = stereo_rms(slice_la, slice_ra)
     matched_rms_b = stereo_rms(slice_lb, slice_rb)
-    window_s = round((end_f - start_f) / float(sr), 4)
+    window_s = round(win_frames / float(sr), 4)
 
     return {
         "path": str(out_path),
@@ -692,8 +862,14 @@ def build_audition_pair(
         "event_index": event["index"],
         "event_beat": event["beat"],
         "event_time_s": event["time_s"],
+        "window_start_s": round(win_start_s, 4),
+        "window_end_s": round(win_end_s, 4),
         "window_s": window_s,
         "gap_s": gap_s,
+        "offset_a_s": round(offset_a_s, 4),
+        "offset_b_s": round(offset_b_s, 4),
+        "range_a_s": [round(a_start_s, 4), round(a_end_s, 4)],
+        "range_b_s": [round(b_start_s, 4), round(b_end_s, 4)],
         "sample_rate": sr,
         "rms_a_dbfs": round(amp_to_db(matched_rms_a), 2),
         "rms_b_dbfs": round(amp_to_db(matched_rms_b), 2),
@@ -762,8 +938,15 @@ def analyze_handoff(args: argparse.Namespace) -> dict[str, Any]:
 
         # Align WAV frame 0 to rendered start bar
         rr = report.get("render_range") or {}
-        render_start_bar = int(rr.get("start_bar", 1))
-        render_end_bar = int(rr.get("end_bar", int(project.get("bars", 1)) + 1))
+        render_start_bar = _read_render_start_bar(report)
+        cov = report.get("coverage") if isinstance(report.get("coverage"), dict) else {}
+        cov_br = cov.get("bar_range") if isinstance(cov, dict) else None
+        if rr.get("end_bar") is not None:
+            render_end_bar = int(rr["end_bar"])
+        elif isinstance(cov_br, list) and len(cov_br) >= 2:
+            render_end_bar = int(cov_br[1])
+        else:
+            render_end_bar = int(project.get("bars", 1)) + 1
         render_start_beat = (render_start_bar - 1) * beats_per_bar
         render_start_s = b2s(render_start_beat)
         wav_duration_s = n_frames / float(sr)
@@ -776,7 +959,13 @@ def analyze_handoff(args: argparse.Namespace) -> dict[str, Any]:
             win_start_beat = render_start_beat
             win_end_beat = (render_end_bar - 1) * beats_per_bar
 
-        all_source_beats = extract_source_event_beats(project, args.source)
+        compiled_beats = fetch_compiled_ir_onsets(args.desk_bin, project_path, args.source)
+        if compiled_beats is not None:
+            all_source_beats = compiled_beats
+            onset_source = "compiled_ir"
+        else:
+            all_source_beats = extract_source_event_beats(project, args.source)
+            onset_source = "parsed_json"
         selected_beats = [
             b for b in all_source_beats if win_start_beat - 1e-6 <= b < win_end_beat - 1e-6
         ]
@@ -800,6 +989,7 @@ def analyze_handoff(args: argparse.Namespace) -> dict[str, Any]:
         n_120ms = max(n_35ms + 1, int(round(0.120 * sr)))
 
         events: list[dict[str, Any]] = []
+        event_exact_times_s: list[float] = []
         overlapping_events: list[dict[str, Any]] = []
 
         for idx, (beat, t_proj, t_wav) in enumerate(raw_events):
@@ -879,6 +1069,7 @@ def analyze_handoff(args: argparse.Namespace) -> dict[str, Any]:
                 ev_record["source_peak_dbfs"] = round(amp_to_db(k_peak), 2)
 
             events.append(ev_record)
+            event_exact_times_s.append(t_proj)
             if is_overlap:
                 overlapping_events.append(
                     {
@@ -914,6 +1105,7 @@ def analyze_handoff(args: argparse.Namespace) -> dict[str, Any]:
         result: dict[str, Any] = {
             "source": args.source,
             "target": args.target,
+            "onset_source": onset_source,
             "sample_rate": sr,
             "low_hz": float(args.low_hz),
             "overlap_window_ms": overlap_ms,
@@ -936,7 +1128,10 @@ def analyze_handoff(args: argparse.Namespace) -> dict[str, Any]:
                 compare_dir,
                 Path(args.audition_out),
                 chosen,
+                event_exact_times_s[chosen["index"]],
                 args.audition_event,
+                b2s,
+                beats_per_bar,
                 protected_paths,
                 protected_inodes,
             )

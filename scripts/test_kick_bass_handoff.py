@@ -153,6 +153,11 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Acceptance tests for kick_bass_handoff.py")
     default_desk = str(SCRIPT_DIR.parent / "target" / "release" / "desk")
     parser.add_argument("--desk-bin", default=default_desk, help="Path to desk binary")
+    parser.add_argument(
+        "--require-compiled-ir",
+        action="store_true",
+        help="Fail if --desk-bin does not support `desk check --track-onsets` compiled IR onsets",
+    )
     args = parser.parse_args()
 
     desk_bin = Path(args.desk_bin)
@@ -208,6 +213,13 @@ def main() -> int:
         ]:
             run_cmd([str(desk_bin), "render", str(proj), "-o", str(out_d)])
 
+        # Check whether `--desk-bin` supports compiled IR `--track-onsets`
+        has_compiled_ir = kbh.fetch_compiled_ir_onsets(str(desk_bin), proj_base, "Kick") is not None
+        if args.require_compiled_ir and not has_compiled_ir:
+            raise AssertionError(
+                f"--require-compiled-ir was set, but {desk_bin} does not support `desk check --track-onsets`"
+            )
+
         # 1) Analyze baseline, fast_release, quiet_bass
         res_base = run_handoff(
             script,
@@ -216,6 +228,8 @@ def main() -> int:
                 str(proj_base),
                 "--render-dir",
                 str(dir_base),
+                "--desk-bin",
+                str(desk_bin),
                 "--source",
                 "Kick",
                 "--target",
@@ -231,6 +245,8 @@ def main() -> int:
                 str(proj_fast),
                 "--render-dir",
                 str(dir_fast),
+                "--desk-bin",
+                str(desk_bin),
                 "--source",
                 "Kick",
                 "--target",
@@ -246,6 +262,8 @@ def main() -> int:
                 str(proj_quiet),
                 "--render-dir",
                 str(dir_quiet),
+                "--desk-bin",
+                str(desk_bin),
                 "--source",
                 "Kick",
                 "--target",
@@ -255,6 +273,10 @@ def main() -> int:
             ],
         )
         assert isinstance(res_base, dict) and isinstance(res_fast, dict) and isinstance(res_quiet, dict)
+        expected_onset_src = "compiled_ir" if has_compiled_ir else "parsed_json"
+        assert res_base["onset_source"] == expected_onset_src, (
+            f"Expected onset_source={expected_onset_src}, got {res_base['onset_source']}"
+        )
 
         assert res_base["event_count"] == 8, f"expected 8 events, got {res_base['event_count']}"
         assert res_base["overlapping_hit_count"] == 0
@@ -313,6 +335,8 @@ def main() -> int:
                 str(proj_overlap),
                 "--render-dir",
                 str(dir_overlap),
+                "--desk-bin",
+                str(desk_bin),
                 "--source",
                 "Kick",
                 "--target",
@@ -340,6 +364,8 @@ def main() -> int:
                 str(dir_base),
                 "--compare-dir",
                 str(dir_quiet),
+                "--desk-bin",
+                str(desk_bin),
                 "--audition-out",
                 str(aud_wav),
                 "--audition-event",
@@ -485,6 +511,8 @@ def main() -> int:
                 str(proj_step),
                 "--render-dir",
                 str(dir_step),
+                "--desk-bin",
+                str(desk_bin),
                 "--source",
                 "Kick",
                 "--target",
@@ -503,7 +531,252 @@ def main() -> int:
             f"Unexpected parsed step-grid beats: {step_beats}"
         )
 
-        # 5) Auto-render path (omitting --render-dir) + aesthetic neutrality verification
+        # 5) Codex PR #5 review regressions:
+        # 5a) Inline clip default loop_beats = max(beat + dur).max(1.0) (`[[0, 1.5, 36, 1]], repeat=3` -> [0.0, 1.5, 3.0])
+        inline_proj_data = make_fixture(kick_notes=[], bass_gain_db=-3.0, release_ms=120.0)
+        del inline_proj_data["tracks"]["Kick"]["notes"]
+        inline_proj_data["tracks"]["Kick"]["clips"] = [
+            {"notes": [[0.0, 1.5, 36, 1.0]], "start_beat": 0.0, "repeat": 3}
+        ]
+        proj_inline = root / "inline_loop.json"
+        dir_inline = root / "out_inline"
+        proj_inline.write_text(json.dumps(inline_proj_data), encoding="utf-8")
+        run_cmd([str(desk_bin), "render", str(proj_inline), "-o", str(dir_inline)])
+
+        # Verify fallback parser directly (forcing nonexistent desk-bin) AND compiled IR if available
+        res_inline_fb = run_handoff(
+            script,
+            [
+                "--project",
+                str(proj_inline),
+                "--render-dir",
+                str(dir_inline),
+                "--desk-bin",
+                str(root / "no_such_desk_bin"),
+                "--source",
+                "Kick",
+                "--target",
+                "Bass",
+            ],
+        )
+        assert isinstance(res_inline_fb, dict)
+        assert res_inline_fb["onset_source"] == "parsed_json"
+        assert res_inline_fb["event_count"] == 3, (
+            f"Expected 3 events for 1.5-beat inline clip repeat=3, got {res_inline_fb['event_count']}"
+        )
+        assert kbh.extract_source_event_beats(inline_proj_data, "Kick") == [0.0, 1.5, 3.0]
+        if has_compiled_ir:
+            ir_inline = kbh.fetch_compiled_ir_onsets(str(desk_bin), proj_inline, "Kick")
+            assert ir_inline == [0.0, 1.5, 3.0], f"Compiled IR mismatch: {ir_inline}"
+            res_inline_ir = run_handoff(
+                script,
+                [
+                    "--project",
+                    str(proj_inline),
+                    "--render-dir",
+                    str(dir_inline),
+                    "--desk-bin",
+                    str(desk_bin),
+                    "--source",
+                    "Kick",
+                    "--target",
+                    "Bass",
+                ],
+            )
+            assert isinstance(res_inline_ir, dict)
+            assert res_inline_ir["onset_source"] == "compiled_ir"
+            assert res_inline_ir["event_count"] == 3
+
+        # 5b) 4-note source with one `probability: 0` note -> exactly 3 measured events (NOT 4!)
+        prob0_proj_data = make_fixture(kick_notes=[], bass_gain_db=-3.0, release_ms=120.0)
+        prob0_proj_data["tracks"]["Kick"]["notes"] = [
+            {"beat": 0.0, "dur": 0.25, "key": 36, "vel": 1.0, "probability": 1.0},
+            {"beat": 1.0, "dur": 0.25, "key": 36, "vel": 1.0, "probability": 0.0},
+            {"beat": 2.0, "dur": 0.25, "key": 36, "vel": 1.0, "probability": 1.0},
+            {"beat": 3.0, "dur": 0.25, "key": 36, "vel": 1.0, "probability": 1.0},
+        ]
+        proj_prob0 = root / "prob0.json"
+        dir_prob0 = root / "out_prob0"
+        proj_prob0.write_text(json.dumps(prob0_proj_data), encoding="utf-8")
+        run_cmd([str(desk_bin), "render", str(proj_prob0), "-o", str(dir_prob0)])
+        res_prob0 = run_handoff(
+            script,
+            [
+                "--project",
+                str(proj_prob0),
+                "--render-dir",
+                str(dir_prob0),
+                "--desk-bin",
+                str(desk_bin),
+                "--source",
+                "Kick",
+                "--target",
+                "Bass",
+            ],
+        )
+        assert isinstance(res_prob0, dict)
+        assert res_prob0["event_count"] == 3, (
+            f"probability=0 note must be excluded (expected 3 events, got {res_prob0['event_count']})"
+        )
+        assert kbh.extract_source_event_beats(prob0_proj_data, "Kick") == [0.0, 2.0, 3.0]
+        if has_compiled_ir:
+            assert kbh.fetch_compiled_ir_onsets(str(desk_bin), proj_prob0, "Kick") == [0.0, 2.0, 3.0]
+
+        # 5c) Fallback MUST reject `0 < probability < 1`, `swing > 0`, and `humanize.timing_ms > 0`;
+        # when compiled IR is available, `swing > 0` succeeds with exact compiled IR beats!
+        swing_proj_data = make_fixture(kick_notes=[], bass_gain_db=-3.0, release_ms=120.0)
+        del swing_proj_data["tracks"]["Kick"]["notes"]
+        swing_proj_data["tracks"]["Kick"]["clips"] = [
+            {
+                "notes": [[0.0, 0.2, 36, 1.0], [0.5, 0.2, 36, 1.0]],
+                "start_beat": 0.0,
+                "loop_beats": 2.0,
+                "repeat": 2,
+                "swing": 0.4,
+                "swing_grid_beats": 0.5,
+            }
+        ]
+        proj_swing = root / "swing.json"
+        dir_swing = root / "out_swing"
+        proj_swing.write_text(json.dumps(swing_proj_data), encoding="utf-8")
+        run_cmd([str(desk_bin), "render", str(proj_swing), "-o", str(dir_swing)])
+        # Fallback mode (no desk binary) MUST fail cleanly on swing > 0
+        run_handoff(
+            script,
+            [
+                "--project",
+                str(proj_swing),
+                "--render-dir",
+                str(dir_swing),
+                "--desk-bin",
+                str(root / "no_such_desk_bin"),
+                "--source",
+                "Kick",
+                "--target",
+                "Bass",
+            ],
+            expect_ok=False,
+        )
+        # Fallback MUST also fail on 0 < probability < 1 and humanize.timing_ms > 0
+        stoch_proj = make_fixture(kick_notes=[], bass_gain_db=-3.0, release_ms=120.0)
+        stoch_proj["tracks"]["Kick"]["notes"] = [
+            {"beat": 0.0, "dur": 0.25, "key": 36, "vel": 1.0, "probability": 0.5}
+        ]
+        try:
+            kbh.extract_source_event_beats(stoch_proj, "Kick")
+            raise AssertionError("Fallback parser must reject 0 < probability < 1")
+        except ValueError:
+            pass
+        hum_proj = make_fixture(kick_notes=[], bass_gain_db=-3.0, release_ms=120.0)
+        del hum_proj["tracks"]["Kick"]["notes"]
+        hum_proj["tracks"]["Kick"]["clips"] = [
+            {
+                "notes": [[0.0, 0.25, 36, 1.0]],
+                "start_beat": 0.0,
+                "humanize": {"timing_ms": 8.0, "velocity": 0.0, "seed": 1},
+            }
+        ]
+        try:
+            kbh.extract_source_event_beats(hum_proj, "Kick")
+            raise AssertionError("Fallback parser must reject humanize.timing_ms > 0")
+        except ValueError:
+            pass
+        if has_compiled_ir:
+            res_swing_ir = run_handoff(
+                script,
+                [
+                    "--project",
+                    str(proj_swing),
+                    "--render-dir",
+                    str(dir_swing),
+                    "--desk-bin",
+                    str(desk_bin),
+                    "--source",
+                    "Kick",
+                    "--target",
+                    "Bass",
+                ],
+            )
+            assert isinstance(res_swing_ir, dict)
+            assert res_swing_ir["onset_source"] == "compiled_ir"
+            assert res_swing_ir["event_count"] == 4
+
+        # 5d) Disjoint A/B render ranges (--bars 1..2 vs --bars 2..3) rejected BEFORE creating WAV!
+        dir_bar1 = root / "out_bar_1_2"
+        dir_bar2 = root / "out_bar_2_3"
+        run_cmd([str(desk_bin), "render", str(proj_base), "--bars", "1..2", "-o", str(dir_bar1)])
+        run_cmd([str(desk_bin), "render", str(proj_base), "--bars", "2..3", "-o", str(dir_bar2)])
+        disjoint_wav = root / "disjoint_ab.wav"
+        run_handoff(
+            script,
+            [
+                "--project",
+                str(proj_base),
+                "--render-dir",
+                str(dir_bar1),
+                "--compare-dir",
+                str(dir_bar2),
+                "--desk-bin",
+                str(desk_bin),
+                "--audition-out",
+                str(disjoint_wav),
+                "--source",
+                "Kick",
+                "--target",
+                "Bass",
+            ],
+            expect_ok=False,
+        )
+        assert not disjoint_wav.exists(), (
+            "Disjoint A/B render ranges must fail BEFORE creating --audition-out WAV"
+        )
+
+        # 5e) Overlapping offset A/B render ranges (--bars 1..3 vs --bars 2..3, bar 2 event)
+        # aligns independently by project time (`offset_a_s != offset_b_s`)!
+        offset_wav = root / "offset_aligned_ab.wav"
+        res_offset = run_handoff(
+            script,
+            [
+                "--project",
+                str(proj_base),
+                "--render-dir",
+                str(dir_base),  # full bars 1..3 -> [0.0s, 4.25s]
+                "--compare-dir",
+                str(dir_bar2),  # bars 2..3 -> [2.0s, 4.0s]
+                "--desk-bin",
+                str(desk_bin),
+                "--bars",
+                "2..3",
+                "--audition-out",
+                str(offset_wav),
+                "--audition-event",
+                "worst",
+                "--source",
+                "Kick",
+                "--target",
+                "Bass",
+            ],
+        )
+        assert isinstance(res_offset, dict)
+        assert offset_wav.is_file()
+        oap = res_offset["audition_pair"]
+        assert abs((oap["offset_a_s"] - oap["offset_b_s"]) - 2.0) < 1e-3, (
+            f"Expected 2.0s project-time offset between bars 1..3 and 2..3: "
+            f"offset_a={oap['offset_a_s']}, offset_b={oap['offset_b_s']}"
+        )
+        assert oap["range_a_s"][0] == 0.0 and abs(oap["range_b_s"][0] - 2.0) < 1e-4
+        # Same project rendered in full vs bar 2..3 -> project-aligned A and B halves match closely!
+        sr_o, ol_o, or_o = kbh.read_wav_stereo(offset_wav)
+        win_o = int(round(oap["window_s"] * sr_o))
+        gap_o = int(round(oap["gap_s"] * sr_o))
+        max_align_diff = max(
+            abs(ol_o[i] - ol_o[win_o + gap_o + i]) for i in range(win_o)
+        )
+        assert max_align_diff < 1e-3, (
+            f"Project-time aligned A/B halves from identical project diverged: max_diff={max_align_diff}"
+        )
+
+        # 6) Auto-render path (omitting --render-dir) + aesthetic neutrality verification
         res_auto = run_handoff(
             script,
             [
@@ -532,12 +805,18 @@ def main() -> int:
             json.dumps(
                 {
                     "ok": True,
+                    "onset_source": res_base["onset_source"],
                     "baseline": sb,
                     "fast_release": sf,
                     "quiet_bass": sq,
                     "overlap_flagged_beats": flagged_beats,
                     "audition_rms_a_db": round(rms_a_wav, 2),
                     "audition_rms_b_db": round(rms_b_wav, 2),
+                    "offset_ab_pair": {
+                        "offset_a_s": oap["offset_a_s"],
+                        "offset_b_s": oap["offset_b_s"],
+                        "max_align_diff": round(max_align_diff, 6),
+                    },
                     "auto_render_bar_1_2_events": res_auto["event_count"],
                 },
                 indent=2,

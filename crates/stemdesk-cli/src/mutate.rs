@@ -409,6 +409,46 @@ pub fn run_set(path: &Path, key: &str, value: &str, expected: Option<&str>) -> R
     .context(EditPath(key.to_owned()))
 }
 
+/// Summarize a JSON edit value into a compact bounded representation so receipts and mixed
+/// `--dry-run` previews never dump huge note arrays or objects into agent context.
+pub fn summarize_value_compact(v: &Value) -> Value {
+    const MAX_INLINE_CHARS: usize = 160;
+    const MAX_INLINE_ARRAY: usize = 4;
+    const MAX_INLINE_OBJECT_KEYS: usize = 6;
+
+    match v {
+        Value::Null | Value::Bool(_) | Value::Number(_) => v.clone(),
+        Value::String(s) => {
+            let chars = s.chars().count();
+            if chars <= MAX_INLINE_CHARS
+                && serde_json::to_string(v).is_ok_and(|j| j.len() <= MAX_INLINE_CHARS)
+            {
+                v.clone()
+            } else {
+                json!({"type": "string", "chars": chars, "truncated": true})
+            }
+        }
+        Value::Array(arr) => {
+            if arr.len() <= MAX_INLINE_ARRAY
+                && serde_json::to_string(v).is_ok_and(|j| j.len() <= MAX_INLINE_CHARS)
+            {
+                v.clone()
+            } else {
+                json!({"type": "array", "count": arr.len(), "truncated": true})
+            }
+        }
+        Value::Object(map) => {
+            if map.len() <= MAX_INLINE_OBJECT_KEYS
+                && serde_json::to_string(v).is_ok_and(|j| j.len() <= MAX_INLINE_CHARS)
+            {
+                v.clone()
+            } else {
+                json!({"type": "object", "keys": map.len(), "truncated": true})
+            }
+        }
+    }
+}
+
 pub fn run_edit(
     path: &Path,
     ops: Option<&str>,
@@ -455,6 +495,17 @@ pub fn run_edit(
             out["changes"] = json!(unified_diff_docs(&old, "current", &next, "candidate")?);
         } else {
             out["transforms"] = Value::Array(outcome.transforms);
+            let plain_assignments: Vec<Value> = values
+                .iter()
+                .filter(|(k, v)| transform::detect_directive(k, v).ok().flatten().is_none())
+                .map(|(k, v)| json!({"path": k, "value": summarize_value_compact(v)}))
+                .collect();
+            if !plain_assignments.is_empty() {
+                out["assignments"] = Value::Array(plain_assignments);
+            }
+            if !deletes.is_empty() {
+                out["deletes"] = json!(deletes);
+            }
         }
         let mut warns = outcome.warnings;
         warns.extend(macro_override_warnings(&doc, &edited_paths));

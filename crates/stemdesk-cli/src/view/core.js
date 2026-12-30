@@ -227,7 +227,7 @@ function evalBendCurve(v0, v1, u, curve, tension) {
 }
 function evalBreakpointsBinary(pts, pos) {
   if (!pts || !pts.length) return 0;
-  if (pos <= pts[0].beat) return pts[0].value;
+  if (pos < pts[0].beat) return pts[0].value;
   const last = pts[pts.length - 1];
   if (pos >= last.beat) return last.value;
   let lo = 0,

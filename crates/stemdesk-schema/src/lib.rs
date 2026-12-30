@@ -52,8 +52,11 @@ pub use tempo::{
     BarBeat, TempoCurve, TempoMap, TempoPoint, TempoSegment, TimeSig, parse_bar_range,
 };
 pub use validate::{
-    AssetValidator, AudioFileMeta, EffectiveParamSource, EffectiveTarget, MacroOwnershipEntry,
-    MacroOwnershipMap, RawMidiNote, SURGE_XT_CLAP_ID, compile_project, eval_param_at_beat,
+    AssetValidator, AudioFileMeta, CompiledClipNoteTiming, CompiledInlineClipTimings,
+    EffectiveParamSource, EffectiveTarget, MacroOwnershipEntry, MacroOwnershipMap, RawMidiNote,
+    RealizedDetachClip, SURGE_XT_CLAP_ID, compile_inline_midi_clip_note_timings, compile_project,
+    compiled_track_note_onsets, compiled_track_note_onsets_with_validator, eval_param_at_beat,
     is_filesystem_plugin_path, json_schema, load_and_compile, parse_note_key, parse_project,
-    posix_relative_path, resolve_macro_ownership, rewrite_project_paths, tempo_map_from_project_v2,
+    posix_relative_path, realize_clip_repeat_for_detach, resolve_macro_ownership,
+    rewrite_project_paths, tempo_map_from_project_v2,
 };

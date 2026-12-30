@@ -5,8 +5,9 @@ use anyhow::{Result, bail};
 use serde_json::{Map, Value, json};
 use stemdesk_schema::{
     MidiClipSpec, NoteInput, NoteKey, Param, PatternSpec, ProjectDocument, TempoMap, TimeSig,
-    TrackClipSpec, TrackMacroEntry, TrackSpec, apply_linear_local_ramp, parse_bar_range,
-    parse_note_key, resolve_macro_ownership, tempo_map_from_project_v2,
+    TrackClipSpec, TrackMacroEntry, TrackSpec, apply_linear_local_ramp,
+    compile_inline_midi_clip_note_timings, parse_bar_range, parse_note_key,
+    realize_clip_repeat_for_detach, resolve_macro_ownership, tempo_map_from_project_v2,
 };
 
 use crate::diagnostic::failure;
@@ -321,7 +322,9 @@ fn apply_note_transform(
         ));
     }
 
-    let origin_beat = if let Some(tid) = parse_track_notes_path(path) {
+    let (origin_beat, compiled_beats): (f64, Option<Vec<f64>>) = if let Some(tid) =
+        parse_track_notes_path(path)
+    {
         let start = match doc {
             ProjectDocument::V2(p) => p.tracks.get(tid).map_or(0.0, |t| t.start),
             ProjectDocument::V1(p) => p.tracks.get(tid).map_or(0.0, |t| t.start),
@@ -329,7 +332,7 @@ fn apply_note_transform(
         if !start.is_finite() || start < 0.0 {
             bail!("Track {tid:?} has invalid start offset {start}");
         }
-        start
+        (start, None)
     } else if let Some((tid, clip_idx)) = parse_clip_notes_path(path) {
         let clip_val = mutate::get(root, &format!("tracks.{tid}.clips.{clip_idx}"))?;
         let has_pattern = clip_val.get("pattern").is_some_and(|v| !v.is_null());
@@ -357,10 +360,22 @@ fn apply_note_transform(
                 ),
             ));
         }
-        clip_val
-            .get("start_beat")
-            .and_then(Value::as_f64)
-            .unwrap_or(0.0)
+        let mc: MidiClipSpec = serde_json::from_value(clip_val.clone())?;
+        let compiled = compile_inline_midi_clip_note_timings(tid, &mc)?;
+        if compiled.has_stochastic_timing {
+            return Err(failure(
+                "UNSUPPORTED_SCOPED_TIMING",
+                json!({
+                    "path": path,
+                    "hint": format!(
+                        "Clip {clip_idx} has active `humanize.timing_ms > 0` which can shift note onsets across bar boundaries; materialize via `{{\"tracks.{tid}.clips\":{{\"$detach\":{{\"clip\":{clip_idx},\"repeat\":0}}}}}}` first"
+                    ),
+                }),
+                "Refusing bar-scoped `$transform` on inline clip with stochastic timing (`humanize.timing_ms > 0`)",
+            ));
+        }
+        let beats: Vec<f64> = compiled.notes.iter().map(|n| n.compiled_beat).collect();
+        (compiled.start_beat, Some(beats))
     } else {
         return Err(failure(
             "UNSUPPORTED_SCOPED_TARGET",
@@ -390,13 +405,16 @@ fn apply_note_transform(
     let mut key_a_min = u8::MAX;
     let mut key_a_max = u8::MIN;
 
-    for item in &mut arr {
+    for (idx, item) in arr.iter_mut().enumerate() {
         let parsed: NoteInput = serde_json::from_value(item.clone())?;
         let local_beat = match &parsed {
             NoteInput::Tuple(t) => t[0],
             NoteInput::Rich(r) => r.beat,
         };
-        let project_beat = local_beat + origin_beat;
+        let project_beat = compiled_beats
+            .as_ref()
+            .and_then(|v| v.get(idx).copied())
+            .unwrap_or(local_beat + origin_beat);
         // Strictly match note onsets in [start_beat, end_beat); never mutate sustained notes from earlier.
         if !(project_beat >= start_beat && project_beat < end_beat) {
             continue;
@@ -775,13 +793,8 @@ pub fn midi_clip_loop_beats(
     Ok(max_end.max(1.0))
 }
 
-fn notes_have_prob_lt_1(notes: &[NoteInput]) -> bool {
-    notes
-        .iter()
-        .any(|n| matches!(n, NoteInput::Rich(r) if r.probability < 1.0))
-}
-
-/// Apply a `$detach` directive on `tracks.<id>.clips`, following exact RNG-preserving split rules.
+/// Apply a `$detach` directive on `tracks.<id>.clips`, preserving compiled IR when stochastic
+/// timing/velocity/probability is active.
 pub fn apply_detach(
     root: &mut Value,
     doc: &ProjectDocument,
@@ -828,14 +841,26 @@ pub fn apply_detach(
             )
         })?;
     for k in spec.keys() {
-        if !matches!(k.as_str(), "clip" | "repeat" | "bars") {
+        if !matches!(k.as_str(), "clip" | "repeat" | "bars" | "allow_reroll") {
             return Err(failure(
                 "INVALID_TRANSFORM",
                 json!({"path": path, "field": k}),
-                format!("Unknown `$detach` key {k:?} (expected `clip`, `repeat`, or `bars`)"),
+                format!(
+                    "Unknown `$detach` key {k:?} (expected `clip`, `repeat`, `bars`, or `allow_reroll`)"
+                ),
             ));
         }
     }
+    let allow_reroll = match spec.get("allow_reroll") {
+        None => false,
+        Some(v) => v.as_bool().ok_or_else(|| {
+            failure(
+                "INVALID_TRANSFORM",
+                json!({"path": path, "allow_reroll": v}),
+                "`allow_reroll` must be a boolean",
+            )
+        })?,
+    };
 
     let clip_opt = match spec.get("clip") {
         None => None,
@@ -974,48 +999,66 @@ pub fn apply_detach(
         ));
     }
 
-    let loop_beats = midi_clip_loop_beats(mc, &p.patterns)?;
+    let realized = realize_clip_repeat_for_detach(p, tid, clip_idx, repeat_idx)?;
+    let loop_beats = realized.loop_beats;
     let source_pattern = mc.pattern.clone();
-    let detached_notes: Vec<NoteInput> = if let Some(pat_name) = &mc.pattern {
-        let pat = p
-            .patterns
-            .get(pat_name)
-            .ok_or_else(|| anyhow::anyhow!("Unknown pattern {pat_name:?}"))?;
-        if let Some(notes) = &pat.notes {
-            notes.clone()
-        } else if pat.steps.is_some() {
-            let zm = build_track_zone_map(track)?;
-            expand_step_grid_to_notes(pat_name, pat, zm.as_ref())?
-        } else {
-            bail!("Pattern {pat_name:?} has neither `notes` nor `steps`");
-        }
-    } else {
-        mc.notes.clone().unwrap_or_default()
-    };
+    let is_stochastic = realized.is_stochastic;
 
-    let has_rng = mc
-        .humanize
-        .as_ref()
-        .is_some_and(|h| h.timing_ms > 0.0 || h.velocity > 0.0)
-        || notes_have_prob_lt_1(&detached_notes);
+    if is_stochastic && realized.has_suffix && !allow_reroll {
+        return Err(failure(
+            "NON_PRESERVING_DETACH",
+            json!({
+                "path": path,
+                "clip_index": clip_idx,
+                "repeat_index": repeat_idx,
+                "total_repeats": total_repeats,
+                "hint": format!(
+                    "Detaching non-last repeat {repeat_idx} of stochastic clip {clip_idx} (humanize or probability < 1) would re-roll suffix repeats; pass `\"allow_reroll\": true` inside `$detach` to opt in"
+                ),
+            }),
+            "Refusing `$detach` on non-last repeat of stochastic clip without `allow_reroll: true`",
+        ));
+    }
 
-    let occ_start = mc.start_beat + (repeat_idx as f64) * loop_beats;
+    let occ_start = realized.nominal_start_beat;
     let occ_end = occ_start + loop_beats;
 
-    // Build detached clip preserving all clip transforms, pinned loop_beats, and cloned notes.
-    let detached_spec = MidiClipSpec {
-        pattern: None,
-        notes: Some(detached_notes),
-        start_beat: occ_start,
-        repeat: 1,
-        loop_beats: Some(loop_beats),
-        transpose: mc.transpose,
-        velocity_scale: mc.velocity_scale,
-        swing: mc.swing,
-        swing_grid_beats: mc.swing_grid_beats,
-        humanize: mc.humanize.clone(),
+    // For stochastic clips, materialize exact compiler-realized events so prefix + detached repeat
+    // produce byte-identical compiled `CanonicalTrack.notes`. For deterministic clips, preserve
+    // authored source notes and clip transforms (transpose/velocity_scale/swing) verbatim.
+    let (detached_val, materialized) = if is_stochastic {
+        (serde_json::to_value(&realized.realized_clip)?, true)
+    } else {
+        let detached_notes: Vec<NoteInput> = if let Some(pat_name) = &mc.pattern {
+            let pat = p
+                .patterns
+                .get(pat_name)
+                .ok_or_else(|| anyhow::anyhow!("Unknown pattern {pat_name:?}"))?;
+            if let Some(notes) = &pat.notes {
+                notes.clone()
+            } else if pat.steps.is_some() {
+                let zm = build_track_zone_map(track)?;
+                expand_step_grid_to_notes(pat_name, pat, zm.as_ref())?
+            } else {
+                bail!("Pattern {pat_name:?} has neither `notes` nor `steps`");
+            }
+        } else {
+            mc.notes.clone().unwrap_or_default()
+        };
+        let detached_spec = MidiClipSpec {
+            pattern: None,
+            notes: Some(detached_notes),
+            start_beat: occ_start,
+            repeat: 1,
+            loop_beats: Some(loop_beats),
+            transpose: mc.transpose,
+            velocity_scale: mc.velocity_scale,
+            swing: mc.swing,
+            swing_grid_beats: mc.swing_grid_beats,
+            humanize: mc.humanize.clone(),
+        };
+        (serde_json::to_value(&detached_spec)?, false)
     };
-    let detached_val = serde_json::to_value(&detached_spec)?;
 
     let mut clips_arr = mutate::get(root, path)?
         .as_array()
@@ -1042,14 +1085,14 @@ pub fn apply_detach(
         }
         clips_arr[clip_idx] = detached_val;
         clips_arr.push(suffix_val);
-        if has_rng {
+        if is_stochastic {
             warnings.push(json!({
-                    "code": "SUFFIX_RNG_STREAM_CHANGED",
-                    "path": path,
-                    "clip": clip_idx,
-                    "suffix_clip_index": orig_len,
-                    "hint": "Suffix repeats start a fresh RNG stream at the appended clip index because humanize or note probability < 1 is active",
-                }));
+                "code": "SUFFIX_RNG_STREAM_CHANGED",
+                "path": path,
+                "clip": clip_idx,
+                "suffix_clip_index": orig_len,
+                "hint": "Suffix repeats start a fresh RNG stream at the appended clip index because allow_reroll was enabled on a stochastic clip",
+            }));
         }
         (clip_idx, 0usize, total_repeats - 1, Some(orig_len))
     } else {
@@ -1076,14 +1119,14 @@ pub fn apply_detach(
             }
             let suf_idx = orig_len + 1;
             clips_arr.push(suffix_val);
-            if has_rng {
+            if is_stochastic {
                 warnings.push(json!({
-                        "code": "SUFFIX_RNG_STREAM_CHANGED",
-                        "path": path,
-                        "clip": clip_idx,
-                        "suffix_clip_index": suf_idx,
-                        "hint": "Prefix repeats stay byte-identical, but suffix repeats start a fresh RNG stream at the appended clip index because humanize or note probability < 1 is active",
-                    }));
+                    "code": "SUFFIX_RNG_STREAM_CHANGED",
+                    "path": path,
+                    "clip": clip_idx,
+                    "suffix_clip_index": suf_idx,
+                    "hint": "Prefix and detached repeats stay IR-identical, but suffix repeats start a fresh RNG stream at the appended clip index because allow_reroll was enabled",
+                }));
             }
             Some(suf_idx)
         } else {
@@ -1108,6 +1151,9 @@ pub fn apply_detach(
     summary.insert("occurrence_beat_range".into(), json!([occ_start, occ_end]));
     summary.insert("prefix_repeats".into(), json!(prefix_repeats));
     summary.insert("suffix_repeats".into(), json!(suffix_repeats));
+    if materialized {
+        summary.insert("materialized".into(), json!(true));
+    }
     if let Some(si) = suffix_clip_index {
         summary.insert("suffix_clip_index".into(), json!(si));
     }

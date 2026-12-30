@@ -784,6 +784,58 @@ mod tests {
         // LegacyPoints still rejects duplicate beats
         let dup_legacy = Param::LegacyPoints(vec![[4.0, 0.0], [4.0, 10.0]]);
         assert!(dup_legacy.validate(-100.0, 100.0, "test").is_err());
+
+        // First step-pair right at beat 0 evaluates right-continuously to the post-step value (-3)
+        let first_step_zero = Param::Curve(AutomationCurve {
+            points: vec![
+                Breakpoint {
+                    beat: 0.0,
+                    value: -12.0,
+                    curve: CurveKind::Step,
+                    tension: None,
+                },
+                Breakpoint {
+                    beat: 0.0,
+                    value: -3.0,
+                    curve: CurveKind::Linear,
+                    tension: None,
+                },
+            ],
+            lfo: None,
+        });
+        assert!(first_step_zero.validate(-100.0, 100.0, "test").is_ok());
+        assert!((eval_no_lfo(&first_step_zero, 0.0) - (-3.0)).abs() < 1e-12);
+        assert!((eval_no_lfo(&first_step_zero, 1.0) - (-3.0)).abs() < 1e-12);
+
+        // First step-pair at beat 4 holds -12 before 4, jumps to -3 at 4, ramps to 0 at 8
+        let first_step_four = Param::Curve(AutomationCurve {
+            points: vec![
+                Breakpoint {
+                    beat: 4.0,
+                    value: -12.0,
+                    curve: CurveKind::Step,
+                    tension: None,
+                },
+                Breakpoint {
+                    beat: 4.0,
+                    value: -3.0,
+                    curve: CurveKind::Linear,
+                    tension: None,
+                },
+                Breakpoint {
+                    beat: 8.0,
+                    value: 0.0,
+                    curve: CurveKind::Linear,
+                    tension: None,
+                },
+            ],
+            lfo: None,
+        });
+        assert!(first_step_four.validate(-100.0, 100.0, "test").is_ok());
+        assert!((eval_no_lfo(&first_step_four, 3.999) - (-12.0)).abs() < 1e-12);
+        assert!((eval_no_lfo(&first_step_four, 4.0) - (-3.0)).abs() < 1e-12);
+        assert!((eval_no_lfo(&first_step_four, 6.0) - (-1.5)).abs() < 1e-12);
+        assert!((eval_no_lfo(&first_step_four, 8.0) - 0.0).abs() < 1e-12);
     }
 
     #[test]

@@ -141,7 +141,23 @@ fn parse_bar_range_str(spec: &str) -> Option<Value> {
     Some(json!([start, end]))
 }
 
-fn inspect_batch_receipt(dir: &Path, manifest_path: &Path) -> Result<Value> {
+fn summarize_edits_value(edits: &Value, full_edits: bool) -> Value {
+    if full_edits {
+        return edits.clone();
+    }
+    match edits {
+        Value::Object(map) => {
+            let mut out = Map::with_capacity(map.len());
+            for (k, v) in map {
+                out.insert(k.clone(), mutate::summarize_value_compact(v));
+            }
+            Value::Object(out)
+        }
+        other => mutate::summarize_value_compact(other),
+    }
+}
+
+fn inspect_batch_receipt(dir: &Path, manifest_path: &Path, full_edits: bool) -> Result<Value> {
     let manifest: Value = serde_json::from_slice(&fs::read(manifest_path)?)?;
     let project_str = manifest.get("project").and_then(Value::as_str);
     let base_rev = manifest
@@ -190,7 +206,7 @@ fn inspect_batch_receipt(dir: &Path, manifest_path: &Path) -> Result<Value> {
         }
         let mut row = json!({
             "variant": name,
-            "edits": edits,
+            "edits": summarize_edits_value(edits, full_edits),
         });
         if ab_exists {
             row["ab"] = json!(ab_path.display().to_string());
@@ -250,6 +266,10 @@ fn inspect_batch_receipt(dir: &Path, manifest_path: &Path) -> Result<Value> {
     let mut out = Map::new();
     out.insert("kind".into(), json!("batch"));
     out.insert("dir".into(), json!(dir.display().to_string()));
+    out.insert(
+        "manifest_path".into(),
+        json!(manifest_path.display().to_string()),
+    );
     if let Some(p) = project_str {
         out.insert("project".into(), json!(p));
     }
@@ -278,7 +298,7 @@ fn inspect_batch_receipt(dir: &Path, manifest_path: &Path) -> Result<Value> {
     Ok(Value::Object(out))
 }
 
-fn inspect_take_receipt(dir: &Path) -> Result<Value> {
+fn inspect_take_receipt(dir: &Path, full_edits: bool) -> Result<Value> {
     let report = query::load_report(dir)?;
     let take_path = dir.join("take.json");
     let take_meta: Option<Value> = if take_path.is_file() {
@@ -333,6 +353,15 @@ fn inspect_take_receipt(dir: &Path) -> Result<Value> {
     let mut out = Map::new();
     out.insert("kind".into(), json!("take"));
     out.insert("dir".into(), json!(dir.display().to_string()));
+    let manifest_path = if take_path.is_file() {
+        take_path
+    } else {
+        dir.join("report.json")
+    };
+    out.insert(
+        "manifest_path".into(),
+        json!(manifest_path.display().to_string()),
+    );
     if let Some(cmd) = take_meta
         .as_ref()
         .and_then(|t| t.get("command"))
@@ -355,7 +384,7 @@ fn inspect_take_receipt(dir: &Path) -> Result<Value> {
     if let Some(edits) = take_meta.as_ref().and_then(|t| t.get("edits"))
         && !edits.is_null()
     {
-        out.insert("edits".into(), edits.clone());
+        out.insert("edits".into(), summarize_edits_value(edits, full_edits));
     }
     if let Some(fb) = take_meta.as_ref().and_then(|t| t.get("from_batch"))
         && !fb.is_null()
@@ -377,7 +406,7 @@ fn inspect_take_receipt(dir: &Path) -> Result<Value> {
 }
 
 /// Inspect a take directory (`report.json` + optional `take.json`) or a batch directory (`batch.json`).
-pub fn inspect(path: &Path) -> Result<Value> {
+pub fn inspect(path: &Path, full_edits: bool) -> Result<Value> {
     let dir: PathBuf = if path.is_dir() {
         path.to_path_buf()
     } else if path.is_file() {
@@ -405,11 +434,11 @@ pub fn inspect(path: &Path) -> Result<Value> {
     let dir = fs::canonicalize(&dir).unwrap_or(dir);
     let batch_manifest = dir.join("batch.json");
     if batch_manifest.is_file() {
-        return inspect_batch_receipt(&dir, &batch_manifest);
+        return inspect_batch_receipt(&dir, &batch_manifest, full_edits);
     }
     let report_json = dir.join("report.json");
     if report_json.is_file() {
-        return inspect_take_receipt(&dir);
+        return inspect_take_receipt(&dir, full_edits);
     }
 
     Err(failure(

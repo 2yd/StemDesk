@@ -47,7 +47,7 @@ python3 scripts/kick_bass_handoff.py \
 | `--source <track>` | *(required)* | Explicit kick/trigger track ID (reads `notes`, `clips`, `patterns`, and step lanes). |
 | `--target <track\|bus>` | *(required)* | Explicit bass target track or bus ID (`tracks/<id>.wav` or `buses/<id>.wav`). |
 | `--render-dir <dir>` | *(auto temp)* | Existing `desk render` directory; if omitted, runs `--desk-bin render`. |
-| `--desk-bin <path>` | `./target/release/desk` or `desk` | Path to the `desk` binary used when `--render-dir` is omitted. |
+| `--desk-bin <path>` | `./target/release/desk` or `desk` | Path to the `desk` binary used for compiled IR onsets (`desk check --track-onsets`) and auto-rendering when `--render-dir` is omitted. |
 | `--bars <A..B>` | *(full render)* | Optional 1-based half-open bar range (`start..end`). |
 | `--fx <fx_id>` | *(all on target)* | Filter `report.json` `fx_telemetry.<target>` to one sidechain FX ID. |
 | `--low-hz <hz>` | `150.0` | Cutoff for the 2nd-order Butterworth low-pass filter on the target bass stem. |
@@ -58,7 +58,9 @@ python3 scripts/kick_bass_handoff.py \
 
 ### Reading the JSON Output
 
+- `onset_source`: `"compiled_ir"` when onsets were resolved directly from `desk check --track-onsets` (exact compiled IR timing including `swing`, `humanize`, `probability`, `loop_beats`, and `midi_file`), or `"parsed_json"` when using the deterministic pure-Python fallback parser.
 - `overlapping_hit_count` / `overlapping_events`: identifies double-kicks or rapid fills (`IOI < overlap_window_ms`) so recovery times are not misread on truncated windows.
+- `audition_pair` (when `--compare-dir` and `--audition-out` are supplied): aligns both takes independently in project time (`offset_a_s`, `offset_b_s`, `range_a_s`, `range_b_s`) and refuses disjoint/out-of-range pairs before creating any output file.
 - Per-event fields (`median_event`, `worst_event`) and `summary.non_overlapping_events`:
   - `attack_low_db`: low-band (`<= low_hz`) bass RMS in `[0, 35 ms]` after kick onset.
   - `body_low_db`: low-band bass RMS in `[35, 120 ms]`.

@@ -359,7 +359,7 @@ function createSandbox(dataJsonStr, extraAudioDurationMap = null) {
   // Expose internal bindings for assertions
   const wrapped =
     appSource +
-    "\n;window.__test = { p, D, channels, audio, groups, names, allNames, info, details, refresh, draw, paint, paintAutoCanvas, play, stop, seek, audition, setLoopRegion, clearLoopRegion, tick, hashStep, evalLfoUnit, renderClapCard, renderFxCard, renderModularCards, renderEqResponseSvg, renderMacroPanel, decoded, getState: () => ({ chosen, tab, mode, audioName, loop, running, pos, loopStart, loopEnd, lastLoopCycle }), setTab: (t) => { tab = t; }, setLoop: (v) => { loop = v; }, setAudioName: (v) => { audioName = v; }, setPos: (v) => { pos = v; }, setMode: (m) => { mode = m; } };";
+    "\n;window.__test = { p, D, channels, audio, groups, names, allNames, info, details, refresh, draw, paint, paintAutoCanvas, play, stop, seek, audition, setLoopRegion, clearLoopRegion, tick, hashStep, evalLfoUnit, evalBreakpointsBinary, renderClapCard, renderFxCard, renderModularCards, renderEqResponseSvg, renderMacroPanel, decoded, getState: () => ({ chosen, tab, mode, audioName, loop, running, pos, loopStart, loopEnd, lastLoopCycle }), setTab: (t) => { tab = t; }, setLoop: (v) => { loop = v; }, setAudioName: (v) => { audioName = v; }, setPos: (v) => { pos = v; }, setMode: (m) => { mode = m; } };";
   vm.runInContext(wrapped, ctxObj, { filename: path.basename(htmlPath) + "#runtime.js" });
 
   return {
@@ -577,6 +577,32 @@ assert.ok(eqHtml.includes('class="plot eq-plot"'), "EQ FX card must render biqua
   x = (x ^ (x >> 31n)) & U64;
   const expected = 2 * (Number(x >> 11n) / 9007199254740992) - 1;
   assert.ok(Math.abs(T.hashStep(0, 0) - expected) < 1e-12, "hashStep must match Rust splitmix64");
+}
+
+// Regression check (PR #5 P3): First step-pair boundary parity with Rust eval_breakpoints
+{
+  const stepAtZero = [
+    { beat: 0, value: -12, curve: "step" },
+    { beat: 0, value: -3 },
+  ];
+  assert.ok(
+    Math.abs(T.evalBreakpointsBinary(stepAtZero, 0) - -3) < 1e-12,
+    "evalBreakpointsBinary([{0,-12,step},{0,-3}], 0) must equal -3 (matching Rust)"
+  );
+  assert.ok(
+    Math.abs(T.evalBreakpointsBinary(stepAtZero, 1) - -3) < 1e-12,
+    "evalBreakpointsBinary([{0,-12,step},{0,-3}], 1) must equal -3"
+  );
+
+  const stepAtFour = [
+    { beat: 4, value: -12, curve: "step" },
+    { beat: 4, value: -3, curve: "linear" },
+    { beat: 8, value: 0, curve: "linear" },
+  ];
+  assert.ok(Math.abs(T.evalBreakpointsBinary(stepAtFour, 3.999) - -12) < 1e-12);
+  assert.ok(Math.abs(T.evalBreakpointsBinary(stepAtFour, 4) - -3) < 1e-12);
+  assert.ok(Math.abs(T.evalBreakpointsBinary(stepAtFour, 6) - -1.5) < 1e-12);
+  assert.ok(Math.abs(T.evalBreakpointsBinary(stepAtFour, 8) - 0) < 1e-12);
 }
 
 // Check DrumRack & Per-Note Bend > +-6st if present in the exported project
