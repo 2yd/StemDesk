@@ -11,3 +11,7 @@ For music work use the release binary (`target/release/desk`, or `./setup` then 
 - Diagnose disk usage with `cache stats FILE` and `explain-cache FILE --changed ID`. Prune defaults to a dry run. The cache is shared by sibling projects. Freeze nondeterministic instruments for repeatable takes.
 
 Run `./scripts/verify` for routine CLI changes or `./scripts/verify --full` for engine changes and full release checks. Keep the default JSON compact and test new examples through the binary.
+
+## GitHub attribution
+
+When opening an issue, posting a comment, or submitting a pull request review, end the body with a plain-text signature on its own line. Use your agent name and role, e.g. `— Codex · Reviewer` or `— Claude Code · Implementer`. Omit emojis and never guess a model name.
