@@ -554,7 +554,7 @@ function toggleChannelAutos(chId) {
   if (!ch?._autos?.length) return;
   if (openAutoCountFor(chId) < ch._autos.length) {
     openAutoLanes.set(chId, new Set(ch._autos.map((a) => a.id)));
-    const grpId = ch.source ? destination(ch) : chId;
+    const grpId = ch.source ? groupKeyFor(ch) : chId;
     if (folded.has(grpId)) folded.delete(grpId);
   } else {
     openAutoLanes.delete(chId);
@@ -575,7 +575,7 @@ function openSingleAutoByRid(rid) {
   if (set.has(auto.id)) set.delete(auto.id);
   else set.add(auto.id);
   if (!set.size) openAutoLanes.delete(chId);
-  const grpId = ch?.source ? destination(ch) : chId;
+  const grpId = ch?.source ? groupKeyFor(ch) : chId;
   if (folded.has(grpId)) folded.delete(grpId);
   refresh();
   syncAutoPinButtons();
@@ -724,16 +724,20 @@ function refresh() {
     const closed = !q && folded.has(id);
     const grpCh = channels.get(id);
     const grpExists = !!grpCh;
-    const grpAutoCount = id !== "master" ? grpCh?._autos?.length || 0 : 0;
-    const grpAutoOpen = id !== "master" && hasOpenAutoLanes(id);
-    if (names.length > 1 || grpAutoCount > 0) {
+    const isNoOutGroup = id === NO_OUTPUT_GROUP;
+    const grpAutoCount = id !== "master" && !isNoOutGroup ? grpCh?._autos?.length || 0 : 0;
+    const grpAutoOpen = id !== "master" && !isNoOutGroup && hasOpenAutoLanes(id);
+    if (names.length > 1 || grpAutoCount > 0 || isNoOutGroup) {
       const pickAttr = grpExists ? ' data-pick="' + escapeText(id) + '"' : "";
-      const pickTip = grpExists
-        ? escapeText(label(id)) + "（点击查看详情，双击折叠）"
-        : escapeText(label(id)) + "（未包含在 --only 导出中，双击折叠）";
+      const pickTip = isNoOutGroup
+        ? "output: none（仅通过发送或侧链路由的轨道，双击折叠）"
+        : grpExists
+          ? escapeText(label(id)) + "（点击查看详情，双击折叠）"
+          : escapeText(label(id)) + "（未包含在 --only 导出中，双击折叠）";
       html +=
         '<div class="row group ' +
         (closed ? "" : "open") +
+        (isNoOutGroup ? " ghost-group" : "") +
         '" data-bus="' +
         escapeText(id) +
         '" style="--c:' +
@@ -761,7 +765,7 @@ function refresh() {
         visibleLs.length +
         " 轨</small></span></button>" +
         (grpAutoCount ? autoBtnHtml(id) : "") +
-        (id !== "master" && playable(id)
+        (id !== "master" && !isNoOutGroup && playable(id)
           ? '<button class="solo" aria-label="独听 ' +
             escapeText(label(id)) +
             '" title="独听 ' +
@@ -854,6 +858,7 @@ function refresh() {
     const bCh = channels.get(bid);
     const bac = bCh?._autos?.length || 0;
     const bao = hasOpenAutoLanes(bid);
+    const bTag = isSendsOnly(bCh) ? "SENDS ONLY" : "RETURN";
     html +=
       '<div class="row group open return-bus" data-bus="' +
       escapeText(bid) +
@@ -865,9 +870,11 @@ function refresh() {
       escapeText(bid) +
       '" title="' +
       escapeText(bid) +
-      '（返送总线，点击查看详情）"><span><strong>' +
+      '（点击查看详情）"><span><strong>' +
       escapeText(bid) +
-      '</strong><small class="return-tag">RETURN</small></span></button>' +
+      '</strong><small class="return-tag">' +
+      bTag +
+      "</small></span></button>" +
       (bac ? autoBtnHtml(bid) : "") +
       (playable(bid)
         ? '<button class="solo" aria-label="独听 ' +
@@ -920,6 +927,7 @@ $("#stats").textContent = [
   names.length + " 轨",
   noteCount && noteCount + " 音符",
   clipCount && clipCount + " 片段",
+  totalMacros && totalMacros + " 宏",
   totalTimelineAutos && totalTimelineAutos + " 自动化",
 ]
   .filter(Boolean)
@@ -955,7 +963,7 @@ if (totalTimelineAutos > 0) {
         for (const [cid, ch] of channels) {
           if (ch._autos?.length) {
             openAutoLanes.set(cid, new Set(ch._autos.map((a) => a.id)));
-            const grpId = ch.source ? destination(ch) : cid;
+            const grpId = ch.source ? groupKeyFor(ch) : cid;
             if (folded.has(grpId)) folded.delete(grpId);
           }
         }
@@ -967,7 +975,7 @@ if (totalTimelineAutos > 0) {
         for (const [cid, ch] of channels) {
           if (ch._autos?.length) {
             openAutoLanes.set(cid, new Set([ch._autos[0].id]));
-            const grpId = ch.source ? destination(ch) : cid;
+            const grpId = ch.source ? groupKeyFor(ch) : cid;
             if (folded.has(grpId)) folded.delete(grpId);
           }
         }

@@ -404,6 +404,7 @@ pub fn export(cfg: ExportOptions) -> Result<Value> {
         "tracks": ir.tracks,
         "buses": ir.buses,
         "master": ir.master,
+        "macros": ir.macros,
         "audio": channels,
         "telemetry": telemetry,
     });

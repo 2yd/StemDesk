@@ -794,6 +794,132 @@ body.side-closed main {
 .sg-body {
   padding-bottom: 4px;
 }
+
+/* Phase 2: Sends-only ghost group, recursive FX containers, Dynamic EQ bands, Native Macros */
+.group.ghost-group .name {
+  background: #11151d;
+  box-shadow: inset 3px 0 rgba(148, 163, 184, 0.5);
+}
+.chain-chip.ghost {
+  color: #94a3b8;
+  border-style: dashed;
+  border-color: rgba(148, 163, 184, 0.4);
+  background: rgba(148, 163, 184, 0.08);
+}
+.fx-container {
+  border-color: color-mix(in srgb, var(--c) 24%, var(--border));
+}
+.fx-branch {
+  margin-top: 7px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: rgba(10, 13, 19, 0.65);
+  border: 1px solid var(--border);
+}
+.fx-branch.bypass {
+  opacity: 0.45;
+}
+.fx-branch-head {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  margin-bottom: 5px;
+  font: 11px var(--mono);
+}
+.fx-branch-head strong {
+  color: var(--fg);
+  font-weight: 600;
+}
+.fx-branch-body {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.fx-nested {
+  margin-bottom: 0;
+  padding: 7px 8px;
+  background: #141923;
+}
+.branch-empty {
+  font: 10.5px var(--mono);
+  color: var(--mut);
+  padding: 2px 0;
+}
+.mb-xover {
+  font-size: 10px;
+  color: var(--fg-sec);
+  padding: 3px 6px;
+  margin-bottom: 6px;
+  border-radius: 4px;
+  background: rgba(255, 255, 255, 0.04);
+  text-align: center;
+}
+.dyn-band {
+  padding: 5px 7px;
+  margin-bottom: 5px;
+  border-radius: 5px;
+  background: rgba(255, 255, 255, 0.03);
+  border: 1px solid rgba(255, 255, 255, 0.05);
+  font: 10.5px var(--mono);
+}
+.dyn-band:last-child {
+  margin-bottom: 0;
+}
+.dyn-band.bypass {
+  opacity: 0.45;
+}
+.dyn-band-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 4px;
+}
+.dyn-band-head small {
+  color: var(--mut);
+}
+.dyn-range {
+  margin-left: auto;
+  font-weight: 600;
+}
+.dyn-range.cut {
+  color: var(--amber);
+}
+.dyn-range.boost {
+  color: var(--cyan);
+}
+.macro-val-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 11px;
+  margin-bottom: 6px;
+}
+.macro-binds {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding-top: 5px;
+  border-top: 1px solid rgba(255, 255, 255, 0.06);
+}
+.macro-bind {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font: 10.5px var(--mono);
+  color: var(--fg-sec);
+}
+.macro-target {
+  min-width: 0;
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--mut);
+}
+.vis-tag.warn {
+  color: var(--amber);
+  background: rgba(244, 190, 100, 0.14);
+}
 .ruler {
   display: flex;
   flex-direction: column;

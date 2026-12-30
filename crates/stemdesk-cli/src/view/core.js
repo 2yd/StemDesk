@@ -99,6 +99,8 @@ const AUTO_COLORS = ["#f4be64", "#67e8f9", "#c084fc", "#6ee7b7", "#fb7185", "#7d
 const PARAM_UNITS = {
   gain: "dB",
   gain_db: "dB",
+  dry_db: "dB",
+  range_db: "dB",
   db: "dB",
   drive: "dB",
   drive_db: "dB",
@@ -125,6 +127,7 @@ const PARAM_UNITS = {
   high_hz: "Hz",
   min_hz: "Hz",
   max_hz: "Hz",
+  sc_hz: "Hz",
   sc_hp_hz: "Hz",
   tone_hz: "Hz",
   rate_hz: "Hz",
@@ -465,11 +468,60 @@ function extractChannelAutomations(chId, ch) {
         }
       }
     }
-    for (const [fi, fx] of (ch.fx || []).entries()) {
-      if (!fx || typeof fx !== "object") continue;
-      const fxLabel = fx.id || fx.fx_type || "fx" + fi;
-      push("fx:" + fi + ".wet", fxLabel + " · wet", "", fx.wet);
-      if (fx.kind && typeof fx.kind === "object") scanNested(fx.kind, "fx:" + fi, fxLabel);
+    const scanFxList = (fxList, idBase, labelBase) => {
+      for (const [fi, fx] of (fxList || []).entries()) {
+        if (!fx || typeof fx !== "object") continue;
+        const slotId = idBase ? idBase + "." + fi : "fx:" + fi;
+        const fxLabel = labelBase ? labelBase + " · " + (fx.id || fx.fx_type || "fx" + fi) : fx.id || fx.fx_type || "fx" + fi;
+        push(slotId + ".wet", fxLabel + " · wet", "", fx.wet);
+        const k = fx.kind;
+        if (!k || typeof k !== "object") continue;
+        if (k.kind === "parallel") {
+          if (k.dry_db != null) push(slotId + ".dry_db", fxLabel + " · dry", "dB", k.dry_db);
+          for (const [bi, br] of (k.branches || []).entries()) {
+            const bId = slotId + ".branches." + bi;
+            const bLbl = fxLabel + " · " + (br.id || "branch_" + bi);
+            push(bId + ".gain", bLbl + " · gain", "dB", br.gain);
+            push(bId + ".pan", bLbl + " · pan", "", br.pan);
+            scanFxList(br.fx, bId + ".fx", bLbl);
+          }
+        } else if (k.kind === "multiband_split") {
+          push(slotId + ".wet_mb", fxLabel + " · wet", "", k.wet);
+          for (const bandKey of ["low", "mid", "high"]) {
+            const br = k[bandKey];
+            if (!br) continue;
+            const bId = slotId + "." + bandKey;
+            const bLbl = fxLabel + " · " + bandKey;
+            push(bId + ".gain", bLbl + " · gain", "dB", br.gain);
+            push(bId + ".pan", bLbl + " · pan", "", br.pan);
+            scanFxList(br.fx, bId + ".fx", bLbl);
+          }
+        } else if (k.kind === "mid_side") {
+          for (const chKey of ["mid", "side"]) {
+            const br = k[chKey];
+            if (!br) continue;
+            const bId = slotId + "." + chKey;
+            const bLbl = fxLabel + " · " + chKey;
+            push(bId + ".gain", bLbl + " · gain", "dB", br.gain);
+            scanFxList(br.fx, bId + ".fx", bLbl);
+          }
+        } else {
+          scanNested(k, slotId, fxLabel);
+        }
+      }
+    };
+    scanFxList(ch.fx, "", "");
+    for (const [mName, mSpec] of Object.entries(ch.macros || {})) {
+      if (mSpec && typeof mSpec === "object" && "value" in mSpec) {
+        push("macro:" + mName, "macro · " + mName, "", mSpec.value);
+      }
+    }
+    if (chId === "master") {
+      for (const [mName, mSpec] of Object.entries(p.macros || {})) {
+        if (mSpec && typeof mSpec === "object" && "value" in mSpec) {
+          push("pmacro:" + mName, "project macro · " + mName, "", mSpec.value);
+        }
+      }
     }
     const src = ch.source;
     if (src?.spec && typeof src.spec === "object") {
@@ -657,10 +709,16 @@ const channels = new Map([
 const hasChannel = (id) => channels.has(id);
 const audio = new Map(Object.entries(p.audio));
 const telemetry = p.telemetry || null;
+const NO_OUTPUT_GROUP = "__none__";
 const outputs = [...Object.keys(p.buses), "master"];
 const groups = new Map();
-const destination = (ch) => ch?.output?.id ?? "master";
-const label = (n) => (n === "master" ? "Master" : n);
+const isSendsOnly = (ch) => ch != null && Object.hasOwn(ch, "output") && ch.output === null;
+const destination = (ch) => {
+  if (!ch || !Object.hasOwn(ch, "output") || ch.output === null) return null;
+  return ch.output.id ?? "master";
+};
+const groupKeyFor = (ch) => destination(ch) ?? NO_OUTPUT_GROUP;
+const label = (n) => (n === "master" ? "Master" : n === NO_OUTPUT_GROUP ? "Sends / SC only" : n);
 const playable = (n) => {
   const a = audio.get(n);
   return !!(a && a.playable !== false);
@@ -679,8 +737,10 @@ function barMetricsFor(barNum) {
 
 let noteCount = 0,
   clipCount = 0,
-  totalTimelineAutos = 0;
+  totalTimelineAutos = 0,
+  totalMacros = Object.keys(p.macros || {}).length;
 for (const [cid, ch] of channels) {
+  totalMacros += Object.keys(ch.macros || {}).length;
   ch._autos = extractChannelAutomations(cid, ch);
   totalTimelineAutos += ch._autos.length;
   const mc = extractModularNoteCurves(ch);
@@ -692,7 +752,7 @@ for (const [cid, ch] of channels) {
 for (const name of p.order) {
   const t = channels.get(name);
   if (!t) continue;
-  const id = destination(t);
+  const id = groupKeyFor(t);
   if (!groups.has(id)) groups.set(id, []);
   groups.get(id).push(name);
   const ns = t.source?.notes;
@@ -746,7 +806,7 @@ const color = (n) => channels.get(n)?.color ?? "#8791a6";
 for (const [i, name] of allNames.entries()) {
   const ch = channels.get(name);
   if (!ch) continue;
-  const idx = tracksByBus.indexOf(ch.source ? destination(ch) : name);
+  const idx = tracksByBus.indexOf(ch.source ? groupKeyFor(ch) : name);
   ch.color =
     name === "master" ? "#5eead4" : colors[(idx < 0 || groups.size === 1 ? i : idx) % colors.length];
   const a = audio.get(name);

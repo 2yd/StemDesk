@@ -359,7 +359,7 @@ function createSandbox(dataJsonStr, extraAudioDurationMap = null) {
   // Expose internal bindings for assertions
   const wrapped =
     appSource +
-    "\n;window.__test = { p, D, channels, audio, groups, names, allNames, info, details, refresh, draw, paint, paintAutoCanvas, play, stop, seek, audition, setLoopRegion, clearLoopRegion, tick, hashStep, evalLfoUnit, renderClapCard, renderFxCard, renderModularCards, renderEqResponseSvg, decoded, getState: () => ({ chosen, tab, mode, audioName, loop, running, pos, loopStart, loopEnd, lastLoopCycle }), setTab: (t) => { tab = t; }, setLoop: (v) => { loop = v; }, setAudioName: (v) => { audioName = v; }, setPos: (v) => { pos = v; }, setMode: (m) => { mode = m; } };";
+    "\n;window.__test = { p, D, channels, audio, groups, names, allNames, info, details, refresh, draw, paint, paintAutoCanvas, play, stop, seek, audition, setLoopRegion, clearLoopRegion, tick, hashStep, evalLfoUnit, renderClapCard, renderFxCard, renderModularCards, renderEqResponseSvg, renderMacroPanel, decoded, getState: () => ({ chosen, tab, mode, audioName, loop, running, pos, loopStart, loopEnd, lastLoopCycle }), setTab: (t) => { tab = t; }, setLoop: (v) => { loop = v; }, setAudioName: (v) => { audioName = v; }, setPos: (v) => { pos = v; }, setMode: (m) => { mode = m; } };";
   vm.runInContext(wrapped, ctxObj, { filename: path.basename(htmlPath) + "#runtime.js" });
 
   return {
@@ -386,9 +386,105 @@ assert.ok(T.channels.has("master"), "Master channel must exist");
 // Exercise EVERY channel and EVERY inspector tab without crashing
 for (const id of T.allNames) {
   T.info(id);
-  for (const tabName of ["source", "fx", "autos", "events", "routing"]) {
+  for (const tabName of ["source", "fx", "macros", "autos", "events", "routing"]) {
     T.setTab(tabName);
     T.details();
+  }
+}
+
+// Phase 2 checks: Sends-only (`output: null`), recursive FX containers, Dynamic EQ, Native Macros
+{
+  // Synthetic recursive containers + Dynamic EQ + Native Macros checks (always run regardless of input HTML)
+  const parHtml = T.renderFxCard("master", {
+    id: "par_rack",
+    fx_type: "parallel",
+    bypass: false,
+    wet: 1.0,
+    kind: {
+      kind: "parallel",
+      dry_db: -6.0,
+      branches: [
+        { id: "crush", gain: -3.0, pan: -0.25, mute: false, phase_invert: true, fx: [{ id: "sat", fx_type: "saturate", bypass: false, wet: 1.0, kind: { kind: "saturate", drive: 8.0, trim: -2.0, mode: "tanh", oversample: 2 } }] },
+        { id: "clean", gain: 0.0, pan: 0.25, mute: false, phase_invert: false, fx: [] },
+      ],
+    },
+  }, 0);
+  assert.ok(parHtml.includes("fx-container") && parHtml.includes("fx-branch") && parHtml.includes("Ø Inv") && parHtml.includes("fx-nested"), "Parallel container must render recursive nested branches and phase-invert tag");
+
+  const mbHtml = T.renderFxCard("master", {
+    id: "mb1",
+    fx_type: "multiband_split",
+    bypass: false,
+    wet: 1.0,
+    kind: {
+      kind: "multiband_split",
+      low_hz: 165,
+      high_hz: 2600,
+      wet: 0.8,
+      low: { id: "low", gain: 1.0, pan: 0, mute: false, phase_invert: false, fx: [] },
+      mid: { id: "mid", gain: 0, pan: 0, mute: false, phase_invert: false, fx: [] },
+      high: { id: "high", gain: 2.0, pan: 0, mute: false, phase_invert: false, fx: [] },
+    },
+  }, 1);
+  assert.ok(mbHtml.includes("mb-xover") && mbHtml.includes("165 Hz") && mbHtml.includes("2.6k Hz"), "MultibandSplit container must render crossover header and band boxes");
+
+  const msHtml = T.renderFxCard("master", {
+    id: "ms1",
+    fx_type: "mid_side",
+    bypass: false,
+    wet: 1.0,
+    kind: {
+      kind: "mid_side",
+      mid: { gain: 0, mute: false, fx: [] },
+      side: { gain: 1.5, mute: false, fx: [] },
+    },
+  }, 2);
+  assert.ok(msHtml.includes("Mid") && msHtml.includes("Side") && msHtml.includes("fx-branch"), "MidSide container must render Mid and Side sections");
+
+  const dynEqHtml = T.renderFxCard("master", {
+    id: "deq1",
+    fx_type: "dynamic_eq",
+    bypass: false,
+    wet: 1.0,
+    sidechain: { source: { kind: "track", id: "GhostKey" }, tap: "dry" },
+    kind: {
+      kind: "dynamic_eq",
+      detector: "rms",
+      lookahead_ms: 4.0,
+      oversample: 2,
+      bands: [{ mode: "bell", hz: 320, q: 1.5, gain_db: 0, threshold_db: -20, range_db: -6, ratio: 4, knee_db: 6, attack_ms: 8, release_ms: 80, sc_hz: 320, sc_q: 1.5, bypass: false }],
+    },
+  }, 3);
+  assert.ok(dynEqHtml.includes('class="plot eq-plot"') && dynEqHtml.includes("dyn-band") && dynEqHtml.includes("2× OS") && dynEqHtml.includes("SC · GhostKey"), "Dynamic EQ card must render dual curve SVG, band table, 2x OS badge, and sidechain tag");
+
+  const macroHtml = T.renderMacroPanel("master", {
+    drop_energy: { value: 0.75, bindings: [{ target: "tracks.Lead.gain", min: -6, max: 0, curve: "exp" }] },
+  }, "pmacro:", "Project Macro");
+  assert.ok(macroHtml.includes("macro-card") && macroHtml.includes("drop_energy") && macroHtml.includes("75%") && macroHtml.includes("exp"), "Native macro panel must render macro value bar and bindings");
+
+  // Also verify live exported Phase 2 structures when present in dataObj
+  for (const [tid, tr] of Object.entries(dataObj.tracks || {})) {
+    if (tr.output === null) {
+      assert.ok(T.groups.has("__none__") && T.groups.get("__none__").includes(tid), `Sends-only track ${tid} must be grouped under __none__`);
+      assert.doesNotThrow(() => T.info("__none__"), "Calling info on __none__ virtual group must not throw");
+      T.info(tid);
+      assert.ok(elements.get("#summary").innerHTML.includes("Sends / SC only"), `Sends-only track ${tid} signal chain must show Sends / SC only`);
+      T.setTab("routing");
+      T.details();
+      assert.ok(elements.get("#detail").innerHTML.includes("Sends / SC only"), `Sends-only track ${tid} routing tab must show Sends / SC only`);
+    }
+    if (tr.macros && Object.keys(tr.macros).length > 0) {
+      T.info(tid);
+      T.setTab("macros");
+      T.details();
+      assert.ok(elements.get("#detail").innerHTML.includes("macro-card"), `Track ${tid} macros tab must render macro-card`);
+    }
+  }
+  if (dataObj.macros && Object.keys(dataObj.macros).length > 0) {
+    T.info("master");
+    T.setTab("macros");
+    T.details();
+    assert.ok(elements.get("#detail").innerHTML.includes("macro-card"), "Master macros tab must render project macro-cards");
   }
 }
 

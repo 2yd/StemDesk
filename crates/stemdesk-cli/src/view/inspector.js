@@ -265,6 +265,7 @@ function renderEqResponseSvg(fx) {
   if (!k || typeof k !== "object") return "";
   const type = k.kind || fx.fx_type;
   const bands = [];
+  let isDynamic = false;
   if (type === "eq" && Array.isArray(k.bands)) {
     for (const b of k.bands) {
       if (!b || !b.mode) continue;
@@ -273,7 +274,21 @@ function renderEqResponseSvg(fx) {
         hz: paramPreviewNum(b.hz, 1000),
         q: paramPreviewNum(b.q, 0.707),
         db: paramPreviewNum(b.db, 0),
+        rangeDb: 0,
         slope: b.slope_db || 12,
+      });
+    }
+  } else if (type === "dynamic_eq" && Array.isArray(k.bands)) {
+    isDynamic = true;
+    for (const b of k.bands) {
+      if (!b || b.bypass) continue;
+      bands.push({
+        mode: b.mode || "bell",
+        hz: paramPreviewNum(b.hz, 1000),
+        q: paramPreviewNum(b.q, 1.0),
+        db: paramPreviewNum(b.gain_db, 0),
+        rangeDb: paramPreviewNum(b.range_db, -6),
+        slope: 12,
       });
     }
   } else if (["lp", "hp", "bp", "notch", "bell", "low_shelf", "high_shelf", "sweep"].includes(type)) {
@@ -282,6 +297,7 @@ function renderEqResponseSvg(fx) {
       hz: paramPreviewNum(k.hz, 1000),
       q: paramPreviewNum(k.q, 0.707),
       db: paramPreviewNum(k.db, 0),
+      rangeDb: 0,
       slope: k.slope_db || 12,
     });
   } else {
@@ -298,11 +314,18 @@ function renderEqResponseSvg(fx) {
   const dbToY = (db) => 33 - (Math.max(-18, Math.min(18, db)) / 18) * 26;
 
   const pts = [];
+  const dynPts = [];
   for (let i = 0; i <= 84; i++) {
     const f = Math.pow(10, logMin + (i / 84) * logSpan);
     let totalDb = 0;
-    for (const b of bands) totalDb += biquadMagDb(b.mode, b.hz, b.q, b.db, b.slope, f, fs);
-    pts.push(freqToX(f).toFixed(1) + "," + dbToY(totalDb).toFixed(1));
+    let totalDynDb = 0;
+    for (const b of bands) {
+      totalDb += biquadMagDb(b.mode, b.hz, b.q, b.db, b.slope, f, fs);
+      if (isDynamic) totalDynDb += biquadMagDb(b.mode, b.hz, b.q, b.db + b.rangeDb, b.slope, f, fs);
+    }
+    const px = freqToX(f).toFixed(1);
+    pts.push(px + "," + dbToY(totalDb).toFixed(1));
+    if (isDynamic) dynPts.push(px + "," + dbToY(totalDynDb).toFixed(1));
   }
   const gridX = [100, 1000, 10000]
     .map((f) => {
@@ -314,11 +337,21 @@ function renderEqResponseSvg(fx) {
     .map((b) => {
       const cx = freqToX(b.hz).toFixed(1);
       let dbAtF = 0;
-      for (const bb of bands) dbAtF += biquadMagDb(bb.mode, bb.hz, bb.q, bb.db, bb.slope, b.hz, fs);
+      for (const bb of bands) dbAtF += biquadMagDb(bb.mode, bb.hz, bb.q, bb.db + (isDynamic ? bb.rangeDb : 0), bb.slope, b.hz, fs);
       const cy = dbToY(dbAtF).toFixed(1);
-      return `<circle cx="${cx}" cy="${cy}" r="2.6" fill="var(--c)" stroke="#0d1017" stroke-width="1.2"/>`;
+      const fill = isDynamic ? (b.rangeDb < 0 ? "#f4be64" : "#67e8f9") : "var(--c)";
+      return `<circle cx="${cx}" cy="${cy}" r="2.6" fill="${fill}" stroke="#0d1017" stroke-width="1.2"/>`;
     })
     .join("");
+  const dynOverlay = isDynamic
+    ? '<polygon points="' +
+      pts.join(" ") +
+      " " +
+      [...dynPts].reverse().join(" ") +
+      '" fill="#f4be64" opacity=".16"/><polyline points="' +
+      dynPts.join(" ") +
+      '" stroke="#f4be64" stroke-width="1.45" stroke-dasharray="3 2" fill="none"/>'
+    : "";
 
   return (
     '<svg class="plot eq-plot" viewBox="0 0 260 66" preserveAspectRatio="none">' +
@@ -327,6 +360,7 @@ function renderEqResponseSvg(fx) {
     '<polygon points="4,33 ' +
     pts.join(" ") +
     ' 256,33" fill="var(--c)" opacity=".14"/>' +
+    dynOverlay +
     '<polyline points="' +
     pts.join(" ") +
     '" stroke="var(--c)" stroke-width="1.65" fill="none"/>' +
@@ -420,6 +454,8 @@ function knobFrac(k, v) {
     k === "db" ||
     k === "gain" ||
     k === "gain_db" ||
+    k === "dry_db" ||
+    k === "range_db" ||
     k === "trim" ||
     k === "trim_db" ||
     k === "in_gain_db" ||
@@ -979,19 +1015,300 @@ function renderFxTelemetryStrip(tel) {
   return badges.length ? '<div class="fx-tel-row">' + badges.join("") + "</div>" : "";
 }
 
-function renderFxCard(chId, fx, fi) {
-  const prefix = "fx:" + fi;
+function renderDynamicEqBands(bands) {
+  if (!Array.isArray(bands) || !bands.length) return "";
+  const fmtP = (v, unit = "") =>
+    parseTimelineParam(v) ? "<em>AUTO</em>" : escapeText(fmtAutoVal(paramPreviewNum(v, 0), unit));
+  const rows = bands
+    .map((b, idx) => {
+      const rangeVal = paramPreviewNum(b.range_db, -6);
+      const dirCls = rangeVal < 0 ? "cut" : rangeVal > 0 ? "boost" : "";
+      const scNote =
+        b.sc_hz != null || b.sc_q != null
+          ? '<span class="sub-cell"><span>sc</span><b>' +
+            escapeText(
+              (b.sc_hz != null ? fmtAutoVal(b.sc_hz, "Hz") : "band") + (b.sc_q != null ? " Q" + compact(b.sc_q) : ""),
+            ) +
+            "</b></span>"
+          : "";
+      return (
+        '<div class="dyn-band ' +
+        (b.bypass ? "bypass" : "") +
+        '"><div class="dyn-band-head"><small>B' +
+        (idx + 1) +
+        '</small><span class="vis-tag">' +
+        escapeText(b.mode || "bell") +
+        '</span><b>' +
+        fmtP(b.hz, "Hz") +
+        '</b><span class="dyn-range ' +
+        dirCls +
+        '">' +
+        (rangeVal > 0 ? "+" : "") +
+        fmtP(b.range_db, "dB") +
+        "</span>" +
+        (b.bypass ? '<span class="vis-tag">旁通</span>' : "") +
+        '</div><div class="sub-cells"><span class="sub-cell"><span>Q</span><b>' +
+        fmtP(b.q, "") +
+        '</b></span><span class="sub-cell"><span>base</span><b>' +
+        fmtP(b.gain_db, "dB") +
+        '</b></span><span class="sub-cell"><span>thr</span><b>' +
+        fmtP(b.threshold_db, "dB") +
+        '</b></span><span class="sub-cell"><span>ratio</span><b>' +
+        fmtP(b.ratio, ":1") +
+        '</b></span><span class="sub-cell"><span>att/rel</span><b>' +
+        fmtP(b.attack_ms, "ms") +
+        "/" +
+        fmtP(b.release_ms, "ms") +
+        "</b></span>" +
+        scNote +
+        "</div></div>"
+      );
+    })
+    .join("");
+  return '<div class="sub-block"><div class="sub-title">Dynamic Bands (' + bands.length + ")</div>" + rows + "</div>";
+}
+
+function renderMacroPanel(chId, macros, prefix, heading = "Macros") {
+  const entries = Object.entries(macros || {});
+  if (!entries.length) return "";
+  const cards = entries
+    .map(([name, m]) => {
+      const autoId = prefix + name;
+      const auto = channels.get(chId)?._autos?.find((a) => a.id === autoId);
+      const valNum = typeof m?.value === "number" ? m.value : null;
+      const pct = valNum != null ? Math.round(Math.max(0, Math.min(1, valNum)) * 100) : null;
+      const valBlock = auto
+        ? renderInlineAuto(chId, autoId)
+        : '<div class="macro-val-row"><div class="knob-track" style="flex:1"><i style="width:' +
+          (pct ?? 0) +
+          '%"></i></div><b class="mono">' +
+          (pct != null ? pct + "%" : "—") +
+          "</b></div>";
+      const bindingsHtml = (m?.bindings || [])
+        .map((b) => {
+          const inv = b.min > b.max;
+          const curveTag = b.curve && b.curve !== "linear" ? '<span class="vis-tag">' + escapeText(b.curve) + "</span>" : "";
+          return (
+            '<div class="macro-bind"><span class="macro-target" title="' +
+            escapeText(b.target) +
+            '">' +
+            escapeText(b.target) +
+            '</span><b class="mono">' +
+            compact(b.min) +
+            " → " +
+            compact(b.max) +
+            (inv ? " ⇄" : "") +
+            "</b>" +
+            curveTag +
+            "</div>"
+          );
+        })
+        .join("");
+      return (
+        '<div class="vis-card macro-card"><div class="vis-head"><strong>' +
+        escapeText(name) +
+        '</strong><span class="vis-tag accent">' +
+        escapeText(heading) +
+        '</span><span class="vis-tag">' +
+        (m?.bindings?.length || 0) +
+        " bindings</span></div>" +
+        valBlock +
+        (bindingsHtml ? '<div class="macro-binds">' + bindingsHtml + "</div>" : "") +
+        "</div>"
+      );
+    })
+    .join("");
+  return cards;
+}
+
+function renderFxBranchBox(chId, title, br, branchPrefix, branchLabel, depth) {
+  if (!br) return "";
+  const tags = [];
+  if (typeof br.gain === "number" && Math.abs(br.gain) > 1e-4) {
+    tags.push('<span class="vis-tag">' + (br.gain > 0 ? "+" : "") + compact(br.gain) + " dB</span>");
+  }
+  if (typeof br.pan === "number" && Math.abs(br.pan) > 1e-3) {
+    tags.push('<span class="vis-tag">' + (br.pan > 0 ? "R" + Math.round(br.pan * 100) : "L" + Math.round(-br.pan * 100)) + "</span>");
+  }
+  if (br.phase_invert) tags.push('<span class="vis-tag warn">Ø Inv</span>');
+  if (br.mute) tags.push('<span class="vis-tag">静音</span>');
+  const gainAuto = renderInlineAuto(chId, branchPrefix + ".gain", branchLabel + " · ");
+  const panAuto = renderInlineAuto(chId, branchPrefix + ".pan", branchLabel + " · ");
+  const innerFx = (br.fx || []).length
+    ? br.fx
+        .map((childFx, ci) =>
+          renderFxCard(chId, childFx, ci, branchPrefix + ".fx." + ci, branchLabel, depth + 1),
+        )
+        .join("")
+    : '<div class="branch-empty">直通 (Thru)</div>';
+  return (
+    '<div class="fx-branch ' +
+    (br.mute ? "bypass" : "") +
+    '"><div class="fx-branch-head"><strong>' +
+    escapeText(title) +
+    "</strong>" +
+    tags.join("") +
+    "</div>" +
+    gainAuto +
+    panAuto +
+    '<div class="fx-branch-body">' +
+    innerFx +
+    "</div></div>"
+  );
+}
+
+function renderFxCard(chId, fx, fi, prefixOverride = null, parentLabel = "", depth = 0) {
+  const prefix = prefixOverride || "fx:" + fi;
   const fxLabel = fx.id || fx.fx_type || "fx" + fi;
+  const fullLabel = parentLabel ? parentLabel + " · " + fxLabel : fxLabel;
   const fxAutos = (channels.get(chId)?._autos || []).filter(
     (a) => a.id === prefix || a.id.startsWith(prefix + "."),
   );
-  const tel = fxTelemetryFor(chId, fx.id, fi);
+  const tel = depth === 0 ? fxTelemetryFor(chId, fx.id, fi) : null;
+  const kObj = fx.kind || {};
+  const kindName = kObj.kind || fx.fx_type;
   const eqSvg = renderEqResponseSvg(fx);
+  const scSource = fx.sidechain?.source?.id || fx.sidechain?.source?.kind || null;
+  const osBadge = (kObj.oversample || 1) > 1 ? '<span class="vis-tag accent">' + kObj.oversample + "× OS</span>" : "";
+
+  const headHtml =
+    '<div class="vis-head"><strong>' +
+    escapeText(fxLabel) +
+    '</strong><span class="vis-tag accent">' +
+    escapeText(fx.fx_type) +
+    "</span>" +
+    osBadge +
+    (fx.bypass ? '<span class="vis-tag">旁通</span>' : "") +
+    (scSource ? '<span class="vis-tag">SC · ' + escapeText(scSource) + "</span>" : "") +
+    "</div>" +
+    renderFxTelemetryStrip(tel);
+
+  const cardClass = "vis-card " + (depth > 0 ? "fx-nested " : "") + (fx.bypass ? "bypass" : "");
+  const cardId = depth === 0 ? ' id="fx-card-' + fi + '"' : "";
+
+  // Recursive Mixing Container cards: parallel / multiband_split / mid_side
+  if (kindName === "parallel") {
+    const topKnobs = [];
+    if (typeof fx.wet === "number" && fx.wet < 0.999) topKnobs.push(renderKnob("wet", fx.wet));
+    if (typeof kObj.dry_db === "number") topKnobs.push(renderKnob("dry_db", kObj.dry_db));
+    const topAutos =
+      renderInlineAuto(chId, prefix + ".wet", fullLabel + " · ") +
+      renderInlineAuto(chId, prefix + ".dry_db", fullLabel + " · ");
+    const branchesHtml = (kObj.branches || [])
+      .map((br, bi) =>
+        renderFxBranchBox(
+          chId,
+          br.id || "branch_" + bi,
+          br,
+          prefix + ".branches." + bi,
+          fullLabel + " · " + (br.id || "branch_" + bi),
+          depth,
+        ),
+      )
+      .join("");
+    return (
+      '<div class="' +
+      cardClass +
+      ' fx-container"' +
+      cardId +
+      ">" +
+      headHtml +
+      (topKnobs.length ? '<div class="knob-grid" style="margin-bottom:6px">' + topKnobs.join("") + "</div>" : "") +
+      topAutos +
+      branchesHtml +
+      "</div>"
+    );
+  }
+  if (kindName === "multiband_split") {
+    const xover =
+      '<div class="mb-xover mono">LOW &lt; ' +
+      escapeText(fmtAutoVal(kObj.low_hz, "Hz")) +
+      " | MID | HIGH &gt; " +
+      escapeText(fmtAutoVal(kObj.high_hz, "Hz")) +
+      "</div>";
+    const wetKnob =
+      typeof kObj.wet === "number" && kObj.wet < 0.999
+        ? '<div class="knob-grid" style="margin-bottom:6px">' + renderKnob("wet", kObj.wet) + "</div>"
+        : "";
+    const wetAuto = renderInlineAuto(chId, prefix + ".wet_mb", fullLabel + " · ");
+    const bandsHtml = [
+      ["Low", "low"],
+      ["Mid", "mid"],
+      ["High", "high"],
+    ]
+      .map(([lbl, key]) =>
+        renderFxBranchBox(chId, lbl, kObj[key], prefix + "." + key, fullLabel + " · " + key, depth),
+      )
+      .join("");
+    return (
+      '<div class="' +
+      cardClass +
+      ' fx-container"' +
+      cardId +
+      ">" +
+      headHtml +
+      xover +
+      wetKnob +
+      wetAuto +
+      bandsHtml +
+      "</div>"
+    );
+  }
+  if (kindName === "mid_side") {
+    const wetKnob =
+      typeof fx.wet === "number" && fx.wet < 0.999
+        ? '<div class="knob-grid" style="margin-bottom:6px">' + renderKnob("wet", fx.wet) + "</div>"
+        : "";
+    const wetAuto = renderInlineAuto(chId, prefix + ".wet", fullLabel + " · ");
+    const chHtml = [
+      ["Mid", "mid"],
+      ["Side", "side"],
+    ]
+      .map(([lbl, key]) =>
+        renderFxBranchBox(chId, lbl, kObj[key], prefix + "." + key, fullLabel + " · " + key, depth),
+      )
+      .join("");
+    return (
+      '<div class="' +
+      cardClass +
+      ' fx-container"' +
+      cardId +
+      ">" +
+      headHtml +
+      wetKnob +
+      wetAuto +
+      chHtml +
+      "</div>"
+    );
+  }
+
+  // Dedicated Dynamic EQ card with dual static+dynamic curve + structured band table
+  if (kindName === "dynamic_eq") {
+    const knobs = [];
+    if (typeof fx.wet === "number" && fx.wet < 0.999) knobs.push(renderKnob("wet", fx.wet));
+    if (kObj.detector) knobs.push(renderKnob("detector", kObj.detector));
+    if (kObj.lookahead_ms > 0) knobs.push(renderKnob("lookahead_ms", kObj.lookahead_ms));
+    const autoHtml = fxAutos.map((a) => renderInlineAuto(chId, a.id, fullLabel + " · ")).join("");
+    return (
+      '<div class="' +
+      cardClass +
+      '"' +
+      cardId +
+      ">" +
+      headHtml +
+      eqSvg +
+      (knobs.length ? '<div class="knob-grid">' + knobs.join("") + "</div>" : "") +
+      renderDynamicEqBands(kObj.bands) +
+      autoHtml +
+      "</div>"
+    );
+  }
+
   const knobs = [];
   const nested = [];
   let presetHtml = "";
   if (typeof fx.wet === "number" && fx.wet < 0.999) knobs.push(renderKnob("wet", fx.wet));
-  for (const [k, v] of Object.entries(fx.kind || {})) {
+  for (const [k, v] of Object.entries(kObj)) {
     if (k === "kind" || v == null || isBoilerplateField(k, v)) continue;
     if (k === "preset") {
       const pi = extractPresetInfo(v);
@@ -1027,22 +1344,14 @@ function renderFxCard(chId, fx, fi) {
       knobs.push(renderKnob(k, v));
     }
   }
-  const scSource = fx.sidechain?.source?.id || fx.sidechain?.source?.kind || null;
-  const autoHtml = fxAutos.map((a) => renderInlineAuto(chId, a.id, fxLabel + " · ")).join("");
+  const autoHtml = fxAutos.map((a) => renderInlineAuto(chId, a.id, fullLabel + " · ")).join("");
   return (
-    '<div class="vis-card ' +
-    (fx.bypass ? "bypass" : "") +
-    '" id="fx-card-' +
-    fi +
-    '"><div class="vis-head"><strong>' +
-    escapeText(fxLabel) +
-    '</strong><span class="vis-tag accent">' +
-    escapeText(fx.fx_type) +
-    "</span>" +
-    (fx.bypass ? '<span class="vis-tag">旁通</span>' : "") +
-    (scSource ? '<span class="vis-tag">SC · ' + escapeText(scSource) + "</span>" : "") +
-    "</div>" +
-    renderFxTelemetryStrip(tel) +
+    '<div class="' +
+    cardClass +
+    '"' +
+    cardId +
+    ">" +
+    headHtml +
     eqSvg +
     presetHtml +
     (knobs.length ? '<div class="knob-grid">' + knobs.join("") + "</div>" : "") +
@@ -1112,7 +1421,7 @@ function renderSignalChain(ch) {
       '<button class="chain-chip src" data-tab="source" title="查看音源详情">' + escapeText(src.kind) + "</button>",
     );
   } else {
-    chips.push('<span class="chain-chip src">' + escapeText(ch.output ? "Bus" : "Master") + "</span>");
+    chips.push('<span class="chain-chip src">' + escapeText(Object.hasOwn(ch, "output") ? "Bus" : "Master") + "</span>");
   }
   for (const [fi, fx] of (ch.fx || []).slice(0, 5).entries()) {
     chips.push(
@@ -1130,27 +1439,35 @@ function renderSignalChain(ch) {
   if ((ch.fx || []).length > 5) {
     chips.push('<button class="chain-chip" data-tab="fx">+' + (ch.fx.length - 5) + " FX</button>");
   }
-  for (let t = ch; t?.output; t = channels.get(destination(t))) {
-    const d = destination(t);
-    if (hasChannel(d)) {
-      chips.push(
-        '<button class="chain-chip bus" data-pick="' +
-          escapeText(d) +
-          '" title="查看 ' +
-          escapeText(label(d)) +
-          '">' +
-          escapeText(label(d)) +
-          "</button>",
-      );
-    } else {
-      chips.push(
-        '<span class="chain-chip bus off" title="' +
-          escapeText(label(d)) +
-          '（未包含在 --only 导出中）">' +
-          escapeText(label(d)) +
-          "</span>",
-      );
-      break;
+  if (isSendsOnly(ch)) {
+    chips.push('<span class="chain-chip ghost" title="output: none（仅通过发送或侧链路由）">Sends / SC only</span>');
+  } else {
+    for (let t = ch; t && t.output; t = channels.get(destination(t))) {
+      const d = destination(t);
+      if (!d) {
+        chips.push('<span class="chain-chip ghost">Sends / SC only</span>');
+        break;
+      }
+      if (hasChannel(d)) {
+        chips.push(
+          '<button class="chain-chip bus" data-pick="' +
+            escapeText(d) +
+            '" title="查看 ' +
+            escapeText(label(d)) +
+            '">' +
+            escapeText(label(d)) +
+            "</button>",
+        );
+      } else {
+        chips.push(
+          '<span class="chain-chip bus off" title="' +
+            escapeText(label(d)) +
+            '（未包含在 --only 导出中）">' +
+            escapeText(label(d)) +
+            "</span>",
+        );
+        break;
+      }
     }
   }
   const sendChips = Object.entries(ch.sends || {}).map(([sid, s]) => {
@@ -1309,9 +1626,11 @@ function info(n) {
     peakSpotHtml;
 
   $("#select").onchange = (e) => info(e.target.value);
+  const chMacroCount = Object.keys(ch.macros || {}).length + (n === "master" ? Object.keys(p.macros || {}).length : 0);
   const tabs = [];
   if (src) tabs.push(["source", src.kind === "audio_clips" ? "片段 " + src.clips.length : "音源"]);
   tabs.push(["fx", "效果 " + ch.fx.length]);
+  if (chMacroCount) tabs.push(["macros", "宏 " + chMacroCount]);
   if (ch._autos?.length) tabs.push(["autos", "自动化 " + ch._autos.length]);
   if (src?.notes?.length) tabs.push(["events", "音符 " + src.notes.length]);
   tabs.push(["routing", "路由"]);
@@ -1328,7 +1647,12 @@ function details() {
   const src = ch.source;
   all("#detailtabs [data-tab]").forEach((el) => el.classList.toggle("on", el.dataset.tab === tab));
   let html = "";
-  if (tab === "autos") {
+  if (tab === "macros") {
+    html =
+      (chosen === "master" ? renderMacroPanel("master", p.macros, "pmacro:", "Project Macro") : "") +
+      renderMacroPanel(chosen, ch.macros, "macro:", "Macro");
+    if (!html) html = '<div class="empty-msg">未定义宏参数</div>';
+  } else if (tab === "autos") {
     const autos = ch._autos || [];
     const allOpen = autos.length > 0 && openAutoCountFor(chosen) >= autos.length;
     if (autos.length >= 2) {
@@ -1535,7 +1859,11 @@ function details() {
       !channels.has(id)
         ? kv(k, label(id))
         : '<button class="route" data-pick="' + escapeText(id) + '">' + escapeText(label(id)) + "<small>" + escapeText(k) + "</small></button>";
-    if (ch.output) html += route(destination(ch), "主输出");
+    if (isSendsOnly(ch)) {
+      html += '<div class="vis-card">' + kv("主输出", "Sends / SC only (none)") + "</div>";
+    } else if (ch.output) {
+      html += route(destination(ch), "主输出");
+    }
     for (const [id, send] of Object.entries(ch.sends || {})) {
       html += route(id, "发送 · " + send.tap) + params({ gain: send.gain }, chosen, "send:" + id);
     }

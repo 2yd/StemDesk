@@ -605,6 +605,22 @@ fn view_exports_all_automation_and_per_note_bend_types_and_tolerates_future_sche
                 "output": "f"
             }
         },
+        "fx_chains": {
+            "warm_chain": {
+                "params": {"drive": "sat.drive"},
+                "fx": [
+                    {"id": "sat", "type": "saturate", "drive": 4.0, "trim": -1.5}
+                ]
+            }
+        },
+        "macros": {
+            "energy": {
+                "value": [[0.0, 0.2], [4.0, 0.9]],
+                "bindings": [
+                    {"target": "tracks.Pad.gain", "min": -9.0, "max": -1.0, "curve": "exp"}
+                ]
+            }
+        },
         "buses": {
             "SubBus": {
                 "gain": [[0.0, -6.0], [4.0, 0.0]],
@@ -639,10 +655,25 @@ fn view_exports_all_automation_and_per_note_bend_types_and_tolerates_future_sche
                     },
                     "output": "vca"
                 },
+                "macros": {
+                    "bite": {
+                        "value": 0.65,
+                        "bindings": [
+                            {"target": "fx.diff.spread", "min": 0.2, "max": 0.9, "curve": "s_curve"}
+                        ]
+                    }
+                },
                 "fx": [
                     {"id": "filt", "type": "lp", "hz": {"points": [{"beat": 0.0, "value": 600.0}, {"beat": 4.0, "value": 4000.0}], "lfo": {"shape": "triangle", "rate": {"hz": 2.0}, "center": 0.0, "depth": 200.0}}, "wet": [[0.0, 0.4], [4.0, 1.0]]},
                     {"id": "diff", "type": "diffuser", "stages": 4, "low_hz": 200.0, "freq_hz": 1800.0, "spread": 0.7, "haas_ms": 6.0},
-                    {"id": "tone_eq", "type": "eq", "bands": [{"mode": "hp", "hz": 80.0}, {"mode": "bell", "hz": 2400.0, "db": 3.0, "q": 1.2}]}
+                    {"id": "tone_eq", "type": "eq", "oversample": 2, "bands": [{"mode": "hp", "hz": 80.0}, {"mode": "bell", "hz": 2400.0, "db": 3.0, "q": 1.2}]},
+                    {"id": "dyn_carve", "type": "dynamic_eq", "key": "GhostKey", "lookahead_ms": 3.0, "oversample": 2, "bands": [{"mode": "bell", "hz": 300.0, "q": 1.4, "threshold_db": -24.0, "range_db": -6.0, "ratio": 4.0}]},
+                    {"id": "par_rack", "type": "parallel", "dry_db": -6.0, "branches": [
+                        {"id": "warm", "gain": -3.0, "fx": [{"id": "c1", "type": "fx_chain", "name": "warm_chain", "params": {"drive": 7.5}}]},
+                        {"id": "air", "gain": -9.0, "phase_invert": true, "fx": [{"id": "hp1", "type": "hp", "hz": 2000.0}]}
+                    ]},
+                    {"id": "mb_rack", "type": "multiband_split", "low_hz": 165.0, "high_hz": 2600.0, "low": {"gain": 0.5, "fx": []}, "mid": {"fx": []}, "high": {"gain": 1.0, "fx": []}},
+                    {"id": "ms_rack", "type": "mid_side", "mid": {"gain": 0.0, "fx": []}, "side": {"gain": 1.5, "fx": []}}
                 ],
                 "notes": [
                     {"beat": 0.0, "dur": 1.5, "key": "C4", "vel": 0.9, "bend": [[0.0, -200.0], [0.08, 0.0]]},
@@ -674,6 +705,12 @@ fn view_exports_all_automation_and_per_note_bend_types_and_tolerates_future_sche
                     }]
                 },
                 "notes": [[0.0, 0.5, 36, 0.9]]
+            },
+            "GhostKey": {
+                "output": "none",
+                "sends": {"SubBus": -12.0},
+                "stack": {"voices": [[0.0, 0.6, 0.0]], "harmonics": [1.0, 0.5]},
+                "notes": [[0.0, 0.5, 48, 0.9], [2.0, 0.5, 48, 0.9]]
             },
             "MutedTrack": {
                 "mute": true,
@@ -708,6 +745,9 @@ fn view_exports_all_automation_and_per_note_bend_types_and_tolerates_future_sche
     );
     assert!(data["telemetry"]["fx"]["master"].is_array());
     assert!(data["telemetry"]["pdc"]["samples"].as_u64().unwrap() > 0);
+    assert!(data["tracks"]["GhostKey"]["output"].is_null());
+    assert!(data["macros"]["energy"]["bindings"].is_array());
+    assert!(data["tracks"]["Lead_Main"]["macros"]["bite"]["bindings"].is_array());
 
     // Export a `--only Lead_Main` bundle (pruning parent SubBus) and verify muted `--only` fails cleanly without touching bundle.
     let only_dir = tmp.path().join("only-lead-view");
