@@ -2,9 +2,73 @@ use crate::diagnostic::{EditPath, failure};
 use crate::history::{lock_project, replace_project, save_snapshot, unified_diff_docs};
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json, value::RawValue};
-use std::{collections::BTreeMap, fs, path::Path};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    path::Path,
+};
 use stemdesk_engine::DefaultAssetValidator;
-use stemdesk_schema::{compile_project, parse_project};
+use stemdesk_schema::{
+    ProjectDocument, TrackMacroEntry, compile_project, parse_project, resolve_macro_ownership,
+};
+
+/// Emit structured `OVERRIDDEN_BY_MACRO` warnings for any edited dot-paths whose compiled audio
+/// value is owned by a native macro (authored writes stay legal and never mutate shared macros).
+pub fn macro_override_warnings(doc: &ProjectDocument, edited_paths: &[String]) -> Vec<Value> {
+    let ProjectDocument::V2(p) = doc else {
+        return Vec::new();
+    };
+    let has_native_macros = !p.macros.is_empty()
+        || p.buses.values().any(|b| !b.macros.is_empty())
+        || p.tracks.values().any(|t| {
+            t.macros
+                .values()
+                .any(|m| matches!(m, TrackMacroEntry::Native(_)))
+        });
+    if !has_native_macros || edited_paths.is_empty() {
+        return Vec::new();
+    }
+    let Ok(map) = resolve_macro_ownership(p) else {
+        return Vec::new();
+    };
+    let mut warnings = Vec::new();
+    let mut seen = BTreeSet::new();
+    for raw_path in edited_paths {
+        for entry in map.lookup_all(raw_path) {
+            let dedup_key = (
+                raw_path.clone(),
+                entry.target.clone(),
+                entry.controlled_by.clone(),
+            );
+            if !seen.insert(dedup_key) {
+                continue;
+            }
+            let hint = if entry.other_targets == 0 {
+                format!(
+                    "Authored value saved, but audio uses macro '{}'. Edit '{}.value' or unbind it.",
+                    entry.controlled_by, entry.controlled_by
+                )
+            } else {
+                format!(
+                    "Authored value saved, but audio uses macro '{}' (shared with {} other target{}). Edit '{}.value' or unbind it.",
+                    entry.controlled_by,
+                    entry.other_targets,
+                    if entry.other_targets == 1 { "" } else { "s" },
+                    entry.controlled_by
+                )
+            };
+            warnings.push(json!({
+                "code": "OVERRIDDEN_BY_MACRO",
+                "path": raw_path,
+                "target": entry.target,
+                "controlled_by": entry.controlled_by,
+                "other_targets": entry.other_targets,
+                "hint": hint,
+            }));
+        }
+    }
+    warnings
+}
 
 pub fn revision(text: &str) -> String {
     blake3::hash(text.as_bytes()).to_hex()[..24].to_owned()
@@ -313,11 +377,29 @@ fn edit(
 }
 
 pub fn run_set(path: &Path, key: &str, value: &str, expected: Option<&str>) -> Result<Value> {
-    edit(path, expected, "before_edit", |root| {
-        let parsed: Value = serde_json::from_str(value)?;
-        apply_dot_set(root, key, parsed.clone())?;
-        Ok(json!({"updated":key,"value":parsed}))
-    })
+    let edited = vec![key.to_owned()];
+    transact_checked(
+        path,
+        expected,
+        "before_edit",
+        |text| {
+            let original: Value = serde_json::from_str(text)?;
+            let mut root = original.clone();
+            let parsed: Value = serde_json::from_str(value)?;
+            apply_dot_set(&mut root, key, parsed.clone())?;
+            Ok((
+                rewrite(text, &original, &root)?,
+                json!({"updated":key,"value":parsed}),
+            ))
+        },
+        |_, doc, _, result| {
+            let warns = macro_override_warnings(doc, &edited);
+            if !warns.is_empty() {
+                result["warnings"] = json!(warns);
+            }
+            Ok(())
+        },
+    )
     .context(EditPath(key.to_owned()))
 }
 
@@ -333,6 +415,7 @@ pub fn run_edit(
         None => Assignments::new(),
     };
     let op_count = values.len() + deletes.len();
+    let edited_paths: Vec<String> = values.keys().cloned().collect();
     if dry_run {
         let old = fs::read_to_string(path)?;
         let rev = revision(&old);
@@ -353,23 +436,40 @@ pub fn run_edit(
             Some(&DefaultAssetValidator),
         )?;
         let changes = unified_diff_docs(&old, "current", &next, "candidate")?;
-        return Ok(json!({
+        let mut out = json!({
             "dry_run": true,
             "valid": true,
             "operations": op_count,
             "rev": rev,
             "next_rev": revision(&next),
             "changes": changes,
-        }));
-    }
-    transact(path, expected, "before_edit", |text| {
-        let next = apply_edits_text(text, &values, deletes)?;
-        let mut out = json!({"operations": op_count});
-        if !deletes.is_empty() {
-            out["deleted"] = json!(deletes.len());
+        });
+        let warns = macro_override_warnings(&doc, &edited_paths);
+        if !warns.is_empty() {
+            out["warnings"] = json!(warns);
         }
-        Ok((next, out))
-    })
+        return Ok(out);
+    }
+    transact_checked(
+        path,
+        expected,
+        "before_edit",
+        |text| {
+            let next = apply_edits_text(text, &values, deletes)?;
+            let mut out = json!({"operations": op_count});
+            if !deletes.is_empty() {
+                out["deleted"] = json!(deletes.len());
+            }
+            Ok((next, out))
+        },
+        |_, doc, _, result| {
+            let warns = macro_override_warnings(doc, &edited_paths);
+            if !warns.is_empty() {
+                result["warnings"] = json!(warns);
+            }
+            Ok(())
+        },
+    )
 }
 
 pub type Assignments = BTreeMap<String, Value>;

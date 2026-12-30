@@ -3,7 +3,74 @@ use crate::diagnostic::failure;
 use anyhow::{Result, ensure};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+use stemdesk_dsp::io::{probe_audio, read_audio};
 use stemdesk_schema::{ProcessorTelemetry, RenderReport};
+
+pub fn wav_for_take(take_path: &Path, report: &RenderReport) -> PathBuf {
+    let local = if take_path.is_dir() {
+        take_path.join("mix.wav")
+    } else {
+        take_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."))
+            .join("mix.wav")
+    };
+    if local.is_file() {
+        local
+    } else {
+        PathBuf::from(&report.path)
+    }
+}
+
+/// Decoded PCM equality check across two rendered mix WAVs sharing sample rate & frame count.
+pub fn attach_pcm_check(changes: &mut Value, a_wav: &Path, b_wav: &Path) -> Result<()> {
+    let meta_a = probe_audio(a_wav)?;
+    let meta_b = probe_audio(b_wav)?;
+    ensure!(
+        meta_a.sample_rate == meta_b.sample_rate && meta_a.frames == meta_b.frames,
+        failure(
+            "RANGE_MISMATCH",
+            json!({
+                "a_frames": meta_a.frames,
+                "b_frames": meta_b.frames,
+                "a_sample_rate": meta_a.sample_rate,
+                "b_sample_rate": meta_b.sample_rate,
+            }),
+            "PCM comparison requires matching sample rate and frame count"
+        )
+    );
+    let buf_a = read_audio(a_wav, meta_a.sample_rate)?;
+    let buf_b = read_audio(b_wav, meta_b.sample_rate)?;
+    let frames = buf_a.len().min(buf_b.len());
+    let mut diff_frames = 0usize;
+    let mut max_abs_diff = 0.0_f64;
+    for i in 0..frames {
+        let dl = (buf_a.left[i] - buf_b.left[i]).abs();
+        let dr = (buf_a.right[i] - buf_b.right[i]).abs();
+        let d = dl.max(dr);
+        if d > 0.0 {
+            diff_frames += 1;
+            if d > max_abs_diff {
+                max_abs_diff = d;
+            }
+        }
+    }
+    let identical = diff_frames == 0 && buf_a.len() == buf_b.len();
+    if let Some(obj) = changes.as_object_mut() {
+        obj.insert("audio_identical".into(), json!(identical));
+        obj.insert("pcm_window_frames".into(), json!(frames));
+        if !identical {
+            obj.insert("pcm_diff_frames".into(), json!(diff_frames));
+            obj.insert(
+                "pcm_max_abs_diff".into(),
+                json!((max_abs_diff * 1e9).round() / 1e9),
+            );
+        }
+    }
+    Ok(())
+}
 
 pub fn compatible(a: &RenderReport, b: &RenderReport) -> Result<()> {
     check_window(

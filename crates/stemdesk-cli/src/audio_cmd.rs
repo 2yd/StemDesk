@@ -5,9 +5,9 @@ use std::path::{Path, PathBuf};
 use anyhow::{Result, bail};
 use serde::Serialize;
 use serde_json::{Value, json};
+use stemdesk_analyze::ref_diff::{WindowRankMetric, compare_reference_by_bar_detailed};
 use stemdesk_analyze::{
-    analyze_audio, compare_reference, compare_reference_by_bar, loudness_integrated, slice_buffer,
-    true_peak_linear,
+    analyze_audio, compare_reference, loudness_integrated, slice_buffer, true_peak_linear,
 };
 use stemdesk_clap::inspect::inspect_plugin;
 use stemdesk_clap::preset::PresetSource;
@@ -343,6 +343,9 @@ pub struct RefDiffOptions<'a> {
     pub bpm: Option<f64>,
     pub bars: Option<&'a str>,
     pub by_bar: bool,
+    pub top: Option<usize>,
+    pub metric: WindowRankMetric,
+    pub out: Option<&'a Path>,
 }
 
 struct PairWindow {
@@ -409,6 +412,12 @@ pub fn run_ref_diff(mix_path: &Path, ref_path: &Path, opts: RefDiffOptions<'_>) 
     if opts.by_bar && opts.bpm.is_none() {
         bail!("--by-bar requires --bpm");
     }
+    if opts.top.is_some() && !opts.by_bar {
+        bail!("--top requires --by-bar");
+    }
+    if let Some(0) = opts.top {
+        bail!("--top must be >= 1");
+    }
     let window = resolve_pair_windows(
         opts.mix_start,
         opts.ref_start,
@@ -449,15 +458,83 @@ pub fn run_ref_diff(mix_path: &Path, ref_path: &Path, opts: RefDiffOptions<'_>) 
         ref_full
     };
 
-    let diff = if opts.by_bar {
+    let (diff, details) = if opts.by_bar {
         let (tm, start_bar) = window.tempo_start.expect("validated --bpm");
-        compare_reference_by_bar(&mix_buf, &ref_buf, &tm, start_bar)?
+        let (rep, det) = compare_reference_by_bar_detailed(&mix_buf, &ref_buf, &tm, start_bar)?;
+        (rep, Some(det))
     } else {
         let mix_a = analyze_audio(&mix_buf, None, None, None, false)?;
         let ref_a = analyze_audio(&ref_buf, None, None, None, false)?;
-        compare_reference(&mix_a, &ref_a)
+        (compare_reference(&mix_a, &ref_a), None)
     };
-    Ok(serde_json::to_value(diff)?)
+
+    if let Some(dest) = opts.out {
+        if let Some(parent) = dest.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent)?;
+        }
+        let mut full_json = serde_json::to_string_pretty(&diff)?;
+        full_json.push('\n');
+        fs::write(dest, full_json)?;
+    }
+
+    let mut val = serde_json::to_value(&diff)?;
+    if let (Some(k), Some(det), Some(windows)) = (opts.top, details, diff.windows.as_ref()) {
+        let total_windows = windows.len();
+        let mut ranked: Vec<(usize, f64)> = windows
+            .iter()
+            .zip(det.iter())
+            .enumerate()
+            .map(|(i, (w, d))| (i, d.score(w, opts.metric)))
+            .collect();
+        // Deterministic descending score, then ascending bar/window index tie-breaker.
+        ranked.sort_by(|&(ia, sa), &(ib, sb)| {
+            sb.total_cmp(&sa)
+                .then_with(|| {
+                    windows[ia]
+                        .bar
+                        .unwrap_or(windows[ia].index)
+                        .cmp(&windows[ib].bar.unwrap_or(windows[ib].index))
+                })
+                .then_with(|| windows[ia].index.cmp(&windows[ib].index))
+        });
+        ranked.truncate(k);
+
+        let top_windows: Vec<Value> = ranked
+            .into_iter()
+            .map(|(i, score)| {
+                let w = &windows[i];
+                let d = &det[i];
+                let mut entry = serde_json::to_value(w).unwrap();
+                if let Some(obj) = entry.as_object_mut() {
+                    obj.insert("rms_delta".into(), json!(d.rms_delta));
+                    obj.insert("metric".into(), json!(opts.metric.as_str()));
+                    obj.insert("score".into(), json!((score * 1000.0).round() / 1000.0));
+                    obj.insert("worst_band".into(), json!(d.worst_band));
+                    obj.insert("worst_band_delta_db".into(), json!(d.worst_band_delta_db));
+                    if opts.metric == WindowRankMetric::Width {
+                        obj.insert("worst_width_band".into(), json!(d.worst_width_band));
+                        obj.insert("worst_width_delta".into(), json!(d.worst_width_delta));
+                    }
+                }
+                entry
+            })
+            .collect();
+
+        if let Some(obj) = val.as_object_mut() {
+            obj.insert("total_windows".into(), json!(total_windows));
+            obj.insert("top_k".into(), json!(k));
+            obj.insert("metric".into(), json!(opts.metric.as_str()));
+            obj.insert("windows".into(), Value::Array(top_windows));
+        }
+    }
+    if let Some(dest) = opts.out
+        && let Some(obj) = val.as_object_mut()
+    {
+        obj.insert("full_report".into(), json!(dest.display().to_string()));
+    }
+    Ok(val)
 }
 
 pub struct AbOptions<'a> {

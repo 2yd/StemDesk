@@ -1,8 +1,9 @@
 //! One edit transaction or an ordered, read-only sweep over a single snapshot.
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use clap::Args;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use std::{
+    collections::BTreeMap,
     fs,
     path::{Path, PathBuf},
 };
@@ -14,6 +15,7 @@ use stemdesk_schema::{
 
 use crate::{
     audio_cmd, delta,
+    diagnostic::failure,
     mutate::{self, Assignments},
     query, read_ops, select_range,
 };
@@ -39,6 +41,9 @@ struct Audition {
     /// Estimate FX history instead of replaying overlapping clips
     #[arg(long)]
     fast_range: bool,
+    /// Compare decoded PCM samples within the rendered window (adds audio_identical)
+    #[arg(long)]
+    pcm_check: bool,
     /// Override the shared disk cache budget (MiB, 0 disables)
     #[arg(long, conflicts_with = "no_cache")]
     cache_mib: Option<u64>,
@@ -82,6 +87,9 @@ impl Audition {
         opts.use_cache = !self.no_cache;
         opts.cache_dir = self.cache_dir.clone();
         opts.cache_mib = self.cache_mib;
+        if let Some(ch) = &self.focus {
+            opts.focused_channels = vec![ch.clone()];
+        }
         opts.extra_clap_paths = self.clap_paths.clone();
         Ok(opts)
     }
@@ -92,16 +100,17 @@ pub struct Iterate {
     #[command(flatten)]
     take: Audition,
     /// Dot-path assignments, same syntax as edit --ops
-    #[arg(
-        long,
-        alias = "ops",
-        conflicts_with = "ops_file",
-        required_unless_present = "ops_file"
-    )]
+    #[arg(long, alias = "ops", conflicts_with_all = ["ops_file", "from_batch"])]
     edit: Option<String>,
     /// Read assignments from a JSON file or "-" for stdin
-    #[arg(long = "file")]
+    #[arg(long = "file", conflicts_with = "from_batch")]
     ops_file: Option<PathBuf>,
+    /// Promote a variant from a previous `batch-ab` directory (reads batch.json manifest)
+    #[arg(long, requires = "variant")]
+    from_batch: Option<PathBuf>,
+    /// Variant name from `batch.json` to commit (e.g. v1, v2)
+    #[arg(long, requires = "from_batch")]
+    variant: Option<String>,
     /// Compare to a saved take or "previous" for the pre-edit project
     #[arg(long)]
     compare: Option<PathBuf>,
@@ -125,9 +134,156 @@ fn input(inline: Option<String>, path: Option<PathBuf>) -> Result<String> {
     }
 }
 
+struct LoadedBatchVariant {
+    ops: Assignments,
+    variant_name: String,
+    base_rev: Option<String>,
+    bars: Option<String>,
+    section: Option<String>,
+    focus: Option<String>,
+    fast_range: bool,
+}
+
+fn load_batch_variant(batch_dir: &Path, variant_raw: &str) -> Result<LoadedBatchVariant> {
+    let manifest_path = if batch_dir.is_dir() {
+        batch_dir.join("batch.json")
+    } else {
+        batch_dir.to_path_buf()
+    };
+    let manifest: Value =
+        serde_json::from_slice(&fs::read(&manifest_path).with_context(|| {
+            format!(
+                "Failed to read batch manifest at {}",
+                manifest_path.display()
+            )
+        })?)?;
+
+    let variant_name = if variant_raw.starts_with('v') {
+        variant_raw.to_owned()
+    } else if let Ok(n) = variant_raw.parse::<usize>()
+        && n >= 1
+    {
+        format!("v{n}")
+    } else {
+        variant_raw.to_owned()
+    };
+
+    let ops_val = manifest
+        .get("named_variants")
+        .and_then(|m| m.get(&variant_name))
+        .cloned()
+        .or_else(|| {
+            let idx = variant_name
+                .strip_prefix('v')
+                .and_then(|s| s.parse::<usize>().ok())
+                .filter(|&n| n >= 1)?;
+            manifest
+                .get("variants")
+                .and_then(Value::as_array)
+                .and_then(|arr| arr.get(idx - 1))
+                .cloned()
+        })
+        .ok_or_else(|| {
+            let available: Vec<String> = manifest
+                .get("variants")
+                .and_then(Value::as_array)
+                .map(|arr| (1..=arr.len()).map(|i| format!("v{i}")).collect())
+                .unwrap_or_default();
+            failure(
+                "UNKNOWN_VARIANT",
+                json!({"variant": variant_raw, "available": available}),
+                format!("Unknown batch variant {variant_raw:?}; available: {available:?}"),
+            )
+        })?;
+
+    let ops: Assignments = serde_json::from_value(ops_val)?;
+    let base_rev = manifest
+        .get("base_rev")
+        .and_then(Value::as_str)
+        .or_else(|| manifest.pointer("/summary/rev").and_then(Value::as_str))
+        .map(String::from);
+    let bars = manifest
+        .pointer("/selection/bars")
+        .and_then(Value::as_str)
+        .map(String::from);
+    let section = manifest
+        .pointer("/selection/section")
+        .and_then(Value::as_str)
+        .map(String::from);
+    let focus = manifest
+        .pointer("/render_flags/focus")
+        .and_then(Value::as_str)
+        .map(String::from);
+    let fast_range = manifest
+        .pointer("/render_flags/fast_range")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
+    Ok(LoadedBatchVariant {
+        ops,
+        variant_name,
+        base_rev,
+        bars,
+        section,
+        focus,
+        fast_range,
+    })
+}
+
+fn append_warnings(target: &mut Value, extra: Vec<Value>) {
+    if extra.is_empty() {
+        return;
+    }
+    if let Some(obj) = target.as_object_mut() {
+        match obj.get_mut("warnings").and_then(Value::as_array_mut) {
+            Some(arr) => arr.extend(extra),
+            None => {
+                obj.insert("warnings".into(), Value::Array(extra));
+            }
+        }
+    }
+}
+
 pub fn iterate(args: Iterate) -> Result<Value> {
-    let ops: Assignments = serde_json::from_str(&input(args.edit, args.ops_file)?)?;
-    let take = args.take;
+    let mut take = args.take;
+    let mut from_batch_meta: Option<Value> = None;
+    let ops: Assignments = if let Some(batch_dir) = args.from_batch {
+        let variant = args.variant.as_deref().context("Expected --variant")?;
+        let loaded = load_batch_variant(&batch_dir, variant)?;
+        if let (Some(want), Some(base_rev)) = (take.if_rev.as_deref(), loaded.base_rev.as_deref())
+            && want != base_rev
+        {
+            bail!(failure(
+                "REV_CONFLICT",
+                json!({"expected": want, "batch_base_rev": base_rev}),
+                "Specified --if-rev does not match batch manifest base_rev"
+            ));
+        }
+        if take.if_rev.is_none() {
+            take.if_rev = loaded.base_rev;
+        }
+        if take.bars.is_none() && take.section.is_none() {
+            take.bars = loaded.bars;
+            take.section = loaded.section;
+            if !take.fast_range {
+                take.fast_range = loaded.fast_range;
+            }
+        }
+        if take.focus.is_none() {
+            take.focus = loaded.focus;
+        }
+        from_batch_meta = Some(json!({
+            "dir": batch_dir.display().to_string(),
+            "variant": loaded.variant_name,
+        }));
+        loaded.ops
+    } else if args.edit.is_some() || args.ops_file.is_some() {
+        serde_json::from_str(&input(args.edit, args.ops_file)?)?
+    } else {
+        bail!("Specify --edit, --file, or --from-batch with --variant")
+    };
+
+    let edited_paths: Vec<String> = ops.keys().cloned().collect();
     let file = fs::canonicalize(&take.file)?;
     let out = take.output()?;
     mutate::transact_checked(
@@ -138,16 +294,24 @@ pub fn iterate(args: Iterate) -> Result<Value> {
         |old, doc, ir, result| {
             let mut opts = take.options(ir, out)?;
             opts.preview = !args.mix_only;
-            let base = match args.compare.as_deref() {
-                None => None,
+            let mut prev_tmp = None;
+            let (base, base_wav) = match args.compare.as_deref() {
+                None => (None, None),
                 Some(p) if p == Path::new("previous") => {
                     let dir = tempfile::tempdir()?;
                     let (before, old_ir) = compile(&file, old)?;
                     let mut old_opts = take.options(&old_ir, dir.path().join("base"))?;
                     old_opts.preview = opts.preview;
-                    Some(render_project(&file, &before, &old_ir, &old_opts)?)
+                    let rep = render_project(&file, &before, &old_ir, &old_opts)?;
+                    let wav = dir.path().join("base").join("mix.wav");
+                    prev_tmp = Some(dir);
+                    (Some(rep), Some(wav))
                 }
-                Some(p) => Some(query::load_report(p)?),
+                Some(p) => {
+                    let rep = query::load_report(p)?;
+                    let wav = delta::wav_for_take(p, &rep);
+                    (Some(rep), Some(wav))
+                }
             };
             if let Some(base) = &base {
                 let (start, end, len) = if let Some(range) = opts.bar_range {
@@ -171,8 +335,14 @@ pub fn iterate(args: Iterate) -> Result<Value> {
                 )?;
             }
             let report = render_project(&file, doc, ir, &opts)?;
+            let macro_warns = mutate::macro_override_warnings(doc, &edited_paths);
             *result = if let Some(base) = base {
-                let change = delta::compare(&base, &report, take.focus.as_deref(), None)?;
+                let mut change = delta::compare(&base, &report, take.focus.as_deref(), None)?;
+                if take.pcm_check
+                    && let Some(bw) = base_wav.as_deref()
+                {
+                    delta::attach_pcm_check(&mut change, bw, &opts.output_dir.join("mix.wav"))?;
+                }
                 let mut value = json!({"path":report.path,"delta":change});
                 if !report.warnings.is_empty() && change.get("warnings").is_none() {
                     value["warnings"] = json!(report.warnings);
@@ -181,6 +351,11 @@ pub fn iterate(args: Iterate) -> Result<Value> {
             } else {
                 query::summary(&report, take.focus.as_deref())
             };
+            append_warnings(result, macro_warns);
+            if let Some(meta) = from_batch_meta {
+                result["from_batch"] = meta;
+            }
+            drop(prev_tmp);
             Ok(())
         },
     )
@@ -221,7 +396,7 @@ pub fn batch(args: Batch) -> Result<Value> {
     if let Some(want) = &take.if_rev {
         ensure!(
             *want == rev,
-            crate::diagnostic::failure(
+            failure(
                 "REV_CONFLICT",
                 json!({"expected":want,"actual":rev}),
                 "Project changed; read it again"
@@ -240,14 +415,18 @@ pub fn batch(args: Batch) -> Result<Value> {
         .tempdir_in(parent)?;
     let root = stage.path();
     let mut results = Vec::new();
+    let mut named_variants: BTreeMap<String, &Assignments> = BTreeMap::new();
     let base_opts = take.options(&ir, root.join("base"))?;
     // This is a short-lived reference budget, separate from the disk cap.
     let mut reuse = BatchReuse::new(256 << 20);
     let mut base = render_with_reuse(&file, &doc, &ir, &base_opts, &mut reuse)?;
     publish_paths(&mut base, &base_opts.output_dir, &out.join("base"))?;
-    let reference = audio_cmd::AbReference::load(&base_opts.output_dir.join("mix.wav"))?;
+    let base_mix_wav = base_opts.output_dir.join("mix.wav");
+    let reference = audio_cmd::AbReference::load(&base_mix_wav)?;
     for (i, edits) in variants.iter().enumerate() {
         let name = format!("v{}", i + 1);
+        named_variants.insert(name.clone(), edits);
+        let edited_paths: Vec<String> = edits.keys().cloned().collect();
         let text = mutate::edited_text(&original, edits).with_context(|| name.clone())?;
         let (doc, ir) = compile(&file, &text).with_context(|| name.clone())?;
         let opts = take.options(&ir, root.join(&name))?;
@@ -272,16 +451,50 @@ pub fn batch(args: Batch) -> Result<Value> {
         )
         .with_context(|| name.clone())?;
         let mut report = render_with_reuse(&file, &doc, &ir, &opts, &mut reuse)?;
-        let change = delta::compare(&base, &report, take.focus.as_deref(), None)?;
+        let mut change = delta::compare(&base, &report, take.focus.as_deref(), None)?;
+        let variant_mix_wav = opts.output_dir.join("mix.wav");
+        if take.pcm_check {
+            delta::attach_pcm_check(&mut change, &base_mix_wav, &variant_mix_wav)?;
+        }
         let pair = format!("{name}.wav");
-        reference.write_pair(&opts.output_dir.join("mix.wav"), &root.join(&pair))?;
+        reference.write_pair(&variant_mix_wav, &root.join(&pair))?;
         publish_paths(&mut report, &opts.output_dir, &out.join(&name))?;
-        results.push(json!({"ab":pair,"delta":change}));
+        let macro_warns = mutate::macro_override_warnings(&doc, &edited_paths);
+        let mut pair_entry = json!({"ab": pair, "delta": change});
+        if !macro_warns.is_empty() {
+            pair_entry["warnings"] = Value::Array(macro_warns);
+        }
+        results.push(pair_entry);
     }
     let summary = json!({"dir":out,"rev":rev,"base":{"lufs_i":base.mix.lufs_i,"true_peak_dbtp":base.mix.true_peak_dbtp,"warnings":base.warnings},"pairs":results});
+    let mut render_flags = Map::new();
+    if let Some(f) = &take.focus {
+        render_flags.insert("focus".into(), json!(f));
+    }
+    render_flags.insert("fast_range".into(), json!(take.fast_range));
+    render_flags.insert("no_cache".into(), json!(take.no_cache));
+    if let Some(mib) = take.cache_mib {
+        render_flags.insert("cache_mib".into(), json!(mib));
+    }
+    if let Some(dir) = &take.cache_dir {
+        render_flags.insert("cache_dir".into(), json!(dir));
+    }
+    let manifest = json!({
+        "version": 1,
+        "base_rev": rev,
+        "project": file.display().to_string(),
+        "selection": {
+            "bars": take.bars,
+            "section": take.section,
+        },
+        "render_flags": render_flags,
+        "named_variants": named_variants,
+        "summary": summary,
+        "variants": variants,
+    });
     fs::write(
         root.join("batch.json"),
-        serde_json::to_vec_pretty(&json!({"summary":summary,"variants":variants}))?,
+        serde_json::to_vec_pretty(&manifest)?,
     )?;
     ensure!(
         !out.try_exists()? && !out.is_symlink(),

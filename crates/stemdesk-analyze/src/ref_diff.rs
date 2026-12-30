@@ -3,6 +3,50 @@ use stemdesk_schema::{AudioAnalysis, BandDelta, RefDiffReport, StereoBuffer, Tem
 
 use crate::{AnalyzeError, analyze_audio, slice_buffer};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowRankMetric {
+    MaxBandAbs,
+    Lufs,
+    Rms,
+    Crest,
+    Width,
+}
+
+impl WindowRankMetric {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::MaxBandAbs => "max_band_abs",
+            Self::Lufs => "lufs",
+            Self::Rms => "rms",
+            Self::Crest => "crest",
+            Self::Width => "width",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct WindowRefDetail {
+    pub rms_delta: f64,
+    pub max_band_abs_db: f64,
+    pub worst_band: String,
+    pub worst_band_delta_db: f64,
+    pub max_width_abs: f64,
+    pub worst_width_band: String,
+    pub worst_width_delta: f64,
+}
+
+impl WindowRefDetail {
+    pub fn score(&self, window: &WindowRefDiff, metric: WindowRankMetric) -> f64 {
+        match metric {
+            WindowRankMetric::MaxBandAbs => self.max_band_abs_db,
+            WindowRankMetric::Lufs => window.lufs_delta.map_or(0.0, f64::abs),
+            WindowRankMetric::Rms => self.rms_delta.abs(),
+            WindowRankMetric::Crest => window.crest_delta.abs(),
+            WindowRankMetric::Width => self.max_width_abs,
+        }
+    }
+}
+
 const BAND_SILENT_FLOOR_DB: f64 = -90.0;
 const BAND_NEGLIGIBLE_DB: f64 = -70.0;
 const BAND_NEGLIGIBLE_REL_DB: f64 = -55.0;
@@ -169,6 +213,18 @@ pub fn compare_reference_by_bar(
     tempo: &TempoMap,
     start_bar: u32,
 ) -> Result<RefDiffReport, AnalyzeError> {
+    let (report, _) = compare_reference_by_bar_detailed(mix_buf, ref_buf, tempo, start_bar)?;
+    Ok(report)
+}
+
+/// Compare two aligned stereo buffers overall and per-bar, returning extra per-window ranking stats
+/// (`rms_delta`, worst band signed/abs deltas, worst width delta) without altering `RefDiffReport`.
+pub fn compare_reference_by_bar_detailed(
+    mix_buf: &StereoBuffer,
+    ref_buf: &StereoBuffer,
+    tempo: &TempoMap,
+    start_bar: u32,
+) -> Result<(RefDiffReport, Vec<WindowRefDetail>), AnalyzeError> {
     if mix_buf.sample_rate != ref_buf.sample_rate {
         return Err(AnalyzeError::Message(format!(
             "Sample rate mismatch for by-bar reference diff: {} vs {}",
@@ -183,6 +239,7 @@ pub fn compare_reference_by_bar(
     let common_len = mix_buf.len().min(ref_buf.len());
     let origin_frame = tempo.bar_to_frame(start_bar, sr);
     let mut windows = Vec::new();
+    let mut details = Vec::new();
     let mut bar = start_bar;
     let mut index = 0u32;
 
@@ -204,8 +261,28 @@ pub fn compare_reference_by_bar(
             (Some(m), Some(r)) => Some(round2(m - r)),
             _ => None,
         };
+        let rms_delta = round2(ma.rms_dbfs - ra.rms_dbfs);
         let crest_delta = round2(ma.crest_db - ra.crest_db);
         let bands = compare_bands(&ma, &ra, report.gain_offset_db, None);
+
+        let mut worst_band = String::new();
+        let mut worst_band_delta_db = 0.0_f64;
+        let mut max_band_abs_db = 0.0_f64;
+        let mut worst_width_band = String::new();
+        let mut worst_width_delta = 0.0_f64;
+        let mut max_width_abs = 0.0_f64;
+        for b in &bands {
+            if b.level_delta_db.abs() > max_band_abs_db || worst_band.is_empty() {
+                max_band_abs_db = b.level_delta_db.abs();
+                worst_band = b.band.clone();
+                worst_band_delta_db = b.level_delta_db;
+            }
+            if b.width_delta.abs() > max_width_abs || worst_width_band.is_empty() {
+                max_width_abs = b.width_delta.abs();
+                worst_width_band = b.band.clone();
+                worst_width_delta = b.width_delta;
+            }
+        }
 
         windows.push(WindowRefDiff {
             index,
@@ -216,11 +293,20 @@ pub fn compare_reference_by_bar(
             crest_delta,
             bands,
         });
+        details.push(WindowRefDetail {
+            rms_delta,
+            max_band_abs_db: round2(max_band_abs_db),
+            worst_band,
+            worst_band_delta_db,
+            max_width_abs: round3(max_width_abs),
+            worst_width_band,
+            worst_width_delta,
+        });
 
         bar += 1;
         index += 1;
     }
 
     report.windows = Some(windows);
-    Ok(report)
+    Ok((report, details))
 }

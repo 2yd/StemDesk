@@ -1227,3 +1227,576 @@ fn phase2_containers_macros_ghost_output_check_and_branch_edits() {
     assert!(rendered["mix"]["lufs_i"].as_f64().is_some());
     assert!(rendered["fx_telemetry"].is_array());
 }
+
+#[test]
+fn report_coverage_distinguishes_preview_skipped_from_measured_empty_and_unknown_channel() {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path();
+    let proj = json!({
+        "format": 2,
+        "bpm": 120,
+        "bars": 2,
+        "tracks": {
+            "Bass": {
+                "gain": -3,
+                "stack": {"voices": [[0, 0.25, 0]], "harmonics": [1.0]},
+                "notes": [[0.0, 2.0, 48, 0.9], [4.0, 2.0, 50, 0.9]],
+                "fx": [{"id": "trim", "type": "gain", "db": -1}]
+            },
+            "MutedPad": {
+                "mute": true,
+                "stack": {"voices": [[0, 0.2, 0]], "harmonics": [1.0]},
+                "notes": [[0.0, 4.0, 60, 0.8]]
+            }
+        }
+    });
+    fs::write(d.join("cov.json"), proj.to_string()).unwrap();
+
+    // 1. Preview render on bars 1..2 with --focus Bass
+    run(
+        d,
+        &[
+            "render",
+            "cov.json",
+            "--preview",
+            "--bars",
+            "1..2",
+            "--focus",
+            "Bass",
+            "-o",
+            "prev",
+        ],
+    );
+    let mask_prev = run(d, &["report", "prev", "--masking"]);
+    assert_eq!(mask_prev["status"], "skipped_in_preview");
+    assert_eq!(mask_prev["masking_clashes"], json!([]));
+    assert!(mask_prev["hint"].as_str().unwrap().contains("--bars 1..2"));
+
+    // Valid track skipped in preview -> MEASUREMENT_UNAVAILABLE (not TRACK_NOT_FOUND!)
+    let unavail = invoke(d, &["report", "prev", "--track", "Bass"], "", 1);
+    assert_eq!(unavail["code"], "MEASUREMENT_UNAVAILABLE");
+    assert!(unavail["hint"].as_str().unwrap().contains("--bars 1..2"));
+
+    // Muted track -> MEASUREMENT_UNAVAILABLE
+    let muted_err = invoke(d, &["report", "prev", "--track", "MutedPad"], "", 1);
+    assert_eq!(muted_err["code"], "MEASUREMENT_UNAVAILABLE");
+
+    // Genuinely unknown channel -> TRACK_NOT_FOUND
+    let unknown = invoke(d, &["report", "prev", "--track", "NoSuchTrack"], "", 1);
+    assert_eq!(unknown["code"], "TRACK_NOT_FOUND");
+
+    // --track Bass --fx trim still succeeds in preview!
+    let fx_tel = run(d, &["report", "prev", "--track", "Bass", "--fx", "trim"]);
+    assert_eq!(fx_tel["fx_id"], "trim");
+
+    let bars_prev = run(d, &["report", "prev", "--bars"]);
+    assert_eq!(bars_prev["status"], "skipped_in_preview");
+    assert!(bars_prev["hint"].as_str().unwrap().contains("--bars 1..2"));
+
+    let sum_prev = run(d, &["report", "prev", "--tracks-summary"]);
+    assert_eq!(sum_prev["status"], "skipped_in_preview");
+    assert_eq!(sum_prev["skipped_tracks"], json!(["Bass"]));
+
+    // 2. Measured silent mix -> status == "measured_empty" (not skipped!)
+    let silent = json!({
+        "format": 2,
+        "bpm": 120,
+        "bars": 1,
+        "tracks": {
+            "A": {
+                "gain": -120,
+                "stack": {"voices": [[0, 0.2, 0]], "harmonics": [1.0]},
+                "notes": [[0.0, 1.0, 48, 0.5]]
+            },
+            "B": {
+                "gain": -120,
+                "stack": {"voices": [[0, 0.2, 0]], "harmonics": [1.0]},
+                "notes": [[0.0, 1.0, 60, 0.5]]
+            }
+        }
+    });
+    fs::write(d.join("silent.json"), silent.to_string()).unwrap();
+    run(d, &["render", "silent.json", "--mix-only", "-o", "sil"]);
+    let mask_sil = run(d, &["report", "sil", "--masking"]);
+    assert_eq!(mask_sil["status"], "measured_empty");
+    assert_eq!(mask_sil["masking_clashes"], json!([]));
+
+    // Non-verbose per-track --bars gives skipped_non_verbose + --verbose-report hint
+    let track_bars = run(d, &["report", "sil", "--track", "A", "--bars"]);
+    assert_eq!(track_bars["status"], "skipped_non_verbose");
+    assert!(
+        track_bars["hint"]
+            .as_str()
+            .unwrap()
+            .contains("--verbose-report")
+    );
+}
+
+#[test]
+fn macro_ownership_warnings_get_effective_and_pcm_check() {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path();
+
+    // Exact sidechain-macro repro: shared macro controls BOTH tracks.Pad.fx.pump.depth and tracks.Pad.fx.open.hz
+    let proj = json!({
+        "format": 2,
+        "bpm": 120,
+        "bars": 2,
+        "macros": {
+            "energy": {
+                "value": [[0.0, 0.2], [4.0, 0.8]],
+                "bindings": [
+                    {"target": "tracks.Pad.fx.pump.depth", "min": 2.0, "max": 12.0},
+                    {"target": "tracks.Pad.fx.open.hz", "min": 400.0, "max": 2400.0}
+                ]
+            }
+        },
+        "tracks": {
+            "Pulse": {
+                "output": "none",
+                "stack": {"voices": [[0, 0.5, 0]], "harmonics": [1.0]},
+                "notes": [[0.0, 0.25, 36, 1.0], [1.0, 0.25, 36, 1.0], [2.0, 0.25, 36, 1.0], [3.0, 0.25, 36, 1.0]]
+            },
+            "Pad": {
+                "gain": -3,
+                "stack": {"voices": [[0, 0.3, 0]], "harmonics": [1.0, 0.6, 0.3]},
+                "notes": [[0.0, 8.0, 60, 0.9]],
+                "fx": [
+                    {"id": "pump", "type": "duck", "key": "Pulse", "depth": 4.0, "threshold": -30},
+                    {"id": "open", "type": "lp", "hz": 800.0}
+                ]
+            }
+        }
+    });
+    fs::write(
+        d.join("m.json"),
+        serde_json::to_string_pretty(&proj).unwrap(),
+    )
+    .unwrap();
+
+    // get --effective --beat 2.0 on macro-bound param, omitted default, and invalid path
+    let eff = run(
+        d,
+        &[
+            "get",
+            "m.json",
+            "--effective",
+            "--beat",
+            "2.0",
+            "tracks.Pad.fx.pump.depth",
+            "tracks.Pad.pan",
+            "tracks.Pad.fx.pump.wet",
+        ],
+    );
+    let depth = &eff["values"]["tracks.Pad.fx.pump.depth"];
+    assert_eq!(depth["source"], "macro");
+    assert_eq!(depth["authored"], 4.0);
+    assert_eq!(depth["controlled_by"], "macros.energy");
+    assert_eq!(depth["other_targets"], 1);
+    assert!((depth["value_at_beat"].as_f64().unwrap() - 7.0).abs() < 0.05);
+
+    let pan = &eff["values"]["tracks.Pad.pan"];
+    assert_eq!(pan["source"], "default");
+    assert_eq!(pan["authored"], Value::Null);
+    assert_eq!(pan["effective"], 0.0);
+
+    let wet = &eff["values"]["tracks.Pad.fx.pump.wet"];
+    assert_eq!(wet["source"], "default");
+    assert_eq!(wet["effective"], 1.0);
+
+    let bad = invoke(
+        d,
+        &["get", "m.json", "--effective", "tracks.Pad.fx.pump.bogus"],
+        "",
+        1,
+    );
+    assert_eq!(bad["code"], "UNKNOWN_PATH");
+
+    // set & edit --dry-run emit OVERRIDDEN_BY_MACRO while keeping authored writes legal & macro untouched
+    let set_res = run(d, &["set", "m.json", "tracks.Pad.fx.pump.depth", "9.0"]);
+    assert_eq!(set_res["warnings"][0]["code"], "OVERRIDDEN_BY_MACRO");
+    assert_eq!(set_res["warnings"][0]["controlled_by"], "macros.energy");
+    assert_eq!(set_res["warnings"][0]["other_targets"], 1);
+    assert_eq!(
+        run(d, &["get", "m.json", "tracks.Pad.fx.pump.depth"])["values"]["tracks.Pad.fx.pump.depth"],
+        9.0
+    );
+
+    let dry_res = run(
+        d,
+        &[
+            "edit",
+            "m.json",
+            "--dry-run",
+            "--ops",
+            r#"{"tracks.Pad.fx.open.hz":1200}"#,
+        ],
+    );
+    assert_eq!(dry_res["warnings"][0]["code"], "OVERRIDDEN_BY_MACRO");
+
+    // iterate --compare previous --pcm-check on macro-bound param: warns AND proves audio_identical == true!
+    let iter_noop = run(
+        d,
+        &[
+            "iterate",
+            "m.json",
+            "--edit",
+            r#"{"tracks.Pad.fx.pump.depth":11.0}"#,
+            "--compare",
+            "previous",
+            "--pcm-check",
+            "--focus",
+            "Pad",
+            "-o",
+            "it_macro",
+        ],
+    );
+    assert_eq!(iter_noop["delta"]["audio_identical"], true);
+    assert!(
+        iter_noop["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w["code"] == "OVERRIDDEN_BY_MACRO")
+    );
+
+    // Editing the controlling macro actually changes audio -> audio_identical == false!
+    let iter_real = run(
+        d,
+        &[
+            "iterate",
+            "m.json",
+            "--edit",
+            r#"{"macros.energy.value":0.95}"#,
+            "--compare",
+            "it_macro",
+            "--pcm-check",
+            "-o",
+            "it_real",
+        ],
+    );
+    assert_eq!(iter_real["delta"]["audio_identical"], false);
+    assert!(iter_real["delta"]["pcm_diff_frames"].as_u64().unwrap() > 0);
+
+    // Standalone report --compare --pcm-check agrees!
+    let rep_cmp = run(
+        d,
+        &["report", "it_real", "--compare", "it_macro", "--pcm-check"],
+    );
+    assert_eq!(rep_cmp["audio_identical"], false);
+
+    // batch-ab also emits per-pair OVERRIDDEN_BY_MACRO warnings and supports --pcm-check
+    let batch_res = run(
+        d,
+        &[
+            "batch-ab",
+            "m.json",
+            "--pcm-check",
+            "--variants",
+            r#"[{"tracks.Pad.fx.pump.depth":3.0},{"macros.energy.value":0.1}]"#,
+            "-o",
+            "b_macro",
+        ],
+    );
+    assert_eq!(
+        batch_res["pairs"][0]["warnings"][0]["code"],
+        "OVERRIDDEN_BY_MACRO"
+    );
+    assert_eq!(batch_res["pairs"][0]["delta"]["audio_identical"], true);
+    assert!(batch_res["pairs"][1].get("warnings").is_none());
+    assert_eq!(batch_res["pairs"][1]["delta"]["audio_identical"], false);
+}
+
+#[test]
+fn ref_diff_by_bar_top_k_metrics_and_iterate_from_batch_promotion() {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path();
+
+    // 4-bar ref vs mix where bar 2 has a loud bass mismatch and bar 4 has a high-band mismatch.
+    let ref_proj = json!({
+        "format": 2,
+        "bpm": 120,
+        "bars": 4,
+        "tracks": {
+            "Tone": {
+                "gain": -6,
+                "stack": {"voices": [[0, 0.3, 0]], "harmonics": [1.0, 0.3]},
+                "notes": [
+                    [0.0, 3.8, 60, 0.8],
+                    [4.0, 3.8, 60, 0.8],
+                    [8.0, 3.8, 60, 0.8],
+                    [12.0, 3.8, 60, 0.8]
+                ]
+            }
+        }
+    });
+    let mix_proj = json!({
+        "format": 2,
+        "bpm": 120,
+        "bars": 4,
+        "tracks": {
+            "Tone": {
+                "gain": -6,
+                "stack": {"voices": [[0, 0.3, 0]], "harmonics": [1.0, 0.3]},
+                "notes": [
+                    [0.0, 3.8, 60, 0.8],
+                    [4.0, 3.8, 45, 0.95],
+                    [8.0, 3.8, 60, 0.8],
+                    [12.0, 3.8, 84, 0.95]
+                ]
+            }
+        }
+    });
+    fs::write(d.join("ref.json"), ref_proj.to_string()).unwrap();
+    fs::write(d.join("mix.json"), mix_proj.to_string()).unwrap();
+    run(d, &["render", "ref.json", "--preview", "-o", "r_out"]);
+    run(d, &["render", "mix.json", "--preview", "-o", "m_out"]);
+
+    let top2 = run(
+        d,
+        &[
+            "ref-diff",
+            "m_out/mix.wav",
+            "r_out/mix.wav",
+            "--by-bar",
+            "--bpm",
+            "120",
+            "--top",
+            "2",
+            "--metric",
+            "max_band_abs",
+            "-o",
+            "full_rd.json",
+        ],
+    );
+    assert_eq!(top2["total_windows"], 4);
+    assert_eq!(top2["top_k"], 2);
+    assert_eq!(top2["metric"], "max_band_abs");
+    assert_eq!(top2["windows"].as_array().unwrap().len(), 2);
+    assert_eq!(top2["full_report"], "full_rd.json");
+    // Top 2 worst bars must be bars 2 and 4 (bars 1 and 3 match ref!).
+    let bars_found: Vec<u64> = top2["windows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|w| w["bar"].as_u64().unwrap())
+        .collect();
+    assert!(
+        bars_found.contains(&2) && bars_found.contains(&4),
+        "got {bars_found:?}"
+    );
+    // Full report file retains all 4 windows untruncated.
+    let full_doc: Value =
+        serde_json::from_slice(&fs::read(d.join("full_rd.json")).unwrap()).unwrap();
+    assert_eq!(full_doc["windows"].as_array().unwrap().len(), 4);
+
+    // Deterministic tie-breaking on identical mix vs mix: returns bars 1, 2 in order.
+    let ties = run(
+        d,
+        &[
+            "ref-diff",
+            "r_out/mix.wav",
+            "r_out/mix.wav",
+            "--by-bar",
+            "--bpm",
+            "120",
+            "--top",
+            "2",
+            "--metric",
+            "lufs",
+        ],
+    );
+    assert_eq!(ties["windows"][0]["bar"], 1);
+    assert_eq!(ties["windows"][1]["bar"], 2);
+
+    // batch-ab manifest + iterate --from-batch --variant v2 promotion!
+    fs::write(d.join("p.json"), SAMPLE).unwrap();
+    let b = run(
+        d,
+        &[
+            "batch-ab",
+            "p.json",
+            "--bars",
+            "1..2",
+            "--focus",
+            "Bass",
+            "--variants",
+            r#"[{"tracks.Bass.gain":-4},{"tracks.Bass.fx.trim.db":-6}]"#,
+            "-o",
+            "sweep",
+        ],
+    );
+    let manifest: Value =
+        serde_json::from_slice(&fs::read(d.join("sweep/batch.json")).unwrap()).unwrap();
+    assert_eq!(manifest["base_rev"], b["rev"]);
+    assert_eq!(manifest["selection"]["bars"], "1..2");
+    assert_eq!(manifest["render_flags"]["focus"], "Bass");
+    assert_eq!(
+        manifest["named_variants"]["v2"],
+        json!({"tracks.Bass.fx.trim.db": -6})
+    );
+
+    // Promote v2: commits edit and renders unpaired mix byte-identical to sweep/v2/mix.wav!
+    let promoted = run(
+        d,
+        &[
+            "iterate",
+            "p.json",
+            "--from-batch",
+            "sweep",
+            "--variant",
+            "v2",
+            "--compare",
+            "sweep/base",
+            "--pcm-check",
+            "-o",
+            "promoted",
+        ],
+    );
+    assert_eq!(promoted["from_batch"]["variant"], "v2");
+    assert_eq!(promoted["delta"]["audio_identical"], false);
+    assert_eq!(
+        fs::read(d.join("promoted/mix.wav")).unwrap(),
+        fs::read(d.join("sweep/v2/mix.wav")).unwrap()
+    );
+    assert_ne!(
+        fs::read(d.join("promoted/mix.wav")).unwrap(),
+        fs::read(d.join("sweep/v2.wav")).unwrap()
+    );
+    assert_eq!(
+        run(d, &["get", "p.json", "tracks.Bass.fx.trim.db"])["values"]["tracks.Bass.fx.trim.db"],
+        -6
+    );
+
+    // Retrying --from-batch on now-modified p.json cleanly fails with REV_CONFLICT!
+    let stale = invoke(
+        d,
+        &[
+            "iterate",
+            "p.json",
+            "--from-batch",
+            "sweep",
+            "--variant",
+            "v1",
+            "-o",
+            "stale_out",
+        ],
+        "",
+        1,
+    );
+    assert_eq!(stale["code"], "REV_CONFLICT");
+    assert!(!d.join("stale_out").exists());
+}
+
+#[test]
+fn get_bars_scoped_notes_overlap_and_automation_anchors() {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path();
+
+    let proj = json!({
+        "format": 2,
+        "bpm": 120,
+        "bars": 3,
+        "patterns": {
+            "pat": { "length_beats": 4, "notes": [[0.0, 1.0, 60, 0.8]] }
+        },
+        "tracks": {
+            "Lead": {
+                "stack": {"voices": [[0, 0.25, 0]], "harmonics": [1.0]},
+                "notes": [
+                    [0.0, 1.0, 60, 0.8],
+                    [3.0, 2.0, 62, 0.7],
+                    {"beat": 4.0, "dur": 1.5, "key": "E4", "vel": 0.9, "slide": true, "bend": [[0.0, 0.0], [0.1, 100.0]]},
+                    [6.5, 1.0, 67, 0.85],
+                    [8.0, 2.0, 69, 0.8]
+                ],
+                "fx": [
+                    {
+                        "id": "open",
+                        "type": "lp",
+                        "hz": {
+                            "points": [
+                                {"beat": 0.0, "value": 200.0, "curve": "linear"},
+                                {"beat": 6.0, "value": 1400.0, "curve": "linear"},
+                                {"beat": 10.0, "value": 600.0, "curve": "step"}
+                            ]
+                        }
+                    }
+                ]
+            },
+            "ClipTrack": {
+                "stack": {"voices": [[0, 0.25, 0]], "harmonics": [1.0]},
+                "clips": [{"pattern": "pat", "start_beat": 0.0, "repeat": 2}]
+            }
+        }
+    });
+    fs::write(d.join("scoped.json"), proj.to_string()).unwrap();
+
+    // Bar 2..3 covers beats [4.0, 8.0): note index 1 (beat 3..5) overlaps; indices 2 & 3 start in window.
+    let res = run(
+        d,
+        &[
+            "get",
+            "scoped.json",
+            "--bars",
+            "2..3",
+            "tracks.Lead.notes",
+            "tracks.Lead.fx.open.hz",
+        ],
+    );
+    let notes = &res["values"]["tracks.Lead.notes"];
+    assert_eq!(notes["beat_range"], json!([4.0, 8.0]));
+    assert_eq!(notes["total_notes"], 5);
+    assert_eq!(notes["matched"], 2);
+    assert_eq!(notes["overlapping_count"], 1);
+    assert_eq!(notes["notes"][0]["index"], 2);
+    assert_eq!(notes["notes"][0]["slide"], true);
+    assert!(notes["notes"][0]["bend"].is_array());
+    assert_eq!(notes["notes"][1]["index"], 3);
+
+    // With --include-overlapping: index 1 is included!
+    let with_ov = run(
+        d,
+        &[
+            "get",
+            "scoped.json",
+            "--bars",
+            "2..3",
+            "--include-overlapping",
+            "tracks.Lead.notes",
+        ],
+    );
+    let ov_notes = &with_ov["values"]["tracks.Lead.notes"];
+    assert_eq!(ov_notes["matched"], 3);
+    assert_eq!(ov_notes["notes"][0]["index"], 1);
+    assert_eq!(ov_notes["notes"][0]["overlapping"], true);
+
+    // Automation curve: prev_anchor beat 0 (200), in-window point beat 6 (1400), next_anchor beat 10 (600)
+    // At beat 4.0: 200 + (4/6)*(1400-200) = 1000.0; at beat 8.0: 1400 + (2/4)*(600-1400) = 1000.0
+    let auto = &res["values"]["tracks.Lead.fx.open.hz"];
+    assert_eq!(auto["total_points"], 3);
+    assert_eq!(auto["prev_anchor"]["index"], 0);
+    assert_eq!(auto["prev_anchor"]["beat"], 0.0);
+    assert_eq!(auto["next_anchor"]["index"], 2);
+    assert_eq!(auto["next_anchor"]["beat"], 10.0);
+    assert_eq!(auto["points"].as_array().unwrap().len(), 1);
+    assert_eq!(auto["points"][0]["index"], 1);
+    assert!((auto["boundary_values"][0].as_f64().unwrap() - 1000.0).abs() < 1e-3);
+    assert!((auto["boundary_values"][1].as_f64().unwrap() - 1000.0).abs() < 1e-3);
+    assert_eq!(auto["interpolation"], "linear");
+
+    // Targeting clips fails clearly instead of pretending clips are empty.
+    let clip_err = invoke(
+        d,
+        &[
+            "get",
+            "scoped.json",
+            "--bars",
+            "1..2",
+            "tracks.ClipTrack.clips",
+        ],
+        "",
+        1,
+    );
+    assert_eq!(clip_err["code"], "UNSUPPORTED_SCOPED_TARGET");
+}
