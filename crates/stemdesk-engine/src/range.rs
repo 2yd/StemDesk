@@ -4,8 +4,9 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use stemdesk_dsp::inst::AssetBank;
 use stemdesk_schema::{
-    BarRange, CanonicalFxKind, CanonicalProject, CanonicalSource, ModularNodeSpec, ModularSpec,
-    NodeId, PolyphonyMode, RenderOptions, RenderRangeReport, RoomMode, SignalOrParam, ZoneMode,
+    BarRange, CanonicalFx, CanonicalFxKind, CanonicalProject, CanonicalSource, ModularNodeSpec,
+    ModularSpec, NodeId, PolyphonyMode, RenderOptions, RenderRangeReport, RoomMode, SignalOrParam,
+    ZoneMode,
 };
 
 use crate::EngineError;
@@ -150,17 +151,27 @@ pub(crate) fn compute_render_window_with_assets(
 }
 
 /// Returns `true` for FX with multi-block internal state (filters, dynamics, delay/reverb,
-/// modulation, CLAP). Purely memoryless / PDC-bounded processors (`Gain`, `Width`, `Saturate`,
-/// `Clipper`, `Bitcrush`) return `false` so AudioClips don't rewind unnecessarily.
+/// modulation, CLAP, recursive containers). Purely memoryless / PDC-bounded processors (`Gain`,
+/// `Width`, `Saturate`, `Clipper`, `Bitcrush`) return `false` so AudioClips don't rewind unnecessarily.
 fn fx_is_stateful(kind: &CanonicalFxKind) -> bool {
-    !matches!(
-        kind,
+    match kind {
         CanonicalFxKind::Gain { .. }
-            | CanonicalFxKind::Width { .. }
-            | CanonicalFxKind::Saturate { .. }
-            | CanonicalFxKind::Clipper { .. }
-            | CanonicalFxKind::Bitcrush { .. }
-    )
+        | CanonicalFxKind::Width { .. }
+        | CanonicalFxKind::Saturate { .. }
+        | CanonicalFxKind::Clipper { .. }
+        | CanonicalFxKind::Bitcrush { .. } => false,
+        CanonicalFxKind::Parallel { branches, .. } => branches
+            .iter()
+            .filter(|b| !b.mute)
+            .any(|b| b.fx.iter().any(|f| !f.bypass && fx_is_stateful(&f.kind))),
+        CanonicalFxKind::MidSide { mid, side } => [mid, side]
+            .into_iter()
+            .filter(|ch| !ch.mute)
+            .any(|ch| ch.fx.iter().any(|f| !f.bypass && fx_is_stateful(&f.kind))),
+        // MultibandSplit uses IIR LR4 crossover filters, so it is always stateful.
+        CanonicalFxKind::MultibandSplit { .. } => true,
+        _ => true,
+    }
 }
 
 /// Computes the set of DAG nodes that either run a stateful FX themselves or feed
@@ -363,13 +374,137 @@ fn estimate_note_and_clip_preroll(
     max_lookback
 }
 
+fn estimate_single_fx_preroll_samples(
+    ir: &CanonicalProject,
+    node: &NodeId,
+    fx: &CanonicalFx,
+    clap_tails_samples: &BTreeMap<NodeId, u32>,
+    assets: Option<&AssetBank>,
+) -> u64 {
+    if fx.bypass {
+        return 0;
+    }
+    let sr = ir.sample_rate as f64;
+    match &fx.kind {
+        CanonicalFxKind::Room {
+            mode,
+            seconds,
+            pre_delay_ms,
+            ir_file,
+            ..
+        } => {
+            let ir_secs = if *mode == RoomMode::Conv
+                && let Some(path) = ir_file
+                && let Some(bank) = assets
+                && let Ok(buf) = bank.get(path)
+                && buf.sample_rate > 0
+            {
+                (buf.len() as f64) / (buf.sample_rate as f64)
+            } else {
+                0.0
+            };
+            ((seconds.max(ir_secs) + pre_delay_ms / 1000.0) * sr).round() as u64
+        }
+        CanonicalFxKind::Delay {
+            beats,
+            ms,
+            feedback,
+            max_delay_ms,
+            ..
+        } => {
+            let tap_ms = if let Some(ms_p) = ms {
+                ms_p.as_constant()
+                    .unwrap_or(*max_delay_ms)
+                    .clamp(0.5, *max_delay_ms)
+            } else {
+                let b = beats.as_constant().unwrap_or(1.0);
+                let bpm = ir.tempo_map.initial_bpm().max(20.0);
+                ((b * 60_000.0) / bpm).clamp(0.5, *max_delay_ms)
+            };
+            let fb = feedback.as_constant().unwrap_or(0.5).clamp(0.0, 0.98);
+            let taps = if fb <= 1e-3 {
+                1.0
+            } else {
+                (-3.0 / fb.log10()).clamp(1.0, 12.0)
+            };
+            ((tap_ms * taps / 1000.0) * sr).round() as u64
+        }
+        CanonicalFxKind::Compress {
+            release,
+            lookahead_ms,
+            ..
+        }
+        | CanonicalFxKind::Duck {
+            release,
+            lookahead_ms,
+            ..
+        } => {
+            let rel_ms = release.as_constant().unwrap_or(200.0);
+            (((rel_ms * 3.0 + lookahead_ms) / 1000.0) * sr).round() as u64
+        }
+        CanonicalFxKind::DynamicEq {
+            bands,
+            lookahead_ms,
+            ..
+        } => {
+            let max_rel = bands
+                .iter()
+                .filter(|b| !b.bypass)
+                .map(|b| b.release_ms.as_constant().unwrap_or(200.0))
+                .fold(0.0_f64, f64::max);
+            (((max_rel * 3.0 + lookahead_ms) / 1000.0) * sr).round() as u64
+        }
+        CanonicalFxKind::Limit {
+            release_ms,
+            lookahead_ms,
+            ..
+        } => (((release_ms * 3.0 + lookahead_ms) / 1000.0) * sr).round() as u64,
+        CanonicalFxKind::Ott { time, .. } => ((0.5 * time).clamp(0.2, 4.0) * sr).round() as u64,
+        CanonicalFxKind::Transient { speed, .. } => {
+            ((0.3 / speed.max(0.2)).clamp(0.1, 1.5) * sr).round() as u64
+        }
+        CanonicalFxKind::Chorus { delay_ms, .. } => {
+            (((delay_ms + 25.0) * 3.0 / 1000.0) * sr).round() as u64
+        }
+        CanonicalFxKind::Phaser { .. } => (0.25 * sr).round() as u64,
+        CanonicalFxKind::Diffuser { haas_ms, .. } => {
+            (((haas_ms + 30.0) / 1000.0) * sr).round() as u64
+        }
+        CanonicalFxKind::Parallel { branches, .. } => branches
+            .iter()
+            .filter(|b| !b.mute)
+            .flat_map(|b| b.fx.iter())
+            .map(|f| estimate_single_fx_preroll_samples(ir, node, f, clap_tails_samples, assets))
+            .max()
+            .unwrap_or(0),
+        CanonicalFxKind::MultibandSplit { low, mid, high, .. } => [low, mid, high]
+            .into_iter()
+            .filter(|b| !b.mute)
+            .flat_map(|b| b.fx.iter())
+            .map(|f| estimate_single_fx_preroll_samples(ir, node, f, clap_tails_samples, assets))
+            .max()
+            .unwrap_or(0),
+        CanonicalFxKind::MidSide { mid, side } => [mid, side]
+            .into_iter()
+            .filter(|ch| !ch.mute)
+            .flat_map(|ch| ch.fx.iter())
+            .map(|f| estimate_single_fx_preroll_samples(ir, node, f, clap_tails_samples, assets))
+            .max()
+            .unwrap_or(0),
+        CanonicalFxKind::Clap { .. } => clap_tails_samples
+            .get(node)
+            .copied()
+            .map_or((2.0 * sr).round() as u64, u64::from),
+        _ => 0,
+    }
+}
+
 fn estimate_fx_preroll_samples(
     ir: &CanonicalProject,
     dag: &AudioDag,
     clap_tails_samples: &BTreeMap<NodeId, u32>,
     assets: Option<&AssetBank>,
 ) -> u64 {
-    let sr = ir.sample_rate as f64;
     let mut max_samples = 0u64;
 
     for &tail in clap_tails_samples.values() {
@@ -381,90 +516,7 @@ fn estimate_fx_preroll_samples(
             continue;
         }
         for fx in ir.node_fx(node) {
-            if fx.bypass {
-                continue;
-            }
-            let est = match &fx.kind {
-                CanonicalFxKind::Room {
-                    mode,
-                    seconds,
-                    pre_delay_ms,
-                    ir_file,
-                    ..
-                } => {
-                    let ir_secs = if *mode == RoomMode::Conv
-                        && let Some(path) = ir_file
-                        && let Some(bank) = assets
-                        && let Ok(buf) = bank.get(path)
-                        && buf.sample_rate > 0
-                    {
-                        (buf.len() as f64) / (buf.sample_rate as f64)
-                    } else {
-                        0.0
-                    };
-                    ((seconds.max(ir_secs) + pre_delay_ms / 1000.0) * sr).round() as u64
-                }
-                CanonicalFxKind::Delay {
-                    beats,
-                    ms,
-                    feedback,
-                    max_delay_ms,
-                    ..
-                } => {
-                    let tap_ms = if let Some(ms_p) = ms {
-                        ms_p.as_constant()
-                            .unwrap_or(*max_delay_ms)
-                            .clamp(0.5, *max_delay_ms)
-                    } else {
-                        let b = beats.as_constant().unwrap_or(1.0);
-                        let bpm = ir.tempo_map.initial_bpm().max(20.0);
-                        ((b * 60_000.0) / bpm).clamp(0.5, *max_delay_ms)
-                    };
-                    let fb = feedback.as_constant().unwrap_or(0.5).clamp(0.0, 0.98);
-                    let taps = if fb <= 1e-3 {
-                        1.0
-                    } else {
-                        (-3.0 / fb.log10()).clamp(1.0, 12.0)
-                    };
-                    ((tap_ms * taps / 1000.0) * sr).round() as u64
-                }
-                CanonicalFxKind::Compress {
-                    release,
-                    lookahead_ms,
-                    ..
-                }
-                | CanonicalFxKind::Duck {
-                    release,
-                    lookahead_ms,
-                    ..
-                } => {
-                    let rel_ms = release.as_constant().unwrap_or(200.0);
-                    (((rel_ms * 3.0 + lookahead_ms) / 1000.0) * sr).round() as u64
-                }
-                CanonicalFxKind::Limit {
-                    release_ms,
-                    lookahead_ms,
-                    ..
-                } => (((release_ms * 3.0 + lookahead_ms) / 1000.0) * sr).round() as u64,
-                CanonicalFxKind::Ott { time, .. } => {
-                    ((0.5 * time).clamp(0.2, 4.0) * sr).round() as u64
-                }
-                CanonicalFxKind::Transient { speed, .. } => {
-                    ((0.3 / speed.max(0.2)).clamp(0.1, 1.5) * sr).round() as u64
-                }
-                CanonicalFxKind::Chorus { delay_ms, .. } => {
-                    (((delay_ms + 25.0) * 3.0 / 1000.0) * sr).round() as u64
-                }
-                CanonicalFxKind::Phaser { .. } => (0.25 * sr).round() as u64,
-                CanonicalFxKind::Diffuser { haas_ms, .. } => {
-                    (((haas_ms + 30.0) / 1000.0) * sr).round() as u64
-                }
-                CanonicalFxKind::Clap { .. } => clap_tails_samples
-                    .get(node)
-                    .copied()
-                    .map_or((2.0 * sr).round() as u64, u64::from),
-                _ => 0,
-            };
+            let est = estimate_single_fx_preroll_samples(ir, node, fx, clap_tails_samples, assets);
             max_samples = max_samples.max(est);
         }
     }

@@ -713,7 +713,7 @@ fn dispatch(cli: Cli) -> Result<Value> {
                 };
                 let mut info = json!({
                     "source": source,
-                    "output": t.output.display_name(),
+                    "output": t.output.as_ref().map_or("none", |n| n.display_name()),
                 });
                 if t.mute {
                     info["mute"] = json!(true);
@@ -726,13 +726,17 @@ fn dispatch(cli: Cli) -> Result<Value> {
                     let fx: Vec<&str> = t.fx.iter().map(|f| f.id.as_str()).collect();
                     info["fx"] = json!(fx);
                 }
+                if !t.macros.is_empty() {
+                    let macros: Vec<&str> = t.macros.keys().map(String::as_str).collect();
+                    info["macros"] = json!(macros);
+                }
                 track_details.insert(id.clone(), info);
             }
 
             let mut bus_details = serde_json::Map::new();
             for (id, b) in &ir.buses {
                 let mut info = json!({
-                    "output": b.output.display_name(),
+                    "output": b.output.as_ref().map_or("none", |n| n.display_name()),
                 });
                 if b.mute {
                     info["mute"] = json!(true);
@@ -745,16 +749,29 @@ fn dispatch(cli: Cli) -> Result<Value> {
                     let fx: Vec<&str> = b.fx.iter().map(|f| f.id.as_str()).collect();
                     info["fx"] = json!(fx);
                 }
+                if !b.macros.is_empty() {
+                    let macros: Vec<&str> = b.macros.keys().map(String::as_str).collect();
+                    info["macros"] = json!(macros);
+                }
                 bus_details.insert(id.clone(), info);
             }
 
             let master_fx: Vec<&str> = ir.master.fx.iter().map(|f| f.id.as_str()).collect();
-            let (patterns, subgraphs): (Vec<String>, Vec<String>) = match &doc {
+            let (patterns, subgraphs, fx_chains, macros): (
+                Vec<String>,
+                Vec<String>,
+                Vec<String>,
+                Vec<String>,
+            ) = match &doc {
                 stemdesk_schema::ProjectDocument::V2(p) => (
                     p.patterns.keys().cloned().collect(),
                     p.subgraphs.keys().cloned().collect(),
+                    p.fx_chains.keys().cloned().collect(),
+                    p.macros.keys().cloned().collect(),
                 ),
-                stemdesk_schema::ProjectDocument::V1(_) => (Vec::new(), Vec::new()),
+                stemdesk_schema::ProjectDocument::V1(_) => {
+                    (Vec::new(), Vec::new(), Vec::new(), Vec::new())
+                }
             };
 
             let mut out = json!({
@@ -781,6 +798,12 @@ fn dispatch(cli: Cli) -> Result<Value> {
             }
             if !subgraphs.is_empty() {
                 out["subgraphs"] = json!(subgraphs);
+            }
+            if !fx_chains.is_empty() {
+                out["fx_chains"] = json!(fx_chains);
+            }
+            if !macros.is_empty() {
+                out["macros"] = json!(macros);
             }
             Ok(out)
         }

@@ -187,6 +187,8 @@ pub fn run_init(
             sections: None,
             patterns: BTreeMap::new(),
             subgraphs: BTreeMap::new(),
+            fx_chains: BTreeMap::new(),
+            macros: BTreeMap::new(),
             tracks,
             buses: BTreeMap::new(),
             master: MasterSpec::default(),

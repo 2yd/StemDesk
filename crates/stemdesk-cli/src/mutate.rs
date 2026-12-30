@@ -18,24 +18,41 @@ fn missing(path: &str, segment: &str) -> anyhow::Error {
     )
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ArrayKind {
+    Plain,
+    Fx,
+    Branches,
+    Pads,
+}
+
 // Both reads and writes use the same resolver. Synthesized FX names follow the IR's
-// type_index convention. Never infer FX names for unrelated arrays.
-fn index(arr: &[Value], seg: &str, fx: bool, path: &str) -> Result<usize> {
+// type_index convention, parallel branches follow branch_index, and drum pads match by name.
+fn index(arr: &[Value], seg: &str, kind: ArrayKind, path: &str) -> Result<usize> {
     if let Ok(i) = seg.parse::<usize>() {
         return (i < arr.len())
             .then_some(i)
             .ok_or_else(|| missing(path, seg));
     }
-    let mut hits = arr.iter().enumerate().filter(|(i, el)| {
-        if let Some(id) = el.get("id").and_then(Value::as_str) {
-            id == seg
-        } else if fx {
-            el.get("type")
-                .and_then(Value::as_str)
-                .is_some_and(|t| format!("{t}_{i}") == seg)
-        } else {
-            false
+    let mut hits = arr.iter().enumerate().filter(|(i, el)| match kind {
+        ArrayKind::Pads => el.get("name").and_then(Value::as_str) == Some(seg),
+        ArrayKind::Fx => {
+            if let Some(id) = el.get("id").and_then(Value::as_str) {
+                id == seg
+            } else {
+                el.get("type")
+                    .and_then(Value::as_str)
+                    .is_some_and(|t| format!("{t}_{i}") == seg)
+            }
         }
+        ArrayKind::Branches => {
+            if let Some(id) = el.get("id").and_then(Value::as_str) {
+                id == seg
+            } else {
+                format!("branch_{i}") == seg
+            }
+        }
+        ArrayKind::Plain => el.get("id").and_then(Value::as_str) == Some(seg),
     });
     let (idx, _) = hits.next().ok_or_else(|| missing(path, seg))?;
     if hits.next().is_some() {
@@ -58,7 +75,7 @@ enum Segment {
 #[derive(Default)]
 struct Target {
     parts: Vec<Segment>,
-    pin: Option<(usize, String)>,
+    pins: Vec<(usize, String)>,
 }
 
 fn resolve(mut cur: &Value, path: &str, write: bool) -> Result<Target> {
@@ -72,18 +89,23 @@ fn resolve(mut cur: &Value, path: &str, write: bool) -> Result<Target> {
         let last = parts.peek().is_none();
         match cur {
             Value::Array(arr) => {
-                let fx = matches!(target.parts.last(),Some(Segment::Field(s)) if s=="fx");
-                let i = index(arr, seg, fx, path)?;
+                let kind = match target.parts.last() {
+                    Some(Segment::Field(s)) if s == "fx" => ArrayKind::Fx,
+                    Some(Segment::Field(s)) if s == "branches" => ArrayKind::Branches,
+                    Some(Segment::Field(s)) if s == "pads" => ArrayKind::Pads,
+                    _ => ArrayKind::Plain,
+                };
+                let i = index(arr, seg, kind, path)?;
                 cur = &arr[i];
                 target.parts.push(Segment::Index(i));
                 if write
                     && v2
-                    && fx
+                    && matches!(kind, ArrayKind::Fx | ArrayKind::Branches)
                     && !last
                     && seg.parse::<usize>().is_err()
                     && cur["id"].is_null()
                 {
-                    target.pin = Some((target.parts.len(), seg.to_owned()));
+                    target.pins.push((target.parts.len(), seg.to_owned()));
                 }
             }
             Value::Object(map) => {
@@ -113,8 +135,7 @@ impl Target {
                 Segment::Index(index) => &mut cur[*index],
                 Segment::Field(key) => &mut cur[key],
             };
-            if let Some((depth, id)) = &self.pin
-                && *depth == i + 1
+            if let Some((_, id)) = self.pins.iter().find(|(depth, _)| *depth == i + 1)
                 && cur["id"].is_null()
             {
                 cur["id"] = json!(id);

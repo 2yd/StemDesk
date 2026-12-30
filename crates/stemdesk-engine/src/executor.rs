@@ -72,6 +72,49 @@ pub fn load_project_assets(
     preload(ir, dag, true)
 }
 
+fn preload_fx_assets(
+    fx_list: &[CanonicalFx],
+    bank: &mut AssetBank,
+    sr: u32,
+) -> Result<(), EngineError> {
+    for fx in fx_list {
+        if fx.bypass {
+            continue;
+        }
+        match &fx.kind {
+            CanonicalFxKind::Room {
+                ir_file: Some(path),
+                ..
+            } => {
+                bank.load_or_get(path, sr)?;
+            }
+            CanonicalFxKind::Parallel { branches, .. } => {
+                for b in branches {
+                    if !b.mute {
+                        preload_fx_assets(&b.fx, bank, sr)?;
+                    }
+                }
+            }
+            CanonicalFxKind::MultibandSplit { low, mid, high, .. } => {
+                for b in [low, mid, high] {
+                    if !b.mute {
+                        preload_fx_assets(&b.fx, bank, sr)?;
+                    }
+                }
+            }
+            CanonicalFxKind::MidSide { mid, side } => {
+                for ch in [mid, side] {
+                    if !ch.mute {
+                        preload_fx_assets(&ch.fx, bank, sr)?;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 fn preload(
     ir: &CanonicalProject,
     dag: &AudioDag,
@@ -99,16 +142,7 @@ fn preload(
             }
         }
         if dag.needs_fx_chain(node) {
-            for fx in ir.node_fx(node) {
-                if !fx.bypass
-                    && let CanonicalFxKind::Room {
-                        ir_file: Some(path),
-                        ..
-                    } = &fx.kind
-                {
-                    bank.load_or_get(path, sr)?;
-                }
-            }
+            preload_fx_assets(ir.node_fx(node), &mut bank, sr)?;
         }
     }
 

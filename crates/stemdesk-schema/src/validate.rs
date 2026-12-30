@@ -10,18 +10,23 @@ use crate::audio::{ALLOWED_SAMPLE_RATES, DEFAULT_SAMPLE_RATE};
 use crate::error::SchemaError;
 use crate::ir::{
     AudioEdge, AudioEdgeKind, CanonicalAudioClip, CanonicalBus, CanonicalClapInstrument,
-    CanonicalDrumRack, CanonicalDrumRackPad, CanonicalFx, CanonicalFxKind, CanonicalMaster,
-    CanonicalNoteBend, CanonicalNoteEvent, CanonicalPreset, CanonicalProject, CanonicalSampler,
-    CanonicalSamplerZone, CanonicalSection, CanonicalSend, CanonicalSidechain, CanonicalSource,
-    CanonicalStack, CanonicalTrack, DagTopology, NodeId, SidechainEdge, TapKind,
+    CanonicalDrumRack, CanonicalDrumRackPad, CanonicalFx, CanonicalFxBranch, CanonicalFxKind,
+    CanonicalMacro, CanonicalMaster, CanonicalMidSideChannel, CanonicalNoteBend,
+    CanonicalNoteEvent, CanonicalPreset, CanonicalProject, CanonicalSampler, CanonicalSamplerZone,
+    CanonicalSection, CanonicalSend, CanonicalSidechain, CanonicalSource, CanonicalStack,
+    CanonicalTrack, DagTopology, NodeId, SidechainEdge, TapKind,
 };
-use crate::param::{CurveKind, Param, SignalOrParam, validate_finite_range};
+use crate::param::{
+    AutomationCurve, Breakpoint, CurveKind, LfoOnlySpec, LfoShape, Param, SignalOrParam,
+    interpolate_segment, validate_finite_range,
+};
 use crate::spec::{
-    AudioClipSpec, ClapFxSpec, ClapInstrumentSpec, DrumRackSpec, FxSpec, FxV1, MidiClipSpec,
+    AudioClipSpec, BusSpec, ClapFxSpec, ClapInstrumentSpec, DrumRackSpec, FxBranchSpec,
+    FxChainSpec, FxSpec, FxV1, MacroBindingSpec, MacroCurve, MacroSpec, MasterSpec, MidiClipSpec,
     ModularNodeSpec, ModularSpec, NoteBendInput, NoteBendPoint, NoteBendTimeUnit, NoteInput,
-    NoteKey, PatternSpec, PolyphonyMode, PresetRef, ProjectDocument, ProjectV1, ProjectV2,
-    RoomMode, SamplerSpec, SendSpec, SendTap, SidechainSpec, SidechainTap, StackSpec, StretchMode,
-    SubgraphSpec, TrackClipSpec, TrackSpec, TrackV1,
+    NoteKey, ParamTargets, PatternSpec, PolyphonyMode, PresetRef, ProjectDocument, ProjectV1,
+    ProjectV2, RoomMode, SamplerSpec, SendSpec, SendTap, SidechainSpec, SidechainTap, StackSpec,
+    StretchMode, SubgraphSpec, TrackClipSpec, TrackMacroEntry, TrackSpec, TrackV1,
 };
 use crate::tempo::{TempoMap, TimeSig};
 
@@ -261,6 +266,20 @@ fn rewrite_fx_paths(fx_list: &mut [FxSpec], old_base: &Path, new_base: &Path) {
                     rewrite_preset_ref(preset, old_base, new_base);
                 }
             }
+            FxSpec::Parallel { branches, .. } => {
+                for b in branches {
+                    rewrite_fx_paths(&mut b.fx, old_base, new_base);
+                }
+            }
+            FxSpec::MultibandSplit { low, mid, high, .. } => {
+                rewrite_fx_paths(&mut low.fx, old_base, new_base);
+                rewrite_fx_paths(&mut mid.fx, old_base, new_base);
+                rewrite_fx_paths(&mut high.fx, old_base, new_base);
+            }
+            FxSpec::MidSide { mid, side, .. } => {
+                rewrite_fx_paths(&mut mid.fx, old_base, new_base);
+                rewrite_fx_paths(&mut side.fx, old_base, new_base);
+            }
             _ => {}
         }
     }
@@ -327,6 +346,9 @@ pub fn rewrite_project_paths(
                 }
                 rewrite_fx_paths(&mut t.fx, old_base, new_base);
             }
+            for c in p.fx_chains.values_mut() {
+                rewrite_fx_paths(&mut c.fx, old_base, new_base);
+            }
             for b in p.buses.values_mut() {
                 rewrite_fx_paths(&mut b.fx, old_base, new_base);
             }
@@ -360,7 +382,7 @@ fn validate_entity_id(id: &str, kind: &str) -> Result<(), SchemaError> {
 /// and named IDs (`tracks.Bass.fx.sub_hp`) never collide (#9).
 fn validate_fx_id(id: &str) -> Result<(), SchemaError> {
     let bytes = id.as_bytes();
-    if bytes.is_empty() || bytes.len() > 56 || !bytes[0].is_ascii_alphabetic() {
+    if bytes.is_empty() || bytes.len() > 128 || !bytes[0].is_ascii_alphabetic() {
         return Err(SchemaError::validation(format!(
             "Invalid FX id {id:?}: must start with an ASCII letter (purely numeric FX IDs are forbidden)"
         )));
@@ -429,11 +451,14 @@ fn validate_unique_node_ids<'a>(
     let mut bus_set = BTreeSet::new();
     let mut lower_seen = BTreeSet::new();
     lower_seen.insert("master".to_string());
+    lower_seen.insert("none".to_string());
 
     for t in tracks {
         validate_entity_id(t, "track")?;
-        if t.eq_ignore_ascii_case("master") {
-            return Err(SchemaError::validation("Track id cannot be 'master'"));
+        if t.eq_ignore_ascii_case("master") || t.eq_ignore_ascii_case("none") {
+            return Err(SchemaError::validation(format!(
+                "Track id cannot be reserved name '{t}'"
+            )));
         }
         let low = t.to_ascii_lowercase();
         if !lower_seen.insert(low) {
@@ -445,8 +470,10 @@ fn validate_unique_node_ids<'a>(
     }
     for b in buses {
         validate_entity_id(b, "bus")?;
-        if b.eq_ignore_ascii_case("master") {
-            return Err(SchemaError::validation("Bus id cannot be 'master'"));
+        if b.eq_ignore_ascii_case("master") || b.eq_ignore_ascii_case("none") {
+            return Err(SchemaError::validation(format!(
+                "Bus id cannot be reserved name '{b}'"
+            )));
         }
         let low = b.to_ascii_lowercase();
         if !lower_seen.insert(low) {
@@ -554,8 +581,9 @@ fn compile_v1(
                 gain: t.gain.clone(),
                 pan: t.pan.clone(),
                 mute: t.mute,
-                output,
+                output: Some(output),
                 sends,
+                macros: BTreeMap::new(),
             },
         );
     }
@@ -573,8 +601,9 @@ fn compile_v1(
                 gain: b.gain.clone(),
                 pan: b.pan.clone(),
                 mute: b.mute,
-                output: NodeId::Master,
+                output: Some(NodeId::Master),
                 sends: BTreeMap::new(),
+                macros: BTreeMap::new(),
             },
         );
     }
@@ -604,6 +633,7 @@ fn compile_v1(
         tracks,
         buses,
         master,
+        macros: BTreeMap::new(),
         dag,
     })
 }
@@ -1093,13 +1123,58 @@ fn compile_v2(
         validate_entity_id(pat_id, "pattern")?;
     }
     validate_subgraphs(&p.subgraphs)?;
+    validate_fx_chains(&p.fx_chains)?;
     let (track_ids, bus_ids) = validate_unique_node_ids(
         p.tracks.keys().map(String::as_str),
         p.buses.keys().map(String::as_str),
     )?;
 
-    let mut tracks = BTreeMap::new();
+    // Expand subgraphs and fx_chains on working authoring specs BEFORE macro resolution
+    // so macros can target expanded subgraph nodes (`modular.nodes.s1__sat.drive_db`)
+    // and expanded fx_chain slots (`fx.grit__sat.drive`).
+    let mut work_tracks: BTreeMap<String, TrackSpec> = BTreeMap::new();
     for (name, t) in &p.tracks {
+        let mut wt = t.clone();
+        let mut chain_stack = Vec::new();
+        wt.fx = expand_fx_list(name, &wt.fx, &p.fx_chains, &mut chain_stack)?;
+        if let Some(m) = &wt.modular {
+            wt.modular = Some(expand_modular_subgraphs(name, m, &p.subgraphs)?);
+        }
+        if let Some(dr) = &mut wt.drum_rack {
+            for (idx, pad) in dr.pads.iter_mut().enumerate() {
+                let pad_label = match &pad.name {
+                    Some(pname) => format!("{name}.drum_rack[{pname}]"),
+                    None => format!("{name}.drum_rack[{idx}]"),
+                };
+                pad.modular = expand_modular_subgraphs(&pad_label, &pad.modular, &p.subgraphs)?;
+            }
+        }
+        work_tracks.insert(name.clone(), wt);
+    }
+
+    let mut work_buses: BTreeMap<String, BusSpec> = BTreeMap::new();
+    for (name, b) in &p.buses {
+        let mut wb = b.clone();
+        let mut chain_stack = Vec::new();
+        wb.fx = expand_fx_list(name, &wb.fx, &p.fx_chains, &mut chain_stack)?;
+        work_buses.insert(name.clone(), wb);
+    }
+
+    let mut work_master: MasterSpec = p.master.clone();
+    {
+        let mut chain_stack = Vec::new();
+        work_master.fx = expand_fx_list("master", &work_master.fx, &p.fx_chains, &mut chain_stack)?;
+    }
+
+    let (project_macros, track_macros, bus_macros) = resolve_v2_macros(
+        &p.macros,
+        &mut work_tracks,
+        &mut work_buses,
+        &mut work_master,
+    )?;
+
+    let mut tracks = BTreeMap::new();
+    for (name, t) in &work_tracks {
         t.gain.validate(-120.0, 36.0, "gain")?;
         t.pan.validate(-1.0, 1.0, "pan")?;
         let output = resolve_output_node(name, &t.output, &bus_ids, None)?;
@@ -1136,12 +1211,13 @@ fn compile_v2(
                 mute: t.mute,
                 output,
                 sends,
+                macros: track_macros.get(name).cloned().unwrap_or_default(),
             },
         );
     }
 
     let mut buses = BTreeMap::new();
-    for (name, b) in &p.buses {
+    for (name, b) in &work_buses {
         b.gain.validate(-120.0, 36.0, "gain")?;
         b.pan.validate(-1.0, 1.0, "pan")?;
         let output = resolve_output_node(name, &b.output, &bus_ids, Some(name))?;
@@ -1164,17 +1240,18 @@ fn compile_v2(
                 mute: b.mute,
                 output,
                 sends,
+                macros: bus_macros.get(name).cloned().unwrap_or_default(),
             },
         );
     }
 
-    p.master.gain.validate(-120.0, 36.0, "gain")?;
-    p.master.pan.validate(-1.0, 1.0, "pan")?;
-    if let Some(ceil) = p.master.safety_ceiling_dbtp {
+    work_master.gain.validate(-120.0, 36.0, "gain")?;
+    work_master.pan.validate(-1.0, 1.0, "pan")?;
+    if let Some(ceil) = work_master.safety_ceiling_dbtp {
         validate_finite_range(ceil, -24.0, 0.0, "master.safety_ceiling_dbtp")?;
     }
     let master_fx = lower_v2_fx_list(
-        &p.master.fx,
+        &work_master.fx,
         &NodeId::Master,
         &track_ids,
         &bus_ids,
@@ -1183,10 +1260,10 @@ fn compile_v2(
     )?;
     let master = CanonicalMaster {
         fx: master_fx,
-        gain: p.master.gain.clone(),
-        pan: p.master.pan.clone(),
-        mute: p.master.mute,
-        safety_ceiling_dbtp: p.master.safety_ceiling_dbtp,
+        gain: work_master.gain.clone(),
+        pan: work_master.pan.clone(),
+        mute: work_master.mute,
+        safety_ceiling_dbtp: work_master.safety_ceiling_dbtp,
     };
 
     let dag = build_and_validate_dag(&tracks, &buses, &master)?;
@@ -1203,6 +1280,7 @@ fn compile_v2(
         tracks,
         buses,
         master,
+        macros: project_macros,
         dag,
     })
 }
@@ -1270,9 +1348,12 @@ fn resolve_output_node(
     output: &str,
     bus_ids: &BTreeSet<String>,
     self_bus: Option<&str>,
-) -> Result<NodeId, SchemaError> {
+) -> Result<Option<NodeId>, SchemaError> {
+    if output == "none" {
+        return Ok(None);
+    }
     if output == "master" {
-        return Ok(NodeId::Master);
+        return Ok(Some(NodeId::Master));
     }
     if self_bus == Some(output) {
         return Err(SchemaError::validation(format!(
@@ -1280,7 +1361,7 @@ fn resolve_output_node(
         )));
     }
     if bus_ids.contains(output) {
-        Ok(NodeId::Bus(output.to_string()))
+        Ok(Some(NodeId::Bus(output.to_string())))
     } else {
         Err(SchemaError::validation(format!(
             "{owner}: No such output bus {output:?}"
@@ -1356,9 +1437,13 @@ fn lower_v2_source(
 
     // Audio track path
     if inst_count == 0 {
-        if t.midi.is_some() || t.notes.is_some() || t.midi_track.is_some() || !t.macros.is_empty() {
+        let has_surge_scalar = t
+            .macros
+            .values()
+            .any(|m| matches!(m, TrackMacroEntry::SurgeScalar(_)));
+        if t.midi.is_some() || t.notes.is_some() || t.midi_track.is_some() || has_surge_scalar {
             return Err(SchemaError::validation(format!(
-                "{name}: Audio track cannot contain MIDI/notes/macros without an instrument"
+                "{name}: Audio track cannot contain MIDI/notes/Surge scalar macros without an instrument"
             )));
         }
         let mut clips = Vec::new();
@@ -1476,11 +1561,15 @@ fn lower_v2_source(
         Ok(CanonicalSource::Clap { spec: cclap, notes })
     } else if let Some(patch_str) = &t.patch {
         let patch_path = resolve_asset(base_dir, patch_str)?;
-        for (k, v) in &t.macros {
-            validate_finite_range(*v, -1.0, 1.0, k)?;
+        let mut surge_macros = BTreeMap::new();
+        for (k, entry) in &t.macros {
+            if let TrackMacroEntry::SurgeScalar(v) = entry {
+                validate_finite_range(*v, -1.0, 1.0, k)?;
+                surge_macros.insert(k.clone(), *v);
+            }
         }
         if let Some(v) = validator {
-            v.validate_surge_fxp(&patch_path, &t.macros, true)
+            v.validate_surge_fxp(&patch_path, &surge_macros, true)
                 .map_err(|message| SchemaError::AssetError {
                     path: patch_path.display().to_string(),
                     message,
@@ -1492,7 +1581,7 @@ fn lower_v2_source(
                 plugin_path: None,
                 preset: CanonicalPreset::SurgeFxp {
                     path: patch_path,
-                    macros: t.macros.clone(),
+                    macros: surge_macros,
                 },
                 params: BTreeMap::new(),
             },
@@ -3261,6 +3350,52 @@ fn lower_v2_fx_list(
     base_dir: &Path,
     validator: Option<&dyn AssetValidator>,
 ) -> Result<Vec<CanonicalFx>, SchemaError> {
+    lower_v2_fx_list_inner(fx_list, owner, track_ids, bus_ids, base_dir, validator, 0)
+}
+
+const MAX_CONTAINER_DEPTH: usize = 4;
+
+fn collect_container_sidechain(
+    owner: &NodeId,
+    container_id: &str,
+    lists: &[&[CanonicalFx]],
+) -> Result<Option<CanonicalSidechain>, SchemaError> {
+    let mut found: Option<CanonicalSidechain> = None;
+    for list in lists {
+        for fx in *list {
+            if fx.bypass {
+                continue;
+            }
+            if let Some(sc) = &fx.sidechain {
+                if let Some(existing) = &found {
+                    if existing != sc {
+                        return Err(SchemaError::validation(format!(
+                            "{}: container {container_id:?} cannot mix multiple external sidechain sources ({:?}/{:?} vs {:?}/{:?}); split into separate FX slots or parallel buses",
+                            owner.display_name(),
+                            existing.source.display_name(),
+                            existing.tap,
+                            sc.source.display_name(),
+                            sc.tap
+                        )));
+                    }
+                } else {
+                    found = Some(sc.clone());
+                }
+            }
+        }
+    }
+    Ok(found)
+}
+
+fn lower_v2_fx_list_inner(
+    fx_list: &[FxSpec],
+    owner: &NodeId,
+    track_ids: &BTreeSet<String>,
+    bus_ids: &BTreeSet<String>,
+    base_dir: &Path,
+    validator: Option<&dyn AssetValidator>,
+    container_depth: usize,
+) -> Result<Vec<CanonicalFx>, SchemaError> {
     let mut out = Vec::with_capacity(fx_list.len());
     let mut seen_ids = BTreeSet::new();
 
@@ -3463,11 +3598,15 @@ fn lower_v2_fx_list(
             FxSpec::Eq {
                 id,
                 bands,
+                oversample,
                 wet,
                 bypass,
             } => {
                 if bands.is_empty() {
                     return Err(SchemaError::validation("eq.bands must not be empty"));
+                }
+                if !matches!(oversample, 1 | 2) {
+                    return Err(SchemaError::validation("eq.oversample must be 1 or 2"));
                 }
                 for b in bands {
                     b.hz.validate(10.0, 22_000.0, "eq.band.hz")?;
@@ -3484,6 +3623,84 @@ fn lower_v2_fx_list(
                     None,
                     CanonicalFxKind::Eq {
                         bands: bands.clone(),
+                        oversample: *oversample,
+                    },
+                )
+            }
+            FxSpec::DynamicEq {
+                id,
+                bands,
+                key,
+                sidechain,
+                detector,
+                lookahead_ms,
+                oversample,
+                wet,
+                bypass,
+            } => {
+                if bands.is_empty() || bands.len() > 8 {
+                    return Err(SchemaError::validation(
+                        "dynamic_eq.bands must contain 1..=8 bands",
+                    ));
+                }
+                if !matches!(oversample, 1 | 2) {
+                    return Err(SchemaError::validation(
+                        "dynamic_eq.oversample must be 1 or 2",
+                    ));
+                }
+                validate_finite_range(*lookahead_ms, 0.0, 20.0, "dynamic_eq.lookahead_ms")?;
+                for b in bands {
+                    b.hz.validate(10.0, 22_000.0, "dynamic_eq.band.hz")?;
+                    b.q.validate(0.1, 20.0, "dynamic_eq.band.q")?;
+                    b.gain_db.validate(-24.0, 24.0, "dynamic_eq.band.gain_db")?;
+                    b.threshold_db
+                        .validate(-80.0, 12.0, "dynamic_eq.band.threshold_db")?;
+                    b.range_db
+                        .validate(-24.0, 24.0, "dynamic_eq.band.range_db")?;
+                    b.ratio.validate(1.0, 20.0, "dynamic_eq.band.ratio")?;
+                    validate_finite_range(b.knee_db, 0.0, 24.0, "dynamic_eq.band.knee_db")?;
+                    b.attack_ms
+                        .validate(0.5, 500.0, "dynamic_eq.band.attack_ms")?;
+                    b.release_ms
+                        .validate(5.0, 2000.0, "dynamic_eq.band.release_ms")?;
+                    if let Some(sh) = b.sc_hz {
+                        validate_finite_range(sh, 10.0, 22_000.0, "dynamic_eq.band.sc_hz")?;
+                    }
+                    if let Some(sq) = b.sc_q {
+                        validate_finite_range(sq, 0.3, 12.0, "dynamic_eq.band.sc_q")?;
+                    }
+                }
+                let sc = match (key, sidechain) {
+                    (Some(_), Some(_)) => {
+                        return Err(SchemaError::validation(format!(
+                            "{}: `dynamic_eq` cannot specify both `key` and `sidechain`",
+                            owner.display_name()
+                        )));
+                    }
+                    (Some(k), None) => Some(resolve_v2_sidechain(
+                        owner,
+                        &SidechainSpec {
+                            source: k.clone(),
+                            tap: SidechainTap::Dry,
+                        },
+                        track_ids,
+                        bus_ids,
+                    )?),
+                    (None, Some(s)) => Some(resolve_v2_sidechain(owner, s, track_ids, bus_ids)?),
+                    (None, None) => None,
+                };
+                (
+                    "dynamic_eq",
+                    id,
+                    *bypass,
+                    1.0,
+                    wet.as_ref(),
+                    sc,
+                    CanonicalFxKind::DynamicEq {
+                        bands: bands.clone(),
+                        detector: *detector,
+                        lookahead_ms: *lookahead_ms,
+                        oversample: *oversample,
                     },
                 )
             }
@@ -4148,7 +4365,254 @@ fn lower_v2_fx_list(
                     },
                 )
             }
+            FxSpec::FxChain { name, .. } => {
+                return Err(SchemaError::validation(format!(
+                    "{}: unexpanded fx_chain {name:?}",
+                    owner.display_name()
+                )));
+            }
+            FxSpec::Parallel {
+                id,
+                dry_db,
+                branches,
+                wet,
+                bypass,
+            } => {
+                if container_depth >= MAX_CONTAINER_DEPTH {
+                    return Err(SchemaError::validation(format!(
+                        "{}: FX container nesting exceeds maximum depth ({MAX_CONTAINER_DEPTH})",
+                        owner.display_name()
+                    )));
+                }
+                if branches.is_empty() || branches.len() > 16 {
+                    return Err(SchemaError::validation(
+                        "parallel.branches must contain 1..=16 branches",
+                    ));
+                }
+                if let Some(d) = dry_db {
+                    d.validate(-120.0, 24.0, "parallel.dry_db")?;
+                }
+                let mut seen_b = BTreeSet::new();
+                let mut c_branches = Vec::with_capacity(branches.len());
+                for (b_idx, b) in branches.iter().enumerate() {
+                    let bid = match &b.id {
+                        Some(explicit) => {
+                            validate_fx_id(explicit)?;
+                            explicit.clone()
+                        }
+                        None => format!("branch_{b_idx}"),
+                    };
+                    if !seen_b.insert(bid.to_ascii_lowercase()) {
+                        return Err(SchemaError::validation(format!(
+                            "{}: duplicate parallel branch id {bid:?}",
+                            owner.display_name()
+                        )));
+                    }
+                    b.gain.validate(-120.0, 24.0, "parallel.branch.gain")?;
+                    b.pan.validate(-1.0, 1.0, "parallel.branch.pan")?;
+                    let lowered_fx = lower_v2_fx_list_inner(
+                        &b.fx,
+                        owner,
+                        track_ids,
+                        bus_ids,
+                        base_dir,
+                        validator,
+                        container_depth + 1,
+                    )?;
+                    c_branches.push(CanonicalFxBranch {
+                        id: bid,
+                        gain: b.gain.clone(),
+                        pan: b.pan.clone(),
+                        mute: b.mute,
+                        phase_invert: b.phase_invert,
+                        fx: lowered_fx,
+                    });
+                }
+                let active_slices: Vec<&[CanonicalFx]> = c_branches
+                    .iter()
+                    .filter(|b| !b.mute)
+                    .map(|b| b.fx.as_slice())
+                    .collect();
+                let cname = id.as_deref().unwrap_or("parallel");
+                let sc = if *bypass {
+                    None
+                } else {
+                    collect_container_sidechain(owner, cname, &active_slices)?
+                };
+                (
+                    "parallel",
+                    id,
+                    *bypass,
+                    1.0,
+                    wet.as_ref(),
+                    sc,
+                    CanonicalFxKind::Parallel {
+                        dry_db: dry_db.clone(),
+                        branches: c_branches,
+                    },
+                )
+            }
+            FxSpec::MultibandSplit {
+                id,
+                low_hz,
+                high_hz,
+                low,
+                mid,
+                high,
+                wet,
+                bypass,
+            } => {
+                if container_depth >= MAX_CONTAINER_DEPTH {
+                    return Err(SchemaError::validation(format!(
+                        "{}: FX container nesting exceeds maximum depth ({MAX_CONTAINER_DEPTH})",
+                        owner.display_name()
+                    )));
+                }
+                validate_finite_range(*low_hz, 20.0, 10_000.0, "multiband_split.low_hz")?;
+                validate_finite_range(
+                    *high_hz,
+                    *low_hz + 20.0,
+                    20_000.0,
+                    "multiband_split.high_hz",
+                )?;
+                let lower_band = |bname: &str,
+                                  band: &crate::spec::MultibandSplitBand|
+                 -> Result<CanonicalFxBranch, SchemaError> {
+                    band.gain
+                        .validate(-120.0, 24.0, &format!("multiband_split.{bname}.gain"))?;
+                    band.pan
+                        .validate(-1.0, 1.0, &format!("multiband_split.{bname}.pan"))?;
+                    let lowered_fx = lower_v2_fx_list_inner(
+                        &band.fx,
+                        owner,
+                        track_ids,
+                        bus_ids,
+                        base_dir,
+                        validator,
+                        container_depth + 1,
+                    )?;
+                    Ok(CanonicalFxBranch {
+                        id: bname.to_string(),
+                        gain: band.gain.clone(),
+                        pan: band.pan.clone(),
+                        mute: band.mute,
+                        phase_invert: false,
+                        fx: lowered_fx,
+                    })
+                };
+                let c_low = lower_band("low", low)?;
+                let c_mid = lower_band("mid", mid)?;
+                let c_high = lower_band("high", high)?;
+                let mut active_slices = Vec::new();
+                if !c_low.mute {
+                    active_slices.push(c_low.fx.as_slice());
+                }
+                if !c_mid.mute {
+                    active_slices.push(c_mid.fx.as_slice());
+                }
+                if !c_high.mute {
+                    active_slices.push(c_high.fx.as_slice());
+                }
+                let cname = id.as_deref().unwrap_or("multiband_split");
+                let sc = if *bypass {
+                    None
+                } else {
+                    collect_container_sidechain(owner, cname, &active_slices)?
+                };
+                let internal_wet = wet.clone().unwrap_or(Param::Scalar(1.0));
+                internal_wet.validate(0.0, 1.0, "wet")?;
+                // Outer CanonicalFx.wet MUST stay Param::Scalar(1.0) so MultibandSplitFx
+                // performs phase-matched internal LR4 wet blending (#22 1.3).
+                (
+                    "multiband_split",
+                    id,
+                    *bypass,
+                    1.0,
+                    None,
+                    sc,
+                    CanonicalFxKind::MultibandSplit {
+                        low_hz: *low_hz,
+                        high_hz: *high_hz,
+                        low: c_low,
+                        mid: c_mid,
+                        high: c_high,
+                        wet: internal_wet,
+                    },
+                )
+            }
+            FxSpec::MidSide {
+                id,
+                mid,
+                side,
+                wet,
+                bypass,
+            } => {
+                if container_depth >= MAX_CONTAINER_DEPTH {
+                    return Err(SchemaError::validation(format!(
+                        "{}: FX container nesting exceeds maximum depth ({MAX_CONTAINER_DEPTH})",
+                        owner.display_name()
+                    )));
+                }
+                mid.gain.validate(-120.0, 24.0, "mid_side.mid.gain")?;
+                side.gain.validate(-120.0, 24.0, "mid_side.side.gain")?;
+                let c_mid = CanonicalMidSideChannel {
+                    gain: mid.gain.clone(),
+                    mute: mid.mute,
+                    fx: lower_v2_fx_list_inner(
+                        &mid.fx,
+                        owner,
+                        track_ids,
+                        bus_ids,
+                        base_dir,
+                        validator,
+                        container_depth + 1,
+                    )?,
+                };
+                let c_side = CanonicalMidSideChannel {
+                    gain: side.gain.clone(),
+                    mute: side.mute,
+                    fx: lower_v2_fx_list_inner(
+                        &side.fx,
+                        owner,
+                        track_ids,
+                        bus_ids,
+                        base_dir,
+                        validator,
+                        container_depth + 1,
+                    )?,
+                };
+                let mut active_slices = Vec::new();
+                if !c_mid.mute {
+                    active_slices.push(c_mid.fx.as_slice());
+                }
+                if !c_side.mute {
+                    active_slices.push(c_side.fx.as_slice());
+                }
+                let cname = id.as_deref().unwrap_or("mid_side");
+                let sc = if *bypass {
+                    None
+                } else {
+                    collect_container_sidechain(owner, cname, &active_slices)?
+                };
+                (
+                    "mid_side",
+                    id,
+                    *bypass,
+                    1.0,
+                    wet.as_ref(),
+                    sc,
+                    CanonicalFxKind::MidSide {
+                        mid: c_mid,
+                        side: c_side,
+                    },
+                )
+            }
             FxSpec::Clap(c) => {
+                if container_depth > 0 {
+                    return Err(SchemaError::validation(
+                        "CLAP FX is not supported inside parallel/multiband_split/mid_side containers; use a parallel bus instead",
+                    ));
+                }
                 let (sc, kind) = lower_clap_fx(c, owner, track_ids, bus_ids, base_dir, validator)?;
                 return_or_push_clap(&mut out, &mut seen_ids, idx, c, sc, kind)?;
                 continue;
@@ -4336,13 +4800,15 @@ fn build_and_validate_dag(
 
     for t in tracks.values() {
         let from = NodeId::Track(t.id.clone());
-        audio_edges.push(AudioEdge {
-            from: from.clone(),
-            from_tap: TapKind::PostFader,
-            to: t.output.clone(),
-            kind: AudioEdgeKind::MainRoute,
-            send_gain: None,
-        });
+        if let Some(target) = &t.output {
+            audio_edges.push(AudioEdge {
+                from: from.clone(),
+                from_tap: TapKind::PostFader,
+                to: target.clone(),
+                kind: AudioEdgeKind::MainRoute,
+                send_gain: None,
+            });
+        }
         for send in t.sends.values() {
             audio_edges.push(AudioEdge {
                 from: from.clone(),
@@ -4366,13 +4832,15 @@ fn build_and_validate_dag(
 
     for b in buses.values() {
         let from = NodeId::Bus(b.id.clone());
-        audio_edges.push(AudioEdge {
-            from: from.clone(),
-            from_tap: TapKind::PostFader,
-            to: b.output.clone(),
-            kind: AudioEdgeKind::MainRoute,
-            send_gain: None,
-        });
+        if let Some(target) = &b.output {
+            audio_edges.push(AudioEdge {
+                from: from.clone(),
+                from_tap: TapKind::PostFader,
+                to: target.clone(),
+                kind: AudioEdgeKind::MainRoute,
+                send_gain: None,
+            });
+        }
         for send in b.sends.values() {
             audio_edges.push(AudioEdge {
                 from: from.clone(),
@@ -4478,6 +4946,1274 @@ fn build_and_validate_dag(
         audio_edges,
         sidechain_edges,
     })
+}
+
+// ---------------------------------------------------------------------------
+// Composable fx_chains Expansion & Native Macros Resolution (Phase 2)
+// ---------------------------------------------------------------------------
+
+const MAX_FX_CHAIN_DEPTH: usize = 8;
+
+fn fx_spec_type_name(fx: &FxSpec) -> &'static str {
+    match fx {
+        FxSpec::Hp { .. } => "hp",
+        FxSpec::Lp { .. } => "lp",
+        FxSpec::Bp { .. } => "bp",
+        FxSpec::Notch { .. } => "notch",
+        FxSpec::Bell { .. } => "bell",
+        FxSpec::LowShelf { .. } => "low_shelf",
+        FxSpec::HighShelf { .. } => "high_shelf",
+        FxSpec::Allpass { .. } => "allpass",
+        FxSpec::Eq { .. } => "eq",
+        FxSpec::DynamicEq { .. } => "dynamic_eq",
+        FxSpec::Sweep { .. } => "sweep",
+        FxSpec::Gain { .. } => "gain",
+        FxSpec::Width { .. } => "width",
+        FxSpec::Image { .. } => "image",
+        FxSpec::DcBlock { .. } => "dc_block",
+        FxSpec::Saturate { .. } => "saturate",
+        FxSpec::Bitcrush { .. } => "bitcrush",
+        FxSpec::Ott { .. } => "ott",
+        FxSpec::Transient { .. } => "transient",
+        FxSpec::Clipper { .. } => "clipper",
+        FxSpec::Chorus { .. } => "chorus",
+        FxSpec::Phaser { .. } => "phaser",
+        FxSpec::Diffuser { .. } => "diffuser",
+        FxSpec::MultibandDrive { .. } => "multiband_drive",
+        FxSpec::Compress { .. } => "compress",
+        FxSpec::Duck { .. } => "duck",
+        FxSpec::Limit { .. } => "limit",
+        FxSpec::Delay { .. } => "delay",
+        FxSpec::Room { .. } => "room",
+        FxSpec::FxChain { .. } => "fx_chain",
+        FxSpec::Parallel { .. } => "parallel",
+        FxSpec::MultibandSplit { .. } => "multiband_split",
+        FxSpec::MidSide { .. } => "mid_side",
+        FxSpec::Clap(_) => "clap",
+    }
+}
+
+fn fx_spec_id_mut(fx: &mut FxSpec) -> &mut Option<String> {
+    match fx {
+        FxSpec::Hp { id, .. }
+        | FxSpec::Lp { id, .. }
+        | FxSpec::Bp { id, .. }
+        | FxSpec::Notch { id, .. }
+        | FxSpec::Bell { id, .. }
+        | FxSpec::LowShelf { id, .. }
+        | FxSpec::HighShelf { id, .. }
+        | FxSpec::Allpass { id, .. }
+        | FxSpec::Eq { id, .. }
+        | FxSpec::DynamicEq { id, .. }
+        | FxSpec::Sweep { id, .. }
+        | FxSpec::Gain { id, .. }
+        | FxSpec::Width { id, .. }
+        | FxSpec::Image { id, .. }
+        | FxSpec::DcBlock { id, .. }
+        | FxSpec::Saturate { id, .. }
+        | FxSpec::Bitcrush { id, .. }
+        | FxSpec::Ott { id, .. }
+        | FxSpec::Transient { id, .. }
+        | FxSpec::Clipper { id, .. }
+        | FxSpec::Chorus { id, .. }
+        | FxSpec::Phaser { id, .. }
+        | FxSpec::Diffuser { id, .. }
+        | FxSpec::MultibandDrive { id, .. }
+        | FxSpec::Compress { id, .. }
+        | FxSpec::Duck { id, .. }
+        | FxSpec::Limit { id, .. }
+        | FxSpec::Delay { id, .. }
+        | FxSpec::Room { id, .. }
+        | FxSpec::FxChain { id, .. }
+        | FxSpec::Parallel { id, .. }
+        | FxSpec::MultibandSplit { id, .. }
+        | FxSpec::MidSide { id, .. } => id,
+        FxSpec::Clap(c) => &mut c.id,
+    }
+}
+
+fn set_fx_spec_bypass(fx: &mut FxSpec, val: bool) {
+    match fx {
+        FxSpec::Hp { bypass, .. }
+        | FxSpec::Lp { bypass, .. }
+        | FxSpec::Bp { bypass, .. }
+        | FxSpec::Notch { bypass, .. }
+        | FxSpec::Bell { bypass, .. }
+        | FxSpec::LowShelf { bypass, .. }
+        | FxSpec::HighShelf { bypass, .. }
+        | FxSpec::Allpass { bypass, .. }
+        | FxSpec::Eq { bypass, .. }
+        | FxSpec::DynamicEq { bypass, .. }
+        | FxSpec::Sweep { bypass, .. }
+        | FxSpec::Gain { bypass, .. }
+        | FxSpec::Width { bypass, .. }
+        | FxSpec::Image { bypass, .. }
+        | FxSpec::DcBlock { bypass, .. }
+        | FxSpec::Saturate { bypass, .. }
+        | FxSpec::Bitcrush { bypass, .. }
+        | FxSpec::Ott { bypass, .. }
+        | FxSpec::Transient { bypass, .. }
+        | FxSpec::Clipper { bypass, .. }
+        | FxSpec::Chorus { bypass, .. }
+        | FxSpec::Phaser { bypass, .. }
+        | FxSpec::Diffuser { bypass, .. }
+        | FxSpec::MultibandDrive { bypass, .. }
+        | FxSpec::Compress { bypass, .. }
+        | FxSpec::Duck { bypass, .. }
+        | FxSpec::Limit { bypass, .. }
+        | FxSpec::Delay { bypass, .. }
+        | FxSpec::Room { bypass, .. }
+        | FxSpec::FxChain { bypass, .. }
+        | FxSpec::Parallel { bypass, .. }
+        | FxSpec::MultibandSplit { bypass, .. }
+        | FxSpec::MidSide { bypass, .. } => *bypass = val,
+        FxSpec::Clap(c) => c.bypass = val,
+    }
+}
+
+fn collect_fx_chain_refs(fx_list: &[FxSpec], out: &mut Vec<String>) {
+    for fx in fx_list {
+        match fx {
+            FxSpec::FxChain { name, .. } => out.push(name.clone()),
+            FxSpec::Parallel { branches, .. } => {
+                for b in branches {
+                    collect_fx_chain_refs(&b.fx, out);
+                }
+            }
+            FxSpec::MultibandSplit { low, mid, high, .. } => {
+                collect_fx_chain_refs(&low.fx, out);
+                collect_fx_chain_refs(&mid.fx, out);
+                collect_fx_chain_refs(&high.fx, out);
+            }
+            FxSpec::MidSide { mid, side, .. } => {
+                collect_fx_chain_refs(&mid.fx, out);
+                collect_fx_chain_refs(&side.fx, out);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn validate_fx_chains(fx_chains: &BTreeMap<String, FxChainSpec>) -> Result<(), SchemaError> {
+    let mut deps_map: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (chain_id, chain) in fx_chains {
+        validate_entity_id(chain_id, "fx_chain")?;
+        if chain.fx.is_empty() {
+            return Err(SchemaError::validation(format!(
+                "fx_chain {chain_id:?}: fx list must not be empty"
+            )));
+        }
+        for (pname, targets) in &chain.params {
+            validate_entity_id(pname, "fx_chain param")?;
+            match targets {
+                ParamTargets::Single(t) if t.trim().is_empty() => {
+                    return Err(SchemaError::validation(format!(
+                        "fx_chain {chain_id:?}: param {pname:?} target path must not be empty"
+                    )));
+                }
+                ParamTargets::Multiple(list)
+                    if list.is_empty() || list.iter().any(|t| t.trim().is_empty()) =>
+                {
+                    return Err(SchemaError::validation(format!(
+                        "fx_chain {chain_id:?}: param {pname:?} targets must be non-empty"
+                    )));
+                }
+                _ => {}
+            }
+        }
+        let mut refs = Vec::new();
+        collect_fx_chain_refs(&chain.fx, &mut refs);
+        for r in &refs {
+            if !fx_chains.contains_key(r) {
+                return Err(SchemaError::validation(format!(
+                    "fx_chain {chain_id:?}: references unknown fx_chain {r:?}"
+                )));
+            }
+        }
+        deps_map.insert(chain_id.clone(), refs);
+    }
+    check_string_dag_acyclic(&deps_map)
+}
+
+fn resolve_fx_array_index(arr: &[serde_json::Value], seg: &str) -> Option<(usize, String)> {
+    if let Ok(idx) = seg.parse::<usize>()
+        && let Some(item) = arr.get(idx)
+    {
+        let resolved = item
+            .get("id")
+            .and_then(|v| v.as_str())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| {
+                let ty = item.get("type").and_then(|v| v.as_str()).unwrap_or("fx");
+                format!("{ty}_{idx}")
+            });
+        return Some((idx, resolved));
+    }
+    for (i, item) in arr.iter().enumerate() {
+        let explicit = item.get("id").and_then(|v| v.as_str());
+        let ty = item.get("type").and_then(|v| v.as_str()).unwrap_or("fx");
+        let default_id = format!("{ty}_{i}");
+        if explicit == Some(seg) || (explicit.is_none() && default_id == seg) {
+            return Some((i, seg.to_owned()));
+        }
+    }
+    None
+}
+
+fn resolve_branch_array_index(arr: &[serde_json::Value], seg: &str) -> Option<(usize, String)> {
+    if let Ok(idx) = seg.parse::<usize>()
+        && let Some(item) = arr.get(idx)
+    {
+        let resolved = item
+            .get("id")
+            .and_then(|v| v.as_str())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| format!("branch_{idx}"));
+        return Some((idx, resolved));
+    }
+    for (i, item) in arr.iter().enumerate() {
+        let explicit = item.get("id").and_then(|v| v.as_str());
+        let default_id = format!("branch_{i}");
+        if explicit == Some(seg) || (explicit.is_none() && default_id == seg) {
+            return Some((i, seg.to_owned()));
+        }
+    }
+    None
+}
+
+fn resolve_pad_array_index(arr: &[serde_json::Value], seg: &str) -> Option<(usize, String)> {
+    if let Ok(idx) = seg.parse::<usize>()
+        && idx < arr.len()
+    {
+        return Some((idx, idx.to_string()));
+    }
+    for (i, item) in arr.iter().enumerate() {
+        if item.get("name").and_then(|v| v.as_str()) == Some(seg) {
+            return Some((i, i.to_string()));
+        }
+    }
+    None
+}
+
+/// Splices a `serde_json::Value` into a dot-separated path on either a Track/Bus/Master JSON
+/// object or an FX-array root (`fx_array_root = true`), returning the canonicalized path string
+/// for `MACRO_TARGET_CONFLICT` detection.
+fn splice_json_path(
+    root: &mut serde_json::Value,
+    path: &str,
+    replacement: serde_json::Value,
+    fx_array_root: bool,
+    context: &str,
+) -> Result<String, SchemaError> {
+    let segs: Vec<&str> = path.split('.').collect();
+    if segs.is_empty() || segs.iter().any(|s| s.is_empty()) {
+        return Err(SchemaError::validation(format!(
+            "{context}: invalid target path {path:?}"
+        )));
+    }
+
+    let mut cur = root;
+    let mut canon_parts: Vec<String> = Vec::with_capacity(segs.len() + 1);
+    let mut start_idx = 0usize;
+
+    if fx_array_root {
+        let arr = cur.as_array_mut().ok_or_else(|| {
+            SchemaError::validation(format!("{context}: expected FX array for {path:?}"))
+        })?;
+        let (idx, resolved) = resolve_fx_array_index(arr, segs[0]).ok_or_else(|| {
+            SchemaError::validation(format!(
+                "{context}: target {path:?} references unknown FX slot {:?}",
+                segs[0]
+            ))
+        })?;
+        if segs.len() < 2 {
+            return Err(SchemaError::validation(format!(
+                "{context}: target {path:?} must specify a field inside FX slot {resolved:?}"
+            )));
+        }
+        cur = &mut arr[idx];
+        canon_parts.push(resolved);
+        start_idx = 1;
+    }
+
+    let mut i = start_idx;
+    while i < segs.len() {
+        let seg = segs[i];
+        let is_last = i + 1 == segs.len();
+
+        // Special-case `sends.<bus>` and `sends.<bus>.gain`
+        if !fx_array_root && i == 0 && seg == "sends" {
+            let sends_obj = cur
+                .get_mut("sends")
+                .and_then(serde_json::Value::as_object_mut)
+                .ok_or_else(|| {
+                    SchemaError::validation(format!("{context}: target {path:?} has no `sends`"))
+                })?;
+            let bus_name = *segs.get(1).ok_or_else(|| {
+                SchemaError::validation(format!("{context}: target {path:?} missing send bus name"))
+            })?;
+            let entry = sends_obj.get_mut(bus_name).ok_or_else(|| {
+                SchemaError::validation(format!(
+                    "{context}: target {path:?} references unknown send bus {bus_name:?}"
+                ))
+            })?;
+            let valid_tail = segs.len() == 2 || (segs.len() == 3 && segs[2] == "gain");
+            if !valid_tail {
+                return Err(SchemaError::validation(format!(
+                    "{context}: unsupported send target {path:?} (expected `sends.<bus>` or `sends.<bus>.gain`)"
+                )));
+            }
+            if let Some(detail) = entry.as_object_mut()
+                && detail.contains_key("gain")
+            {
+                detail.insert("gain".to_string(), replacement);
+            } else {
+                *entry = replacement;
+            }
+            return Ok(format!("sends.{bus_name}.gain"));
+        }
+
+        // Special-case `clap.params.<param_name>` (param names may contain spaces or dots)
+        if !fx_array_root && i == 0 && seg == "clap" && segs.get(1) == Some(&"params") {
+            if segs.len() < 3 {
+                return Err(SchemaError::validation(format!(
+                    "{context}: target {path:?} missing CLAP parameter name"
+                )));
+            }
+            let param_key = segs[2..].join(".");
+            let clap_obj = cur
+                .get_mut("clap")
+                .and_then(serde_json::Value::as_object_mut)
+                .ok_or_else(|| {
+                    SchemaError::validation(format!(
+                        "{context}: target {path:?} requires a `clap` instrument"
+                    ))
+                })?;
+            let params_val = clap_obj
+                .entry("params")
+                .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
+            let params_obj = params_val.as_object_mut().ok_or_else(|| {
+                SchemaError::validation(format!("{context}: clap.params is not an object"))
+            })?;
+            params_obj.insert(param_key.clone(), replacement);
+            return Ok(format!("clap.params.{param_key}"));
+        }
+
+        // Special-case `fx.<slot_id_or_idx>`
+        if seg == "fx" && !is_last {
+            let arr = cur
+                .get_mut("fx")
+                .and_then(serde_json::Value::as_array_mut)
+                .ok_or_else(|| {
+                    SchemaError::validation(format!("{context}: target {path:?} has no `fx` list"))
+                })?;
+            let next_seg = segs[i + 1];
+            let (idx, resolved) = resolve_fx_array_index(arr, next_seg).ok_or_else(|| {
+                SchemaError::validation(format!(
+                    "{context}: target {path:?} references unknown FX slot {next_seg:?}"
+                ))
+            })?;
+            if i + 2 >= segs.len() {
+                return Err(SchemaError::validation(format!(
+                    "{context}: target {path:?} must specify a field on FX slot {resolved:?}"
+                )));
+            }
+            cur = &mut arr[idx];
+            canon_parts.push("fx".to_string());
+            canon_parts.push(resolved);
+            i += 2;
+            continue;
+        }
+
+        // Special-case `branches.<branch_id_or_idx>` inside `parallel`
+        if seg == "branches" && !is_last {
+            let arr = cur
+                .get_mut("branches")
+                .and_then(serde_json::Value::as_array_mut)
+                .ok_or_else(|| {
+                    SchemaError::validation(format!(
+                        "{context}: target {path:?} has no `branches` list"
+                    ))
+                })?;
+            let next_seg = segs[i + 1];
+            let (idx, resolved) = resolve_branch_array_index(arr, next_seg).ok_or_else(|| {
+                SchemaError::validation(format!(
+                    "{context}: target {path:?} references unknown branch {next_seg:?}"
+                ))
+            })?;
+            if i + 2 >= segs.len() {
+                return Err(SchemaError::validation(format!(
+                    "{context}: target {path:?} must specify a field on branch {resolved:?}"
+                )));
+            }
+            cur = &mut arr[idx];
+            canon_parts.push("branches".to_string());
+            canon_parts.push(resolved);
+            i += 2;
+            continue;
+        }
+
+        // Special-case `pads.<pad_name_or_idx>` inside `drum_rack`
+        if seg == "pads" && !is_last {
+            let arr = cur
+                .get_mut("pads")
+                .and_then(serde_json::Value::as_array_mut)
+                .ok_or_else(|| {
+                    SchemaError::validation(format!(
+                        "{context}: target {path:?} has no `pads` list"
+                    ))
+                })?;
+            let next_seg = segs[i + 1];
+            let (idx, resolved) = resolve_pad_array_index(arr, next_seg).ok_or_else(|| {
+                SchemaError::validation(format!(
+                    "{context}: target {path:?} references unknown drum_rack pad {next_seg:?}"
+                ))
+            })?;
+            if i + 2 >= segs.len() {
+                return Err(SchemaError::validation(format!(
+                    "{context}: target {path:?} must specify a field on pad {next_seg:?}"
+                )));
+            }
+            cur = &mut arr[idx];
+            canon_parts.push("pads".to_string());
+            canon_parts.push(resolved);
+            i += 2;
+            continue;
+        }
+
+        // Special-case CLAP FX `params.<key>` inside an FX slot
+        if seg == "params"
+            && !is_last
+            && cur.get("type").and_then(serde_json::Value::as_str) == Some("clap")
+        {
+            let param_key = segs[i + 1..].join(".");
+            let obj = cur.as_object_mut().ok_or_else(|| {
+                SchemaError::validation(format!("{context}: expected object at {path:?}"))
+            })?;
+            let params_val = obj
+                .entry("params")
+                .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
+            let params_obj = params_val.as_object_mut().ok_or_else(|| {
+                SchemaError::validation(format!("{context}: clap FX params is not an object"))
+            })?;
+            params_obj.insert(param_key.clone(), replacement);
+            canon_parts.push("params".to_string());
+            canon_parts.push(param_key);
+            return Ok(canon_parts.join("."));
+        }
+
+        if is_last {
+            match cur {
+                serde_json::Value::Object(map) => {
+                    map.insert(seg.to_string(), replacement);
+                    canon_parts.push(seg.to_string());
+                    return Ok(canon_parts.join("."));
+                }
+                serde_json::Value::Array(arr) => {
+                    let idx: usize = seg.parse().map_err(|_| {
+                        SchemaError::validation(format!(
+                            "{context}: expected array index at segment {seg:?} of {path:?}"
+                        ))
+                    })?;
+                    let slot = arr.get_mut(idx).ok_or_else(|| {
+                        SchemaError::validation(format!(
+                            "{context}: array index {idx} out of bounds in {path:?}"
+                        ))
+                    })?;
+                    *slot = replacement;
+                    canon_parts.push(idx.to_string());
+                    return Ok(canon_parts.join("."));
+                }
+                _ => {
+                    return Err(SchemaError::validation(format!(
+                        "{context}: cannot index into scalar at segment {seg:?} of {path:?}"
+                    )));
+                }
+            }
+        } else {
+            match cur {
+                serde_json::Value::Object(map) => {
+                    cur = map.get_mut(seg).ok_or_else(|| {
+                        SchemaError::validation(format!(
+                            "{context}: missing field {seg:?} in target {path:?}"
+                        ))
+                    })?;
+                    canon_parts.push(seg.to_string());
+                }
+                serde_json::Value::Array(arr) => {
+                    let idx: usize = seg.parse().map_err(|_| {
+                        SchemaError::validation(format!(
+                            "{context}: expected array index at segment {seg:?} of {path:?}"
+                        ))
+                    })?;
+                    cur = arr.get_mut(idx).ok_or_else(|| {
+                        SchemaError::validation(format!(
+                            "{context}: array index {idx} out of bounds in {path:?}"
+                        ))
+                    })?;
+                    canon_parts.push(idx.to_string());
+                }
+                _ => {
+                    return Err(SchemaError::validation(format!(
+                        "{context}: cannot traverse scalar at segment {seg:?} of {path:?}"
+                    )));
+                }
+            }
+            i += 1;
+        }
+    }
+
+    Err(SchemaError::validation(format!(
+        "{context}: failed to resolve target path {path:?}"
+    )))
+}
+
+fn expand_fx_list(
+    owner: &str,
+    fx_list: &[FxSpec],
+    fx_chains: &BTreeMap<String, FxChainSpec>,
+    stack: &mut Vec<String>,
+) -> Result<Vec<FxSpec>, SchemaError> {
+    if stack.len() > MAX_FX_CHAIN_DEPTH {
+        return Err(SchemaError::validation(format!(
+            "{owner}: fx_chain nesting exceeds maximum depth ({MAX_FX_CHAIN_DEPTH})"
+        )));
+    }
+
+    let mut out = Vec::with_capacity(fx_list.len());
+    for (idx, fx) in fx_list.iter().enumerate() {
+        match fx {
+            FxSpec::FxChain {
+                id,
+                name,
+                params,
+                wet,
+                bypass,
+            } => {
+                let chain = fx_chains.get(name).ok_or_else(|| {
+                    SchemaError::validation(format!(
+                        "{owner}: fx slot {idx} references unknown fx_chain {name:?}"
+                    ))
+                })?;
+                if let Some(pos) = stack.iter().position(|s| s == name) {
+                    let mut path = stack[pos..].to_vec();
+                    path.push(name.clone());
+                    return Err(SchemaError::CycleDetected { path });
+                }
+                let inst_id = match id {
+                    Some(explicit) => {
+                        validate_fx_id(explicit)?;
+                        explicit.clone()
+                    }
+                    None => format!("fx_chain_{idx}"),
+                };
+                if let Some(w) = wet {
+                    w.validate(0.0, 1.0, "fx_chain.wet")?;
+                }
+                for key in params.keys() {
+                    if !chain.params.contains_key(key) {
+                        return Err(SchemaError::validation(format!(
+                            "{owner}: fx_chain {name:?} ({inst_id:?}) received unknown param {key:?}"
+                        )));
+                    }
+                }
+
+                let mut inner_fx = chain.fx.clone();
+                if !params.is_empty() {
+                    let mut json_arr = serde_json::to_value(&inner_fx).map_err(|e| {
+                        SchemaError::validation(format!(
+                            "{owner}: failed to serialize fx_chain {name:?}: {e}"
+                        ))
+                    })?;
+                    for (param_name, override_val) in params {
+                        let targets = &chain.params[param_name];
+                        let ctx = format!("{owner}: fx_chain {name:?} param {param_name:?}");
+                        match targets {
+                            ParamTargets::Single(t) => {
+                                splice_json_path(
+                                    &mut json_arr,
+                                    t,
+                                    override_val.clone(),
+                                    true,
+                                    &ctx,
+                                )?;
+                            }
+                            ParamTargets::Multiple(list) => {
+                                for t in list {
+                                    splice_json_path(
+                                        &mut json_arr,
+                                        t,
+                                        override_val.clone(),
+                                        true,
+                                        &ctx,
+                                    )?;
+                                }
+                            }
+                        }
+                    }
+                    inner_fx = serde_json::from_value(json_arr).map_err(|e| {
+                        SchemaError::validation(format!(
+                            "{owner}: invalid parameter override in fx_chain {name:?}: {e}"
+                        ))
+                    })?;
+                }
+
+                stack.push(name.clone());
+                let mut expanded_inner = expand_fx_list(owner, &inner_fx, fx_chains, stack)?;
+                stack.pop();
+
+                for (inner_idx, slot) in expanded_inner.iter_mut().enumerate() {
+                    let ty = fx_spec_type_name(slot);
+                    let slot_id = fx_spec_id_mut(slot);
+                    let inner_id = slot_id
+                        .clone()
+                        .unwrap_or_else(|| format!("{ty}_{inner_idx}"));
+                    *slot_id = Some(format!("{inst_id}__{inner_id}"));
+                    if *bypass {
+                        set_fx_spec_bypass(slot, true);
+                    }
+                }
+
+                let is_full_wet = wet.as_ref().is_none_or(|w| w.is_constant_approx(1.0, 1e-9));
+                if *bypass || is_full_wet {
+                    out.extend(expanded_inner);
+                } else {
+                    out.push(FxSpec::Parallel {
+                        id: Some(inst_id),
+                        dry_db: None,
+                        branches: vec![FxBranchSpec {
+                            id: Some("chain".to_string()),
+                            gain: Param::Scalar(0.0),
+                            pan: Param::Scalar(0.0),
+                            mute: false,
+                            phase_invert: false,
+                            fx: expanded_inner,
+                        }],
+                        wet: wet.clone(),
+                        bypass: false,
+                    });
+                }
+            }
+            FxSpec::Parallel {
+                id,
+                dry_db,
+                branches,
+                wet,
+                bypass,
+            } => {
+                let mut new_branches = Vec::with_capacity(branches.len());
+                for b in branches {
+                    let mut nb = b.clone();
+                    nb.fx = expand_fx_list(owner, &b.fx, fx_chains, stack)?;
+                    new_branches.push(nb);
+                }
+                out.push(FxSpec::Parallel {
+                    id: id.clone(),
+                    dry_db: dry_db.clone(),
+                    branches: new_branches,
+                    wet: wet.clone(),
+                    bypass: *bypass,
+                });
+            }
+            FxSpec::MultibandSplit {
+                id,
+                low_hz,
+                high_hz,
+                low,
+                mid,
+                high,
+                wet,
+                bypass,
+            } => {
+                let mut n_low = low.clone();
+                let mut n_mid = mid.clone();
+                let mut n_high = high.clone();
+                n_low.fx = expand_fx_list(owner, &low.fx, fx_chains, stack)?;
+                n_mid.fx = expand_fx_list(owner, &mid.fx, fx_chains, stack)?;
+                n_high.fx = expand_fx_list(owner, &high.fx, fx_chains, stack)?;
+                out.push(FxSpec::MultibandSplit {
+                    id: id.clone(),
+                    low_hz: *low_hz,
+                    high_hz: *high_hz,
+                    low: n_low,
+                    mid: n_mid,
+                    high: n_high,
+                    wet: wet.clone(),
+                    bypass: *bypass,
+                });
+            }
+            FxSpec::MidSide {
+                id,
+                mid,
+                side,
+                wet,
+                bypass,
+            } => {
+                let mut n_mid = mid.clone();
+                let mut n_side = side.clone();
+                n_mid.fx = expand_fx_list(owner, &mid.fx, fx_chains, stack)?;
+                n_side.fx = expand_fx_list(owner, &side.fx, fx_chains, stack)?;
+                out.push(FxSpec::MidSide {
+                    id: id.clone(),
+                    mid: n_mid,
+                    side: n_side,
+                    wet: wet.clone(),
+                    bypass: *bypass,
+                });
+            }
+            other => out.push(other.clone()),
+        }
+    }
+    Ok(out)
+}
+
+fn validate_macro_spec(owner: &str, macro_name: &str, spec: &MacroSpec) -> Result<(), SchemaError> {
+    validate_entity_id(macro_name, "macro")?;
+    spec.value
+        .validate(0.0, 1.0, &format!("{owner}.macros.{macro_name}.value"))?;
+    if spec.bindings.is_empty() || spec.bindings.len() > 32 {
+        return Err(SchemaError::validation(format!(
+            "{owner}.macros.{macro_name}: bindings must contain 1..=32 entries"
+        )));
+    }
+    for (idx, b) in spec.bindings.iter().enumerate() {
+        if b.target.trim().is_empty() {
+            return Err(SchemaError::validation(format!(
+                "{owner}.macros.{macro_name}.bindings[{idx}]: target must not be empty"
+            )));
+        }
+        if !b.min.is_finite() || !b.max.is_finite() {
+            return Err(SchemaError::validation(format!(
+                "{owner}.macros.{macro_name}.bindings[{idx}]: min and max must be finite"
+            )));
+        }
+        if let Some(k) = b.tension {
+            validate_finite_range(k, 0.25, 16.0, "macro.binding.tension")?;
+        }
+    }
+    Ok(())
+}
+
+fn macro_curve_to_kind(c: MacroCurve) -> CurveKind {
+    match c {
+        MacroCurve::Linear => CurveKind::Linear,
+        MacroCurve::Exp => CurveKind::Exp,
+        MacroCurve::Log => CurveKind::Log,
+        MacroCurve::SCurve => CurveKind::SCurve,
+    }
+}
+
+fn map_macro_breakpoints(pts: &[Breakpoint], b: &MacroBindingSpec) -> Param {
+    let kind = macro_curve_to_kind(b.curve);
+    let map_u = |u: f64| interpolate_segment(b.min, b.max, u.clamp(0.0, 1.0), kind, b.tension);
+
+    if pts.len() <= 1 {
+        let mapped = pts
+            .iter()
+            .map(|p| Breakpoint {
+                beat: p.beat,
+                value: map_u(p.value),
+                curve: p.curve,
+                tension: p.tension,
+            })
+            .collect();
+        return Param::Curve(AutomationCurve {
+            points: mapped,
+            lfo: None,
+        });
+    }
+
+    if b.curve == MacroCurve::Linear {
+        let mapped = pts
+            .iter()
+            .map(|p| Breakpoint {
+                beat: p.beat,
+                value: map_u(p.value),
+                curve: p.curve,
+                tension: p.tension,
+            })
+            .collect();
+        return Param::Curve(AutomationCurve {
+            points: mapped,
+            lfo: None,
+        });
+    }
+
+    let mut out = Vec::new();
+    for win in pts.windows(2) {
+        let p0 = &win[0];
+        let p1 = &win[1];
+        if p0.curve == CurveKind::Step {
+            out.push(Breakpoint {
+                beat: p0.beat,
+                value: map_u(p0.value),
+                curve: CurveKind::Step,
+                tension: None,
+            });
+        } else if p0.curve == CurveKind::Linear
+            && (p0.value - 0.0).abs() < 1e-12
+            && (p1.value - 1.0).abs() < 1e-12
+        {
+            out.push(Breakpoint {
+                beat: p0.beat,
+                value: map_u(p0.value),
+                curve: kind,
+                tension: b.tension,
+            });
+        } else {
+            const SUBSTEPS: usize = 16;
+            for step in 0..SUBSTEPS {
+                let s = (step as f64) / (SUBSTEPS as f64);
+                let beat = p0.beat + (p1.beat - p0.beat) * s;
+                let u = interpolate_segment(p0.value, p1.value, s, p0.curve, p0.tension);
+                out.push(Breakpoint {
+                    beat,
+                    value: map_u(u),
+                    curve: CurveKind::Linear,
+                    tension: None,
+                });
+            }
+        }
+    }
+    let last = pts.last().unwrap();
+    out.push(Breakpoint {
+        beat: last.beat,
+        value: map_u(last.value),
+        curve: last.curve,
+        tension: last.tension,
+    });
+    Param::Curve(AutomationCurve {
+        points: out,
+        lfo: None,
+    })
+}
+
+fn map_macro_lfo(
+    lfo: &crate::param::LfoSpec,
+    b: &MacroBindingSpec,
+    is_curve_additive: bool,
+    context: &str,
+) -> Result<crate::param::LfoSpec, SchemaError> {
+    if b.curve != MacroCurve::Linear {
+        return Err(SchemaError::validation(format!(
+            "{context}: non-linear macro curve {:?} is not supported on LFO-modulated macro value; use `curve: \"linear\"`",
+            b.curve
+        )));
+    }
+    let span = b.max - b.min;
+    let inverted = span < 0.0;
+    if inverted && lfo.shape == LfoShape::SampleAndHold {
+        return Err(SchemaError::validation(format!(
+            "{context}: inverted macro (min > max) is not supported on `sample_and_hold` LFO macro value"
+        )));
+    }
+    let mut mapped = lfo.clone();
+    mapped.depth = lfo.depth * span.abs();
+    mapped.center = if is_curve_additive {
+        span * lfo.center
+    } else {
+        b.min + span * lfo.center
+    };
+    if inverted {
+        match mapped.shape {
+            LfoShape::Sine | LfoShape::Triangle | LfoShape::Square => mapped.phase += 0.5,
+            LfoShape::SawUp => mapped.shape = LfoShape::SawDown,
+            LfoShape::SawDown => mapped.shape = LfoShape::SawUp,
+            LfoShape::SampleAndHold => unreachable!(),
+        }
+    }
+    if let Some([lo, hi]) = lfo.clamp {
+        let a = b.min + span * lo;
+        let c = b.min + span * hi;
+        mapped.clamp = Some([a.min(c), a.max(c)]);
+    }
+    Ok(mapped)
+}
+
+fn map_macro_param(
+    value: &Param,
+    b: &MacroBindingSpec,
+    context: &str,
+) -> Result<Param, SchemaError> {
+    let kind = macro_curve_to_kind(b.curve);
+    match value {
+        Param::Scalar(u) => Ok(Param::Scalar(interpolate_segment(
+            b.min,
+            b.max,
+            u.clamp(0.0, 1.0),
+            kind,
+            b.tension,
+        ))),
+        Param::LegacyPoints(pts) => {
+            let bps: Vec<Breakpoint> = pts
+                .iter()
+                .map(|&[beat, val]| Breakpoint {
+                    beat,
+                    value: val,
+                    curve: CurveKind::Linear,
+                    tension: None,
+                })
+                .collect();
+            Ok(map_macro_breakpoints(&bps, b))
+        }
+        Param::Curve(c) => match &c.lfo {
+            None => Ok(map_macro_breakpoints(&c.points, b)),
+            Some(lfo) => {
+                let mapped_lfo = map_macro_lfo(lfo, b, true, context)?;
+                let span = b.max - b.min;
+                let points = c
+                    .points
+                    .iter()
+                    .map(|p| Breakpoint {
+                        beat: p.beat,
+                        value: b.min + span * p.value.clamp(0.0, 1.0),
+                        curve: p.curve,
+                        tension: p.tension,
+                    })
+                    .collect();
+                Ok(Param::Curve(AutomationCurve {
+                    points,
+                    lfo: Some(mapped_lfo),
+                }))
+            }
+        },
+        Param::LfoOnly(spec) => {
+            let mapped_lfo = map_macro_lfo(&spec.lfo, b, false, context)?;
+            Ok(Param::LfoOnly(LfoOnlySpec { lfo: mapped_lfo }))
+        }
+    }
+}
+
+type ResolvedMacroMaps = (
+    BTreeMap<String, CanonicalMacro>,
+    BTreeMap<String, BTreeMap<String, CanonicalMacro>>,
+    BTreeMap<String, BTreeMap<String, CanonicalMacro>>,
+);
+
+fn resolve_v2_macros(
+    project_macros_in: &BTreeMap<String, MacroSpec>,
+    work_tracks: &mut BTreeMap<String, TrackSpec>,
+    work_buses: &mut BTreeMap<String, BusSpec>,
+    work_master: &mut MasterSpec,
+) -> Result<ResolvedMacroMaps, SchemaError> {
+    let mut track_native: BTreeMap<String, BTreeMap<String, MacroSpec>> = BTreeMap::new();
+    let mut bus_native: BTreeMap<String, BTreeMap<String, MacroSpec>> = BTreeMap::new();
+
+    for (mname, spec) in project_macros_in {
+        validate_macro_spec("project", mname, spec)?;
+    }
+
+    for (tname, t) in work_tracks.iter() {
+        let mut tmap = BTreeMap::new();
+        for (mname, entry) in &t.macros {
+            match entry {
+                TrackMacroEntry::SurgeScalar(_) => {
+                    if t.patch.is_none() {
+                        return Err(SchemaError::validation(format!(
+                            "{tname}: scalar macro {mname:?} requires legacy `patch`; use `{{\"value\": ..., \"bindings\": [...]}}` for native macros"
+                        )));
+                    }
+                }
+                TrackMacroEntry::Native(spec) => {
+                    validate_macro_spec(tname, mname, spec)?;
+                    tmap.insert(mname.clone(), spec.clone());
+                }
+            }
+        }
+        if !tmap.is_empty() {
+            track_native.insert(tname.clone(), tmap);
+        }
+    }
+
+    for (bname, b) in work_buses.iter() {
+        let mut bmap = BTreeMap::new();
+        for (mname, spec) in &b.macros {
+            validate_macro_spec(bname, mname, spec)?;
+            bmap.insert(mname.clone(), spec.clone());
+        }
+        if !bmap.is_empty() {
+            bus_native.insert(bname.clone(), bmap);
+        }
+    }
+
+    if project_macros_in.is_empty() && track_native.is_empty() && bus_native.is_empty() {
+        return Ok((BTreeMap::new(), BTreeMap::new(), BTreeMap::new()));
+    }
+
+    let mut written_targets: BTreeSet<String> = BTreeSet::new();
+    let mut record_write = |canon_path: String, ctx: &str| -> Result<(), SchemaError> {
+        if !written_targets.insert(canon_path.clone()) {
+            return Err(SchemaError::validation(format!(
+                "MACRO_TARGET_CONFLICT: multiple macro bindings target {canon_path:?} ({ctx})"
+            )));
+        }
+        Ok(())
+    };
+
+    // Pass 1: Resolve 1-level project macro bindings targeting `tracks.<t>.macros.<m>.value`
+    // or `buses.<b>.macros.<m>.value` first.
+    let mut remaining_project_bindings: Vec<(String, Param, MacroBindingSpec)> = Vec::new();
+    for (mname, spec) in project_macros_in {
+        for b in &spec.bindings {
+            let parts: Vec<&str> = b.target.split('.').collect();
+            if parts.len() == 5
+                && parts[0] == "tracks"
+                && parts[2] == "macros"
+                && parts[4] == "value"
+            {
+                let tid = parts[1];
+                let tm = parts[3];
+                let ctx = format!("project.macros.{mname} -> {}", b.target);
+                let target_spec = track_native
+                    .get_mut(tid)
+                    .and_then(|m| m.get_mut(tm))
+                    .ok_or_else(|| {
+                        SchemaError::validation(format!(
+                            "{ctx}: unknown track native macro tracks.{tid}.macros.{tm}"
+                        ))
+                    })?;
+                record_write(format!("tracks.{tid}.macros.{tm}.value"), &ctx)?;
+                let mapped = map_macro_param(&spec.value, b, &ctx)?;
+                mapped.validate(0.0, 1.0, &ctx)?;
+                target_spec.value = mapped;
+            } else if parts.len() == 5
+                && parts[0] == "buses"
+                && parts[2] == "macros"
+                && parts[4] == "value"
+            {
+                let bid = parts[1];
+                let bm = parts[3];
+                let ctx = format!("project.macros.{mname} -> {}", b.target);
+                let target_spec = bus_native
+                    .get_mut(bid)
+                    .and_then(|m| m.get_mut(bm))
+                    .ok_or_else(|| {
+                        SchemaError::validation(format!(
+                            "{ctx}: unknown bus native macro buses.{bid}.macros.{bm}"
+                        ))
+                    })?;
+                record_write(format!("buses.{bid}.macros.{bm}.value"), &ctx)?;
+                let mapped = map_macro_param(&spec.value, b, &ctx)?;
+                mapped.validate(0.0, 1.0, &ctx)?;
+                target_spec.value = mapped;
+            } else {
+                remaining_project_bindings.push((mname.clone(), spec.value.clone(), b.clone()));
+            }
+        }
+    }
+
+    // Serialize working targets lazily into JSON values for uniform path splicing
+    let mut track_json: BTreeMap<String, serde_json::Value> = BTreeMap::new();
+    let mut bus_json: BTreeMap<String, serde_json::Value> = BTreeMap::new();
+    let mut master_json: Option<serde_json::Value> = None;
+
+    let ensure_track_json = |tid: &str,
+                             work_tracks: &BTreeMap<String, TrackSpec>,
+                             track_json: &mut BTreeMap<String, serde_json::Value>,
+                             ctx: &str|
+     -> Result<(), SchemaError> {
+        if !track_json.contains_key(tid) {
+            let t = work_tracks
+                .get(tid)
+                .ok_or_else(|| SchemaError::validation(format!("{ctx}: unknown track {tid:?}")))?;
+            let val = serde_json::to_value(t)
+                .map_err(|e| SchemaError::validation(format!("{ctx}: serialize error: {e}")))?;
+            track_json.insert(tid.to_string(), val);
+        }
+        Ok(())
+    };
+
+    let ensure_bus_json = |bid: &str,
+                           work_buses: &BTreeMap<String, BusSpec>,
+                           bus_json: &mut BTreeMap<String, serde_json::Value>,
+                           ctx: &str|
+     -> Result<(), SchemaError> {
+        if !bus_json.contains_key(bid) {
+            let b = work_buses
+                .get(bid)
+                .ok_or_else(|| SchemaError::validation(format!("{ctx}: unknown bus {bid:?}")))?;
+            let val = serde_json::to_value(b)
+                .map_err(|e| SchemaError::validation(format!("{ctx}: serialize error: {e}")))?;
+            bus_json.insert(bid.to_string(), val);
+        }
+        Ok(())
+    };
+
+    // Pass 2A: Remaining project-level macro bindings
+    for (mname, val, b) in &remaining_project_bindings {
+        let ctx = format!("project.macros.{mname} -> {}", b.target);
+        let mapped = map_macro_param(val, b, &ctx)?;
+        let mapped_val = serde_json::to_value(&mapped)
+            .map_err(|e| SchemaError::validation(format!("{ctx}: param serialize error: {e}")))?;
+
+        if let Some(rest) = b.target.strip_prefix("tracks.") {
+            let (tid, subpath) = rest.split_once('.').ok_or_else(|| {
+                SchemaError::validation(format!("{ctx}: invalid track target {:?}", b.target))
+            })?;
+            ensure_track_json(tid, work_tracks, &mut track_json, &ctx)?;
+            let canon_sub = splice_json_path(
+                track_json.get_mut(tid).unwrap(),
+                subpath,
+                mapped_val,
+                false,
+                &ctx,
+            )?;
+            record_write(format!("tracks.{tid}.{canon_sub}"), &ctx)?;
+        } else if let Some(rest) = b.target.strip_prefix("buses.") {
+            let (bid, subpath) = rest.split_once('.').ok_or_else(|| {
+                SchemaError::validation(format!("{ctx}: invalid bus target {:?}", b.target))
+            })?;
+            ensure_bus_json(bid, work_buses, &mut bus_json, &ctx)?;
+            let canon_sub = splice_json_path(
+                bus_json.get_mut(bid).unwrap(),
+                subpath,
+                mapped_val,
+                false,
+                &ctx,
+            )?;
+            record_write(format!("buses.{bid}.{canon_sub}"), &ctx)?;
+        } else if let Some(subpath) = b.target.strip_prefix("master.") {
+            if master_json.is_none() {
+                master_json = Some(serde_json::to_value(&*work_master).map_err(|e| {
+                    SchemaError::validation(format!("{ctx}: serialize master error: {e}"))
+                })?);
+            }
+            let canon_sub = splice_json_path(
+                master_json.as_mut().unwrap(),
+                subpath,
+                mapped_val,
+                false,
+                &ctx,
+            )?;
+            record_write(format!("master.{canon_sub}"), &ctx)?;
+        } else {
+            return Err(SchemaError::validation(format!(
+                "{ctx}: project macro target must start with `tracks.`, `buses.`, or `master.`"
+            )));
+        }
+    }
+
+    // Pass 2B: Track-scoped native macros
+    for (tid, tmap) in &track_native {
+        for (mname, spec) in tmap {
+            for b in &spec.bindings {
+                let ctx = format!("tracks.{tid}.macros.{mname} -> {}", b.target);
+                let mapped = map_macro_param(&spec.value, b, &ctx)?;
+                let mapped_val = serde_json::to_value(&mapped).map_err(|e| {
+                    SchemaError::validation(format!("{ctx}: param serialize error: {e}"))
+                })?;
+                ensure_track_json(tid, work_tracks, &mut track_json, &ctx)?;
+                let canon_sub = splice_json_path(
+                    track_json.get_mut(tid).unwrap(),
+                    &b.target,
+                    mapped_val,
+                    false,
+                    &ctx,
+                )?;
+                record_write(format!("tracks.{tid}.{canon_sub}"), &ctx)?;
+            }
+        }
+    }
+
+    // Pass 2C: Bus-scoped native macros
+    for (bid, bmap) in &bus_native {
+        for (mname, spec) in bmap {
+            for b in &spec.bindings {
+                let ctx = format!("buses.{bid}.macros.{mname} -> {}", b.target);
+                let mapped = map_macro_param(&spec.value, b, &ctx)?;
+                let mapped_val = serde_json::to_value(&mapped).map_err(|e| {
+                    SchemaError::validation(format!("{ctx}: param serialize error: {e}"))
+                })?;
+                ensure_bus_json(bid, work_buses, &mut bus_json, &ctx)?;
+                let canon_sub = splice_json_path(
+                    bus_json.get_mut(bid).unwrap(),
+                    &b.target,
+                    mapped_val,
+                    false,
+                    &ctx,
+                )?;
+                record_write(format!("buses.{bid}.{canon_sub}"), &ctx)?;
+            }
+        }
+    }
+
+    // Deserialize modified specs back into strongly-typed structs (catches invalid fields/types!)
+    for (tid, val) in track_json {
+        let updated: TrackSpec = serde_json::from_value(val).map_err(|e| {
+            SchemaError::validation(format!(
+                "tracks.{tid}: macro binding produced invalid field or type: {e}"
+            ))
+        })?;
+        work_tracks.insert(tid, updated);
+    }
+    for (bid, val) in bus_json {
+        let updated: BusSpec = serde_json::from_value(val).map_err(|e| {
+            SchemaError::validation(format!(
+                "buses.{bid}: macro binding produced invalid field or type: {e}"
+            ))
+        })?;
+        work_buses.insert(bid, updated);
+    }
+    if let Some(val) = master_json {
+        *work_master = serde_json::from_value(val).map_err(|e| {
+            SchemaError::validation(format!(
+                "master: macro binding produced invalid field or type: {e}"
+            ))
+        })?;
+    }
+
+    let c_proj = project_macros_in
+        .iter()
+        .map(|(k, v)| {
+            (
+                k.clone(),
+                CanonicalMacro {
+                    value: v.value.clone(),
+                    bindings: v.bindings.clone(),
+                },
+            )
+        })
+        .collect();
+    let c_tracks = track_native
+        .into_iter()
+        .map(|(tid, m)| {
+            (
+                tid,
+                m.into_iter()
+                    .map(|(k, v)| {
+                        (
+                            k,
+                            CanonicalMacro {
+                                value: v.value,
+                                bindings: v.bindings,
+                            },
+                        )
+                    })
+                    .collect(),
+            )
+        })
+        .collect();
+    let c_buses = bus_native
+        .into_iter()
+        .map(|(bid, m)| {
+            (
+                bid,
+                m.into_iter()
+                    .map(|(k, v)| {
+                        (
+                            k,
+                            CanonicalMacro {
+                                value: v.value,
+                                bindings: v.bindings,
+                            },
+                        )
+                    })
+                    .collect(),
+            )
+        })
+        .collect();
+
+    Ok((c_proj, c_tracks, c_buses))
 }
 
 // ---------------------------------------------------------------------------
@@ -5252,5 +6988,396 @@ mod tests {
         assert!(is_filesystem_plugin_path("MySynth.CLAP"));
         assert!(is_filesystem_plugin_path("MySynth.clap"));
         assert!(!is_filesystem_plugin_path("org.surge-synth-team.surge-xt"));
+    }
+
+    #[test]
+    fn test_phase2_fx_chains_expansion_overrides_wet_wrap_and_cycles() {
+        let json = r#"{
+            "format": 2, "bpm": 120, "bars": 2,
+            "fx_chains": {
+                "grit": {
+                    "params": {
+                        "drive": "sat.drive",
+                        "cut": ["hp.hz", "lp.hz"]
+                    },
+                    "fx": [
+                        {"id": "hp", "type": "hp", "hz": 100},
+                        {"id": "sat", "type": "saturate", "drive": 4.0, "oversample": 2},
+                        {"id": "lp", "type": "lp", "hz": 12000}
+                    ]
+                }
+            },
+            "tracks": {
+                "Lead": {
+                    "stack": {"voices": [[0, 1, 0]], "harmonics": [1.0]},
+                    "notes": [[0, 2, 60, 0.9]],
+                    "fx": [
+                        {"id": "c_flat", "type": "fx_chain", "name": "grit", "params": {"drive": 9.5}},
+                        {"id": "c_wet", "type": "fx_chain", "name": "grit", "wet": 0.4, "params": {"cut": 800}}
+                    ]
+                }
+            }
+        }"#;
+        let ir = compile_project(&parse_project(json).unwrap(), Path::new("."), None).unwrap();
+        let fx = &ir.tracks["Lead"].fx;
+        // Flat splice produced 3 prefixed slots + 1 parallel-wrapped wet slot = 4 total
+        assert_eq!(fx.len(), 4);
+        assert_eq!(fx[0].id, "c_flat__hp");
+        assert_eq!(fx[1].id, "c_flat__sat");
+        assert_eq!(fx[2].id, "c_flat__lp");
+        match &fx[1].kind {
+            CanonicalFxKind::Saturate { drive, .. } => {
+                assert_eq!(drive.as_constant(), Some(9.5));
+            }
+            other => panic!("expected saturate, got {other:?}"),
+        }
+        assert_eq!(fx[3].id, "c_wet");
+        assert_eq!(fx[3].wet.as_constant(), Some(0.4));
+        match &fx[3].kind {
+            CanonicalFxKind::Parallel { branches, .. } => {
+                assert_eq!(branches.len(), 1);
+                assert_eq!(branches[0].fx.len(), 3);
+                match &branches[0].fx[0].kind {
+                    CanonicalFxKind::Hp { hz, .. } => assert_eq!(hz.as_constant(), Some(800.0)),
+                    other => panic!("expected hp, got {other:?}"),
+                }
+                match &branches[0].fx[2].kind {
+                    CanonicalFxKind::Lp { hz, .. } => assert_eq!(hz.as_constant(), Some(800.0)),
+                    other => panic!("expected lp, got {other:?}"),
+                }
+            }
+            other => panic!("expected wrapped parallel, got {other:?}"),
+        }
+
+        // Cycle detection in fx_chains
+        let cyclic = r#"{
+            "format": 2, "bpm": 120, "bars": 1,
+            "fx_chains": {
+                "a": {"fx": [{"type": "fx_chain", "name": "b"}]},
+                "b": {"fx": [{"type": "fx_chain", "name": "a"}]}
+            },
+            "tracks": {
+                "T": {"stack": {"voices": [[0, 1, 0]], "harmonics": [1.0]}, "notes": [[0, 1, 60, 0.8]]}
+            }
+        }"#;
+        let err =
+            compile_project(&parse_project(cyclic).unwrap(), Path::new("."), None).unwrap_err();
+        assert!(
+            matches!(err, SchemaError::CycleDetected { .. }),
+            "expected CycleDetected, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn test_phase2_containers_sidechain_hoisting_clap_rejection_and_multiband_wet() {
+        let json = r#"{
+            "format": 2, "bpm": 120, "bars": 2,
+            "tracks": {
+                "Kick": {
+                    "stack": {"voices": [[0, 1, 0]], "harmonics": [1.0]},
+                    "notes": [[0, 0.5, 36, 1.0]],
+                    "output": "none"
+                },
+                "Bass": {
+                    "stack": {"voices": [[0, 1, 0]], "harmonics": [1.0]},
+                    "notes": [[0, 4, 36, 0.9]],
+                    "fx": [
+                        {
+                            "id": "mb",
+                            "type": "multiband_split",
+                            "low_hz": 150,
+                            "high_hz": 2500,
+                            "wet": 0.6,
+                            "low": {"fx": [{"type": "duck", "key": "Kick", "depth": 12}]},
+                            "mid": {"gain": 1.5, "fx": [{"type": "saturate", "drive": 6}]},
+                            "high": {"mute": false, "fx": [{"type": "dynamic_eq", "key": "Kick", "bands": [{"hz": 4000}]}]}
+                        },
+                        {
+                            "id": "ms",
+                            "type": "mid_side",
+                            "mid": {"fx": [{"type": "eq", "oversample": 2, "bands": [{"mode": "bell", "hz": 12000, "db": 3}]}]},
+                            "side": {"gain": 2.0, "fx": [{"type": "hp", "hz": 180}]}
+                        },
+                        {
+                            "id": "par",
+                            "type": "parallel",
+                            "dry_db": -3.0,
+                            "branches": [
+                                {"id": "crush", "gain": -6.0, "phase_invert": true, "fx": [{"type": "clipper", "oversample": 2}]}
+                            ]
+                        }
+                    ]
+                }
+            }
+        }"#;
+        let ir = compile_project(&parse_project(json).unwrap(), Path::new("."), None).unwrap();
+        // output: "none" lowers to None and emits zero MainRoute edges for Kick
+        assert_eq!(ir.tracks["Kick"].output, None);
+        assert!(
+            !ir.dag
+                .audio_edges
+                .iter()
+                .any(|e| e.from == NodeId::Track("Kick".into()))
+        );
+        // MultibandSplit hoists matching Kick/Dry sidechain to outer slot & keeps outer wet = 1.0
+        let mb = &ir.tracks["Bass"].fx[0];
+        assert_eq!(mb.wet.as_constant(), Some(1.0));
+        assert_eq!(
+            mb.sidechain,
+            Some(CanonicalSidechain {
+                source: NodeId::Track("Kick".into()),
+                tap: SidechainTap::Dry,
+            })
+        );
+        match &mb.kind {
+            CanonicalFxKind::MultibandSplit { wet, .. } => assert_eq!(wet.as_constant(), Some(0.6)),
+            other => panic!("expected MultibandSplit, got {other:?}"),
+        }
+        assert_eq!(ir.dag.sidechain_edges.len(), 1);
+        assert_eq!(ir.dag.sidechain_edges[0].fx_index, 0);
+
+        // CLAP inside container rejected
+        let clap_in_par = r#"{
+            "format": 2, "bpm": 120, "bars": 1,
+            "tracks": {
+                "T": {
+                    "stack": {"voices": [[0, 1, 0]], "harmonics": [1.0]},
+                    "notes": [[0, 1, 60, 0.8]],
+                    "fx": [{
+                        "type": "parallel",
+                        "branches": [{"fx": [{"type": "clap", "plugin": "org.example.fx"}]}]
+                    }]
+                }
+            }
+        }"#;
+        assert!(
+            compile_project(&parse_project(clap_in_par).unwrap(), Path::new("."), None).is_err()
+        );
+
+        // Conflicting external sidechains in one container rejected
+        let conflict_sc = r#"{
+            "format": 2, "bpm": 120, "bars": 1,
+            "tracks": {
+                "K1": {"stack": {"voices": [[0, 1, 0]], "harmonics": [1.0]}, "notes": [[0, 1, 36, 0.8]]},
+                "K2": {"stack": {"voices": [[0, 1, 0]], "harmonics": [1.0]}, "notes": [[0, 1, 38, 0.8]]},
+                "B": {
+                    "stack": {"voices": [[0, 1, 0]], "harmonics": [1.0]},
+                    "notes": [[0, 1, 48, 0.8]],
+                    "fx": [{
+                        "type": "mid_side",
+                        "mid": {"fx": [{"type": "duck", "key": "K1"}]},
+                        "side": {"fx": [{"type": "duck", "key": "K2"}]}
+                    }]
+                }
+            }
+        }"#;
+        assert!(
+            compile_project(&parse_project(conflict_sc).unwrap(), Path::new("."), None).is_err()
+        );
+
+        // Reserved track/bus name "none" rejected
+        let reserved = r#"{
+            "format": 2, "bpm": 120, "bars": 1,
+            "tracks": {"none": {"stack": {"voices": [[0, 1, 0]], "harmonics": [1.0]}, "notes": [[0, 1, 60, 0.8]]}}
+        }"#;
+        assert!(compile_project(&parse_project(reserved).unwrap(), Path::new("."), None).is_err());
+    }
+
+    #[test]
+    fn test_phase2_native_macros_chaining_curves_and_conflicts() {
+        let json = r#"{
+            "format": 2, "bpm": 120, "bars": 2,
+            "macros": {
+                "energy": {
+                    "value": 0.5,
+                    "bindings": [
+                        {"target": "tracks.Lead.macros.bite.value", "min": 0.0, "max": 1.0},
+                        {"target": "master.gain", "min": -6.0, "max": 0.0}
+                    ]
+                }
+            },
+            "tracks": {
+                "Lead": {
+                    "notes": [[0, 2, 60, 0.9]],
+                    "sends": {"Verb": -18.0},
+                    "modular": {
+                        "nodes": {
+                            "p": {"type": "pitch"},
+                            "o": {"type": "osc", "wave": "saw", "freq": "p"},
+                            "f": {"type": "svf", "input": "o", "mode": "lp", "hz": 400}
+                        },
+                        "output": "f"
+                    },
+                    "fx": [
+                        {"id": "sat", "type": "saturate", "drive": 0.0}
+                    ],
+                    "macros": {
+                        "bite": {
+                            "value": 0.0,
+                            "bindings": [
+                                {"target": "modular.nodes.f.hz", "min": 200.0, "max": 8000.0, "curve": "exp"},
+                                {"target": "fx.sat.drive", "min": 12.0, "max": 0.0},
+                                {"target": "sends.Verb", "min": -24.0, "max": -6.0}
+                            ]
+                        }
+                    }
+                }
+            },
+            "buses": {
+                "Verb": {
+                    "output": "master",
+                    "fx": [{"id": "rm", "type": "room", "seconds": 1.0, "wet": 0.5}],
+                    "macros": {
+                        "space": {
+                            "value": {"lfo": {"shape": "sine", "rate": {"beats": 4}, "center": 0.5, "depth": 0.25}},
+                            "bindings": [{"target": "fx.rm.wet", "min": 0.8, "max": 0.2}]
+                        }
+                    }
+                }
+            }
+        }"#;
+        let ir = compile_project(&parse_project(json).unwrap(), Path::new("."), None).unwrap();
+        // Project macro energy=0.5 -> master.gain = -3.0 dB & Lead.macros.bite.value = 0.5
+        assert!((ir.master.gain.as_constant().unwrap() - (-3.0)).abs() < 1e-9);
+        assert_eq!(ir.macros["energy"].value.as_constant(), Some(0.5));
+        assert_eq!(
+            ir.tracks["Lead"].macros["bite"].value.as_constant(),
+            Some(0.5)
+        );
+        // bite=0.5: exp(200..8000) = sqrt(200*8000) = 1264.911...; inverted sat.drive = 6.0; send = -15.0
+        match &ir.tracks["Lead"].source {
+            CanonicalSource::Modular { spec, .. } => match &spec.nodes["f"] {
+                ModularNodeSpec::Svf {
+                    hz: SignalOrParam::Param(p),
+                    ..
+                } => {
+                    let expected = (200.0_f64 * 8000.0_f64).sqrt();
+                    assert!((p.as_constant().unwrap() - expected).abs() < 1e-6);
+                }
+                other => panic!("expected svf, got {other:?}"),
+            },
+            other => panic!("expected modular, got {other:?}"),
+        }
+        match &ir.tracks["Lead"].fx[0].kind {
+            CanonicalFxKind::Saturate { drive, .. } => {
+                assert!((drive.as_constant().unwrap() - 6.0).abs() < 1e-9);
+            }
+            other => panic!("expected saturate, got {other:?}"),
+        }
+        assert!(
+            (ir.tracks["Lead"].sends["Verb"].gain.as_constant().unwrap() - (-15.0)).abs() < 1e-9
+        );
+        // Inverted LFO macro on Verb room.wet: center=0.5 -> 0.5, depth=0.25*0.6=0.15, phase+=0.5
+        match &ir.buses["Verb"].fx[0].wet {
+            Param::LfoOnly(spec) => {
+                assert!((spec.lfo.center - 0.5).abs() < 1e-9);
+                assert!((spec.lfo.depth - 0.15).abs() < 1e-9);
+                assert!((spec.lfo.phase - 0.5).abs() < 1e-9);
+            }
+            other => panic!("expected LfoOnly wet, got {other:?}"),
+        }
+
+        // MACRO_TARGET_CONFLICT rejected (fx.0.drive vs fx.sat.drive)
+        let conflict = r#"{
+            "format": 2, "bpm": 120, "bars": 1,
+            "tracks": {
+                "T": {
+                    "stack": {"voices": [[0, 1, 0]], "harmonics": [1.0]},
+                    "notes": [[0, 1, 60, 0.8]],
+                    "fx": [{"id": "sat", "type": "saturate", "drive": 0}],
+                    "macros": {
+                        "m1": {"value": 0.5, "bindings": [{"target": "fx.sat.drive", "min": 0, "max": 6}]},
+                        "m2": {"value": 0.5, "bindings": [{"target": "fx.0.drive", "min": 0, "max": 12}]}
+                    }
+                }
+            }
+        }"#;
+        let err = compile_project(&parse_project(conflict).unwrap(), Path::new("."), None)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("MACRO_TARGET_CONFLICT"), "got: {err}");
+
+        // Legacy Surge scalar rejected without `patch`
+        let bad_scalar = r#"{
+            "format": 2, "bpm": 120, "bars": 1,
+            "tracks": {
+                "T": {
+                    "stack": {"voices": [[0, 1, 0]], "harmonics": [1.0]},
+                    "notes": [[0, 1, 60, 0.8]],
+                    "macros": {"Cutoff": 0.5}
+                }
+            }
+        }"#;
+        assert!(
+            compile_project(&parse_project(bad_scalar).unwrap(), Path::new("."), None).is_err()
+        );
+    }
+
+    #[test]
+    fn test_phase2_dynamic_eq_and_eq_oversample_validation() {
+        let json = r#"{
+            "format": 2, "bpm": 120, "bars": 1,
+            "tracks": {
+                "Kick": {"stack": {"voices": [[0, 1, 0]], "harmonics": [1.0]}, "notes": [[0, 0.5, 36, 1.0]]},
+                "Bass": {
+                    "stack": {"voices": [[0, 1, 0]], "harmonics": [1.0]},
+                    "notes": [[0, 2, 48, 0.9]],
+                    "fx": [
+                        {"id": "eq_os", "type": "eq", "oversample": 2, "bands": [{"mode": "high_shelf", "hz": 14000, "db": 3}]},
+                        {
+                            "id": "deq",
+                            "type": "dynamic_eq",
+                            "key": "Kick",
+                            "lookahead_ms": 2.0,
+                            "oversample": 2,
+                            "bands": [
+                                {"mode": "bell", "hz": 80, "q": 1.5, "threshold_db": -20, "range_db": -8, "ratio": 4, "sc_hz": 60, "sc_q": 2.0}
+                            ]
+                        }
+                    ]
+                }
+            }
+        }"#;
+        let ir = compile_project(&parse_project(json).unwrap(), Path::new("."), None).unwrap();
+        match &ir.tracks["Bass"].fx[0].kind {
+            CanonicalFxKind::Eq { oversample, .. } => assert_eq!(*oversample, 2),
+            other => panic!("expected Eq, got {other:?}"),
+        }
+        match &ir.tracks["Bass"].fx[1].kind {
+            CanonicalFxKind::DynamicEq {
+                bands,
+                lookahead_ms,
+                oversample,
+                ..
+            } => {
+                assert_eq!(bands.len(), 1);
+                assert!((lookahead_ms - 2.0).abs() < 1e-9);
+                assert_eq!(*oversample, 2);
+            }
+            other => panic!("expected DynamicEq, got {other:?}"),
+        }
+        assert!(ir.tracks["Bass"].fx[1].sidechain.is_some());
+
+        // Reject eq.oversample = 4 and dynamic_eq with both key & sidechain
+        let bad_os = r#"{
+            "format": 2, "bpm": 120, "bars": 1,
+            "tracks": {"T": {"stack": {"voices": [[0, 1, 0]], "harmonics": [1.0]}, "notes": [[0, 1, 60, 0.8]], "fx": [{"type": "eq", "oversample": 4, "bands": [{"mode": "bell", "hz": 1000, "db": 2}]}]}}
+        }"#;
+        assert!(compile_project(&parse_project(bad_os).unwrap(), Path::new("."), None).is_err());
+
+        let bad_deq_sc = r#"{
+            "format": 2, "bpm": 120, "bars": 1,
+            "tracks": {
+                "K": {"stack": {"voices": [[0, 1, 0]], "harmonics": [1.0]}, "notes": [[0, 1, 36, 0.8]]},
+                "T": {
+                    "stack": {"voices": [[0, 1, 0]], "harmonics": [1.0]},
+                    "notes": [[0, 1, 60, 0.8]],
+                    "fx": [{"type": "dynamic_eq", "key": "K", "sidechain": {"source": "K"}, "bands": [{"hz": 200}]}]
+                }
+            }
+        }"#;
+        assert!(
+            compile_project(&parse_project(bad_deq_sc).unwrap(), Path::new("."), None).is_err()
+        );
     }
 }

@@ -522,6 +522,7 @@ fn all_builtin_fx_variants_smoke_finite_with_wet_automation() {
                     db: Param::Scalar(-6.0),
                     slope_db: 12,
                 }],
+                oversample: 1,
             },
         ),
         (
@@ -3679,4 +3680,705 @@ fn p1_dsp_wins_tri_blamp_pingpong_chorus_sampler_choke_modal_tail_and_stack_mipm
     let mut dc = DcBlocker::new(10.0, sr as f64);
     assert_eq!(dc.process(f64::NAN), 0.0);
     assert_eq!(dc.process(1e-320), 0.0);
+}
+
+#[test]
+fn parallel_container_asymmetric_pdc_dry_db_and_sidechain_alignment() {
+    use stemdesk_schema::{CanonicalFxBranch, CanonicalSidechain, NodeId, SidechainTap};
+
+    let sr = 48_000u32;
+    let tm = const_tm(120.0);
+    let assets = AssetBank::new();
+
+    // Branch A: 4x Saturate(HardClip, 0 dB drive) => 23 samples latency
+    // Branch B: 0-latency Gain(0 dB) => 0 samples latency
+    // Plus dry_db: 0 dB => all three paths must align to exact sample 23!
+    let fx_par = CanonicalFx {
+        id: "par".into(),
+        fx_type: "parallel".into(),
+        bypass: false,
+        wet: Param::Scalar(1.0),
+        sidechain: None,
+        kind: CanonicalFxKind::Parallel {
+            dry_db: Some(Param::Scalar(0.0)),
+            branches: vec![
+                CanonicalFxBranch {
+                    id: "sat_4x".into(),
+                    gain: Param::Scalar(0.0),
+                    pan: Param::Scalar(0.0),
+                    mute: false,
+                    phase_invert: false,
+                    fx: vec![CanonicalFx {
+                        id: "sat".into(),
+                        fx_type: "saturate".into(),
+                        bypass: false,
+                        wet: Param::Scalar(1.0),
+                        sidechain: None,
+                        kind: CanonicalFxKind::Saturate {
+                            drive: Param::Scalar(0.0),
+                            trim: Param::Scalar(0.0),
+                            mode: SaturateMode::HardClip,
+                            oversample: 4,
+                        },
+                    }],
+                },
+                CanonicalFxBranch {
+                    id: "clean".into(),
+                    gain: Param::Scalar(0.0),
+                    pan: Param::Scalar(0.0),
+                    mute: false,
+                    phase_invert: false,
+                    fx: vec![CanonicalFx {
+                        id: "g".into(),
+                        fx_type: "gain".into(),
+                        bypass: false,
+                        wet: Param::Scalar(1.0),
+                        sidechain: None,
+                        kind: CanonicalFxKind::Gain {
+                            db: Param::Scalar(0.0),
+                        },
+                    }],
+                },
+            ],
+        },
+    };
+    let mut proc = build_processor(&fx_par, sr, 128, &assets).unwrap();
+    assert_eq!(proc.latency_samples(), 23);
+
+    let mut imp = StereoBuffer::zeros(128, sr);
+    imp.left[0] = 0.25;
+    imp.right[0] = 0.25;
+    let out = run_fx(proc.as_mut(), &imp, None, &tm, 128);
+    // Nothing leaks at sample 0; all 3 paths (dry + sat_4x + clean) sum cleanly at sample 23
+    assert!(
+        out.left[0].abs() < 1e-12,
+        "unaligned leak at sample 0: {}",
+        out.left[0]
+    );
+    let (peak_idx, peak_val) = out
+        .left
+        .iter()
+        .enumerate()
+        .max_by(|(_, a), (_, b)| a.abs().total_cmp(&b.abs()))
+        .unwrap();
+    assert_eq!(peak_idx, 23, "parallel PDC peak landed at {peak_idx}");
+    assert!(
+        (*peak_val - 0.75).abs() < 0.03,
+        "all 3 paths should sum to ~0.75 at sample 23, got {peak_val}"
+    );
+    assert!(
+        (out.left.iter().sum::<f64>() - 0.75).abs() < 1e-6,
+        "DC sum of 3 unity parallel paths must equal 0.75"
+    );
+
+    // Phase-invert null check between two 0-latency unity branches
+    let fx_null = CanonicalFx {
+        id: "par_null".into(),
+        fx_type: "parallel".into(),
+        bypass: false,
+        wet: Param::Scalar(1.0),
+        sidechain: None,
+        kind: CanonicalFxKind::Parallel {
+            dry_db: None,
+            branches: vec![
+                CanonicalFxBranch {
+                    id: "pos".into(),
+                    gain: Param::Scalar(0.0),
+                    pan: Param::Scalar(0.0),
+                    mute: false,
+                    phase_invert: false,
+                    fx: vec![],
+                },
+                CanonicalFxBranch {
+                    id: "neg".into(),
+                    gain: Param::Scalar(0.0),
+                    pan: Param::Scalar(0.0),
+                    mute: false,
+                    phase_invert: true,
+                    fx: vec![],
+                },
+            ],
+        },
+    };
+    let mut null_proc = build_processor(&fx_null, sr, 128, &assets).unwrap();
+    let tone = sine_buf(440.0, 0.5, 2048, sr);
+    let null_out = run_fx(null_proc.as_mut(), &tone, None, &tm, 128);
+    let max_res = null_out
+        .left
+        .iter()
+        .map(|v| v.abs())
+        .fold(0.0_f64, f64::max);
+    assert!(
+        max_res < 1e-14,
+        "phase_invert parallel branches must null: {max_res}"
+    );
+
+    // Hoisted external sidechain delay alignment: Saturate(2x, 15) -> Duck(SC) inside a branch
+    let sc_spec = Some(CanonicalSidechain {
+        source: NodeId::Track("Kick".into()),
+        tap: SidechainTap::Dry,
+    });
+    let fx_sc_par = CanonicalFx {
+        id: "par_sc".into(),
+        fx_type: "parallel".into(),
+        bypass: false,
+        wet: Param::Scalar(1.0),
+        sidechain: sc_spec.clone(),
+        kind: CanonicalFxKind::Parallel {
+            dry_db: None,
+            branches: vec![CanonicalFxBranch {
+                id: "ducked".into(),
+                gain: Param::Scalar(0.0),
+                pan: Param::Scalar(0.0),
+                mute: false,
+                phase_invert: false,
+                fx: vec![
+                    CanonicalFx {
+                        id: "sat".into(),
+                        fx_type: "saturate".into(),
+                        bypass: false,
+                        wet: Param::Scalar(1.0),
+                        sidechain: None,
+                        kind: CanonicalFxKind::Saturate {
+                            drive: Param::Scalar(0.0),
+                            trim: Param::Scalar(0.0),
+                            mode: SaturateMode::HardClip,
+                            oversample: 2,
+                        },
+                    },
+                    CanonicalFx {
+                        id: "dk".into(),
+                        fx_type: "duck".into(),
+                        bypass: false,
+                        wet: Param::Scalar(1.0),
+                        sidechain: sc_spec,
+                        kind: CanonicalFxKind::Duck {
+                            threshold: Param::Scalar(-30.0),
+                            attack: Param::Scalar(1.0),
+                            release: Param::Scalar(60.0),
+                            ratio: Param::Scalar(8.0),
+                            depth: Param::Scalar(12.0),
+                            makeup_db: Param::Scalar(0.0),
+                            knee: 0.0,
+                            detector: DetectorMode::Peak,
+                            sc_hp_hz: None,
+                            lookahead_ms: 0.0,
+                        },
+                    },
+                ],
+            }],
+        },
+    };
+    let mut sc_proc = build_processor(&fx_sc_par, sr, 128, &assets).unwrap();
+    assert_eq!(sc_proc.latency_samples(), 15);
+    let sc_tone = sine_buf(1000.0, 0.6, 8192, sr);
+    let sc_out = run_fx(sc_proc.as_mut(), &sc_tone, Some(&sc_tone), &tm, 128);
+    let rms_in = (sc_tone.left[4096..].iter().map(|v| v * v).sum::<f64>() / 4096.0).sqrt();
+    let rms_out = (sc_out.left[4096..].iter().map(|v| v * v).sum::<f64>() / 4096.0).sqrt();
+    assert!(
+        rms_out < rms_in * 0.4,
+        "hoisted sidechain inside parallel branch must duck cleanly: in={rms_in} out={rms_out}"
+    );
+}
+
+#[test]
+fn multiband_split_asymmetric_pdc_and_phase_matched_wet() {
+    use stemdesk_schema::CanonicalFxBranch;
+
+    let sr = 48_000u32;
+    let tm = const_tm(120.0);
+    let assets = AssetBank::new();
+
+    let empty_band = |id: &str, mute: bool| CanonicalFxBranch {
+        id: id.into(),
+        gain: Param::Scalar(0.0),
+        pan: Param::Scalar(0.0),
+        mute,
+        phase_invert: false,
+        fx: vec![],
+    };
+
+    // 1) Asymmetric latency across bands: low=15 (2x), mid=23 (4x), high=0 => container lat=23
+    let mut low_b = empty_band("low", false);
+    low_b.fx.push(CanonicalFx {
+        id: "sat2".into(),
+        fx_type: "saturate".into(),
+        bypass: false,
+        wet: Param::Scalar(1.0),
+        sidechain: None,
+        kind: CanonicalFxKind::Saturate {
+            drive: Param::Scalar(0.0),
+            trim: Param::Scalar(0.0),
+            mode: SaturateMode::HardClip,
+            oversample: 2,
+        },
+    });
+    let mut mid_b = empty_band("mid", false);
+    mid_b.fx.push(CanonicalFx {
+        id: "sat4".into(),
+        fx_type: "saturate".into(),
+        bypass: false,
+        wet: Param::Scalar(1.0),
+        sidechain: None,
+        kind: CanonicalFxKind::Saturate {
+            drive: Param::Scalar(0.0),
+            trim: Param::Scalar(0.0),
+            mode: SaturateMode::HardClip,
+            oversample: 4,
+        },
+    });
+    let high_b = empty_band("high", false);
+
+    let fx_mb = CanonicalFx {
+        id: "mbs".into(),
+        fx_type: "multiband_split".into(),
+        bypass: false,
+        wet: Param::Scalar(1.0),
+        sidechain: None,
+        kind: CanonicalFxKind::MultibandSplit {
+            low_hz: 165.0,
+            high_hz: 2600.0,
+            low: low_b,
+            mid: mid_b,
+            high: high_b,
+            wet: Param::Scalar(0.5),
+        },
+    };
+    let mut mb = build_processor(&fx_mb, sr, 128, &assets).unwrap();
+    assert_eq!(mb.latency_samples(), 23);
+
+    // Flat magnitude across crossovers (165 Hz, 2600 Hz) & passbands at wet=0.5 (zero LR4 notches)
+    for freq in [80.0, 165.0, 1000.0, 2600.0, 8000.0] {
+        mb.reset(sr, 128);
+        let sig = sine_buf(freq, 0.3, 16_384, sr);
+        let out = run_fx(mb.as_mut(), &sig, None, &tm, 128);
+        let in_rms = 0.3 / 2.0_f64.sqrt();
+        let out_rms =
+            (out.left[4096..].iter().map(|v| v * v).sum::<f64>() / (16_384 - 4096) as f64).sqrt();
+        let ratio = out_rms / in_rms;
+        assert!(
+            (ratio - 1.0).abs() < 0.03,
+            "MultibandSplit wet=0.5 notched/drifted at {freq} Hz: ratio={ratio}"
+        );
+    }
+
+    // 2) Muting low band removes 60 Hz while preserving 6000 Hz
+    let fx_mute_lo = CanonicalFx {
+        id: "mbs_mute".into(),
+        fx_type: "multiband_split".into(),
+        bypass: false,
+        wet: Param::Scalar(1.0),
+        sidechain: None,
+        kind: CanonicalFxKind::MultibandSplit {
+            low_hz: 200.0,
+            high_hz: 2600.0,
+            low: empty_band("low", true),
+            mid: empty_band("mid", false),
+            high: empty_band("high", false),
+            wet: Param::Scalar(1.0),
+        },
+    };
+    let mut m_lo = build_processor(&fx_mute_lo, sr, 128, &assets).unwrap();
+    let lo_out = run_fx(
+        m_lo.as_mut(),
+        &sine_buf(60.0, 0.5, 16_384, sr),
+        None,
+        &tm,
+        128,
+    );
+    let lo_rms =
+        (lo_out.left[4096..].iter().map(|v| v * v).sum::<f64>() / (16_384 - 4096) as f64).sqrt();
+    m_lo.reset(sr, 128);
+    let hi_out = run_fx(
+        m_lo.as_mut(),
+        &sine_buf(6000.0, 0.5, 16_384, sr),
+        None,
+        &tm,
+        128,
+    );
+    let hi_rms =
+        (hi_out.left[4096..].iter().map(|v| v * v).sum::<f64>() / (16_384 - 4096) as f64).sqrt();
+    assert!(
+        lo_rms < 0.02,
+        "muted low band should strongly cut 60 Hz: {lo_rms}"
+    );
+    assert!(
+        (hi_rms - 0.5 / 2.0_f64.sqrt()).abs() < 0.02,
+        "muted low band must preserve 6 kHz: {hi_rms}"
+    );
+}
+
+#[test]
+fn mid_side_container_unity_null_asymmetric_pdc_and_channel_isolation() {
+    use stemdesk_schema::CanonicalMidSideChannel;
+
+    let sr = 48_000u32;
+    let tm = const_tm(120.0);
+    let assets = AssetBank::new();
+
+    // 1) Unity Mid/Side null test: arbitrary stereo signal passes bit-accurately (<1e-14 error)
+    let fx_unity = CanonicalFx {
+        id: "ms_unity".into(),
+        fx_type: "mid_side".into(),
+        bypass: false,
+        wet: Param::Scalar(1.0),
+        sidechain: None,
+        kind: CanonicalFxKind::MidSide {
+            mid: CanonicalMidSideChannel {
+                gain: Param::Scalar(0.0),
+                mute: false,
+                fx: vec![],
+            },
+            side: CanonicalMidSideChannel {
+                gain: Param::Scalar(0.0),
+                mute: false,
+                fx: vec![],
+            },
+        },
+    };
+    let mut ms_u = build_processor(&fx_unity, sr, 128, &assets).unwrap();
+    assert_eq!(ms_u.latency_samples(), 0);
+    let mut stereo = StereoBuffer::zeros(2048, sr);
+    for i in 0..2048 {
+        stereo.left[i] = 0.6 * (TAU * 440.0 * (i as f64) / (sr as f64)).sin();
+        stereo.right[i] = 0.4 * (TAU * 1100.0 * (i as f64) / (sr as f64)).cos();
+    }
+    let out_u = run_fx(ms_u.as_mut(), &stereo, None, &tm, 128);
+    let max_err = stereo
+        .left
+        .iter()
+        .zip(&out_u.left)
+        .chain(stereo.right.iter().zip(&out_u.right))
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0_f64, f64::max);
+    assert!(
+        max_err < 1e-14,
+        "MidSide unity null failed: max_err={max_err}"
+    );
+
+    // 2) Asymmetric PDC: Mid has Saturate(4x, 23 samples), Side has 0 latency
+    // Hard-panned Left impulse must stay cleanly on Left at exact sample 23 (no L/R split!)
+    let fx_asym = CanonicalFx {
+        id: "ms_asym".into(),
+        fx_type: "mid_side".into(),
+        bypass: false,
+        wet: Param::Scalar(1.0),
+        sidechain: None,
+        kind: CanonicalFxKind::MidSide {
+            mid: CanonicalMidSideChannel {
+                gain: Param::Scalar(0.0),
+                mute: false,
+                fx: vec![CanonicalFx {
+                    id: "msat".into(),
+                    fx_type: "saturate".into(),
+                    bypass: false,
+                    wet: Param::Scalar(1.0),
+                    sidechain: None,
+                    kind: CanonicalFxKind::Saturate {
+                        drive: Param::Scalar(0.0),
+                        trim: Param::Scalar(0.0),
+                        mode: SaturateMode::HardClip,
+                        oversample: 4,
+                    },
+                }],
+            },
+            side: CanonicalMidSideChannel {
+                gain: Param::Scalar(0.0),
+                mute: false,
+                fx: vec![],
+            },
+        },
+    };
+    let mut ms_a = build_processor(&fx_asym, sr, 128, &assets).unwrap();
+    assert_eq!(ms_a.latency_samples(), 23);
+    let mut hard_l = StereoBuffer::zeros(128, sr);
+    hard_l.left[0] = 0.5;
+    hard_l.right[0] = 0.0;
+    let out_a = run_fx(ms_a.as_mut(), &hard_l, None, &tm, 128);
+    assert!(out_a.left[0].abs() < 1e-12 && out_a.right[0].abs() < 1e-12);
+    assert!(
+        (out_a.left[23] - 0.5).abs() < 0.03,
+        "MidSide asymmetric PDC left peak at 23: {}",
+        out_a.left[23]
+    );
+    assert!(
+        out_a.right[23].abs() < 0.03,
+        "MidSide asymmetric PDC should not bleed into Right at 23: {}",
+        out_a.right[23]
+    );
+
+    // 3) Side mute collapses stereo to mono (L == R)
+    let fx_mono = CanonicalFx {
+        id: "ms_mono".into(),
+        fx_type: "mid_side".into(),
+        bypass: false,
+        wet: Param::Scalar(1.0),
+        sidechain: None,
+        kind: CanonicalFxKind::MidSide {
+            mid: CanonicalMidSideChannel {
+                gain: Param::Scalar(0.0),
+                mute: false,
+                fx: vec![],
+            },
+            side: CanonicalMidSideChannel {
+                gain: Param::Scalar(0.0),
+                mute: true,
+                fx: vec![],
+            },
+        },
+    };
+    let mut ms_m = build_processor(&fx_mono, sr, 128, &assets).unwrap();
+    let out_m = run_fx(ms_m.as_mut(), &stereo, None, &tm, 128);
+    let max_diff = out_m
+        .left
+        .iter()
+        .zip(&out_m.right)
+        .map(|(l, r)| (l - r).abs())
+        .fold(0.0_f64, f64::max);
+    assert!(
+        max_diff < 1e-14,
+        "MidSide muted side must output pure mono: {max_diff}"
+    );
+}
+
+#[test]
+fn eq_2x_oversampling_decramping_and_pdc() {
+    let sr = 48_000u32;
+    let tm = const_tm(120.0);
+    let assets = AssetBank::new();
+
+    let make_eq = |oversample: u8, db: f64| CanonicalFx {
+        id: format!("eq_{oversample}x"),
+        fx_type: "eq".into(),
+        bypass: false,
+        wet: Param::Scalar(1.0),
+        sidechain: None,
+        kind: CanonicalFxKind::Eq {
+            bands: vec![EqBandSpec {
+                mode: SvfMode::Bell,
+                hz: Param::Scalar(14_000.0),
+                q: Param::Scalar(2.0),
+                db: Param::Scalar(db),
+                slope_db: 12,
+            }],
+            oversample,
+        },
+    };
+
+    // 1) Exact PDC latency: 0 @ 1x, 15 @ 2x
+    let eq_1x_flat = build_processor(&make_eq(1, 0.0), sr, 128, &assets).unwrap();
+    let mut eq_2x_flat = build_processor(&make_eq(2, 0.0), sr, 128, &assets).unwrap();
+    assert_eq!(eq_1x_flat.latency_samples(), 0);
+    assert_eq!(eq_2x_flat.latency_samples(), 15);
+    let mut imp = StereoBuffer::zeros(64, sr);
+    imp.left[0] = 1.0;
+    imp.right[0] = 1.0;
+    let imp_out = run_fx(eq_2x_flat.as_mut(), &imp, None, &tm, 64);
+    let (pk_idx, _) = imp_out
+        .left
+        .iter()
+        .enumerate()
+        .max_by(|(_, a), (_, b)| a.abs().total_cmp(&b.abs()))
+        .unwrap();
+    assert_eq!(pk_idx, 15, "Eq 2x impulse peak must land at sample 15");
+
+    // 2) Nyquist decramping check: +12 dB Bell at 14 kHz (Q=2) measured at 16 kHz upper skirt.
+    // Analog prototype gain at f=16 kHz:
+    // H(jw) = (1 - u^2 + j*A*u/Q) / (1 - u^2 + j*u/(A*Q)), u = f/fc, A = 10^(db/40)
+    let fc = 14_000.0_f64;
+    let f_test = 16_000.0_f64;
+    let q = 2.0_f64;
+    let a = 10.0_f64.powf(12.0 / 40.0);
+    let u = f_test / fc;
+    let re = 1.0 - u * u;
+    let analog_gain = ((re * re + (a * u / q).powi(2)) / (re * re + (u / (a * q)).powi(2))).sqrt();
+    let analog_db = 20.0 * analog_gain.log10();
+
+    let probe = sine_buf(f_test, 0.2, 8192, sr);
+    let in_rms = 0.2 / 2.0_f64.sqrt();
+    let mut eq1 = build_processor(&make_eq(1, 12.0), sr, 128, &assets).unwrap();
+    let mut eq2 = build_processor(&make_eq(2, 12.0), sr, 128, &assets).unwrap();
+    let o1 = run_fx(eq1.as_mut(), &probe, None, &tm, 128);
+    let o2 = run_fx(eq2.as_mut(), &probe, None, &tm, 128);
+    let rms1 = (o1.left[2048..].iter().map(|v| v * v).sum::<f64>() / 6144.0).sqrt();
+    let rms2 = (o2.left[2048..].iter().map(|v| v * v).sum::<f64>() / 6144.0).sqrt();
+    let db1 = 20.0 * (rms1 / in_rms).log10();
+    let db2 = 20.0 * (rms2 / in_rms).log10();
+    let err1 = (db1 - analog_db).abs();
+    let err2 = (db2 - analog_db).abs();
+    assert!(
+        err2 < err1 * 0.35 && err2 < 0.8,
+        "Eq 2x must decramp 16 kHz skirt vs 1x: analog={analog_db:.2} dB, 1x={db1:.2} dB (err {err1:.2}), 2x={db2:.2} dB (err {err2:.2})"
+    );
+}
+
+#[test]
+fn dynamic_eq_internal_external_cut_boost_lookahead_and_2x_pdc() {
+    use stemdesk_schema::{DynamicEqBandMode, DynamicEqBandSpec};
+
+    let sr = 48_000u32;
+    let tm = const_tm(120.0);
+    let assets = AssetBank::new();
+
+    let make_band = |hz: f64, range_db: f64| DynamicEqBandSpec {
+        mode: DynamicEqBandMode::Bell,
+        hz: Param::Scalar(hz),
+        q: Param::Scalar(2.0),
+        gain_db: Param::Scalar(0.0),
+        threshold_db: Param::Scalar(-18.0),
+        range_db: Param::Scalar(range_db),
+        ratio: Param::Scalar(4.0),
+        knee_db: 4.0,
+        attack_ms: Param::Scalar(4.0),
+        release_ms: Param::Scalar(60.0),
+        sc_hz: None,
+        sc_q: None,
+        bypass: false,
+    };
+
+    // 1) Exact PDC latency across (lookahead_ms, oversample)
+    for (look_ms, os, expected) in [
+        (0.0, 1u8, 0usize),
+        (0.0, 2, 15),
+        (5.0, 1, 240),
+        (5.0, 2, 255),
+    ] {
+        let fx = CanonicalFx {
+            id: "deq_lat".into(),
+            fx_type: "dynamic_eq".into(),
+            bypass: false,
+            wet: Param::Scalar(1.0),
+            sidechain: None,
+            kind: CanonicalFxKind::DynamicEq {
+                bands: vec![make_band(1000.0, -6.0)],
+                detector: DetectorMode::Rms,
+                lookahead_ms: look_ms,
+                oversample: os,
+            },
+        };
+        let p = build_processor(&fx, sr, 128, &assets).unwrap();
+        assert_eq!(
+            p.latency_samples(),
+            expected,
+            "DynamicEq latency mismatch for look={look_ms}, os={os}"
+        );
+    }
+
+    // 2) Internal dynamic cut: loud 1 kHz (-6 dBFS) gets attenuated, out-of-band 4 kHz untouched
+    let fx_cut = CanonicalFx {
+        id: "deq_cut".into(),
+        fx_type: "dynamic_eq".into(),
+        bypass: false,
+        wet: Param::Scalar(1.0),
+        sidechain: None,
+        kind: CanonicalFxKind::DynamicEq {
+            bands: vec![make_band(1000.0, -12.0)],
+            detector: DetectorMode::Rms,
+            lookahead_ms: 0.0,
+            oversample: 1,
+        },
+    };
+    let mut deq_cut = build_processor(&fx_cut, sr, 128, &assets).unwrap();
+    let loud_1k = sine_buf(1000.0, 0.5, 16_384, sr); // -9 dBFS RMS (> -18 dB thresh)
+    let out_1k = run_fx(deq_cut.as_mut(), &loud_1k, None, &tm, 128);
+    let in_rms_1k = 0.5 / 2.0_f64.sqrt();
+    let out_rms_1k =
+        (out_1k.left[6000..].iter().map(|v| v * v).sum::<f64>() / (16_384 - 6000) as f64).sqrt();
+    let cut_db = 20.0 * (out_rms_1k / in_rms_1k).log10();
+    assert!(
+        cut_db < -4.0,
+        "DynamicEq should cut loud 1 kHz: {cut_db:.2} dB"
+    );
+    let tel = deq_cut.telemetry();
+    assert!(
+        tel.max_gr_db.unwrap_or(0.0) > 4.0,
+        "DynamicEq telemetry max_gr_db missing: {:?}",
+        tel.max_gr_db
+    );
+
+    deq_cut.reset(sr, 128);
+    let loud_4k = sine_buf(4000.0, 0.5, 16_384, sr);
+    let out_4k = run_fx(deq_cut.as_mut(), &loud_4k, None, &tm, 128);
+    let out_rms_4k =
+        (out_4k.left[6000..].iter().map(|v| v * v).sum::<f64>() / (16_384 - 6000) as f64).sqrt();
+    let err_4k_db = 20.0 * (out_rms_4k / in_rms_1k).log10();
+    assert!(
+        err_4k_db.abs() < 0.5,
+        "DynamicEq 1 kHz band should leave 4 kHz untouched: {err_4k_db:.2} dB"
+    );
+
+    // 3) Internal dynamic boost (range_db = +6 dB)
+    let fx_boost = CanonicalFx {
+        id: "deq_boost".into(),
+        fx_type: "dynamic_eq".into(),
+        bypass: false,
+        wet: Param::Scalar(1.0),
+        sidechain: None,
+        kind: CanonicalFxKind::DynamicEq {
+            bands: vec![make_band(1000.0, 6.0)],
+            detector: DetectorMode::Rms,
+            lookahead_ms: 0.0,
+            oversample: 1,
+        },
+    };
+    let mut deq_boost = build_processor(&fx_boost, sr, 128, &assets).unwrap();
+    let out_boost = run_fx(deq_boost.as_mut(), &loud_1k, None, &tm, 128);
+    let boost_rms =
+        (out_boost.left[6000..].iter().map(|v| v * v).sum::<f64>() / (16_384 - 6000) as f64).sqrt();
+    let boost_db = 20.0 * (boost_rms / in_rms_1k).log10();
+    assert!(
+        boost_db > 3.0,
+        "DynamicEq positive range should boost: {boost_db:.2} dB"
+    );
+
+    // 4) External sidechain dynamic ducking: quiet 1 kHz (-32 dBFS) ducks ONLY when SC has 1 kHz
+    let mut deq_sc = build_processor(&fx_cut, sr, 128, &assets).unwrap();
+    let quiet_1k = sine_buf(1000.0, 0.03, 16_384, sr); // -33.5 dBFS RMS (< -18 thresh)
+    let quiet_rms = 0.03 / 2.0_f64.sqrt();
+    let out_sc_1k = run_fx(deq_sc.as_mut(), &quiet_1k, Some(&loud_1k), &tm, 128);
+    let rms_sc_1k =
+        (out_sc_1k.left[6000..].iter().map(|v| v * v).sum::<f64>() / (16_384 - 6000) as f64).sqrt();
+    let sc_cut_db = 20.0 * (rms_sc_1k / quiet_rms).log10();
+    assert!(
+        sc_cut_db < -4.0,
+        "External 1 kHz sidechain should duck quiet 1 kHz audio: {sc_cut_db:.2} dB"
+    );
+
+    deq_sc.reset(sr, 128);
+    let loud_6k = sine_buf(6000.0, 0.5, 16_384, sr);
+    let out_sc_6k = run_fx(deq_sc.as_mut(), &quiet_1k, Some(&loud_6k), &tm, 128);
+    let rms_sc_6k =
+        (out_sc_6k.left[6000..].iter().map(|v| v * v).sum::<f64>() / (16_384 - 6000) as f64).sqrt();
+    let sc_6k_db = 20.0 * (rms_sc_6k / quiet_rms).log10();
+    assert!(
+        sc_6k_db.abs() < 0.5,
+        "Out-of-band 6 kHz sidechain should not duck 1 kHz band: {sc_6k_db:.2} dB"
+    );
+
+    // 5) 2x oversampled decramped DynamicEq at 16 kHz (finite, exact 15-sample PDC, effective cut)
+    let fx_2x = CanonicalFx {
+        id: "deq_2x".into(),
+        fx_type: "dynamic_eq".into(),
+        bypass: false,
+        wet: Param::Scalar(1.0),
+        sidechain: None,
+        kind: CanonicalFxKind::DynamicEq {
+            bands: vec![make_band(16_000.0, -10.0)],
+            detector: DetectorMode::Peak,
+            lookahead_ms: 0.0,
+            oversample: 2,
+        },
+    };
+    let mut deq_2x = build_processor(&fx_2x, sr, 128, &assets).unwrap();
+    assert_eq!(deq_2x.latency_samples(), 15);
+    let loud_16k = sine_buf(16_000.0, 0.5, 16_384, sr);
+    let out_16k = run_fx(deq_2x.as_mut(), &loud_16k, None, &tm, 128);
+    assert!(out_16k.is_all_finite());
+    let rms_16k =
+        (out_16k.left[6000..].iter().map(|v| v * v).sum::<f64>() / (16_384 - 6000) as f64).sqrt();
+    let cut_16k_db = 20.0 * (rms_16k / in_rms_1k).log10();
+    assert!(
+        cut_16k_db < -4.0,
+        "2x DynamicEq should cleanly cut 16 kHz: {cut_16k_db:.2} dB"
+    );
 }

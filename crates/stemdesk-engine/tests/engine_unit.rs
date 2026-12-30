@@ -849,3 +849,224 @@ fn test_batch_reuse_retains_layer_a_across_fx_sweeps() {
     );
     assert_eq!(r2.cache.source_misses, 0);
 }
+
+#[test]
+fn test_phase2_container_and_dynamic_eq_spec_latency_and_preroll() {
+    let json = r#"{
+        "format": 2, "bpm": 120, "bars": 4,
+        "tracks": {
+            "Kick": {
+                "stack": {"voices": [[0, 0.8, 0]], "harmonics": [1]},
+                "notes": [[0, 0.25, 36, 1.0]],
+                "output": "none"
+            },
+            "Lead": {
+                "stack": {"voices": [[0, 0.4, 0]], "harmonics": [1]},
+                "notes": [[0, 8, 60, 0.9]],
+                "fx": [
+                    {"id": "eq1", "type": "eq", "oversample": 1, "bands": [{"mode": "bell", "hz": 1000, "db": 2}]},
+                    {"id": "eq2", "type": "eq", "oversample": 2, "bands": [{"mode": "high_shelf", "hz": 14000, "db": 3}]},
+                    {"id": "deq1", "type": "dynamic_eq", "bands": [{"hz": 200}]},
+                    {"id": "deq2", "type": "dynamic_eq", "key": "Kick", "lookahead_ms": 2.0, "oversample": 2, "bands": [{"hz": 80, "release_ms": 400}]},
+                    {
+                        "id": "par",
+                        "type": "parallel",
+                        "dry_db": 0,
+                        "branches": [
+                            {"id": "a", "fx": [{"type": "saturate", "oversample": 2}, {"type": "saturate", "oversample": 4}]},
+                            {"id": "b", "fx": [{"type": "image", "hz": 200, "phase": "linear"}]},
+                            {"id": "muted_big", "mute": true, "fx": [{"type": "limit", "lookahead_ms": 20.0}]}
+                        ]
+                    },
+                    {
+                        "id": "mb",
+                        "type": "multiband_split",
+                        "wet": 0.5,
+                        "low": {"fx": [{"type": "limit", "lookahead_ms": 5.0, "true_peak": true}]},
+                        "mid": {"fx": [{"type": "saturate", "oversample": 2}]},
+                        "high": {"fx": [{"type": "eq", "oversample": 2, "bands": [{"mode": "high_shelf", "hz": 12000, "db": 2}]}]}
+                    },
+                    {
+                        "id": "ms",
+                        "type": "mid_side",
+                        "mid": {"fx": [{"type": "dynamic_eq", "lookahead_ms": 2.0, "oversample": 2, "bands": [{"hz": 250}]}]},
+                        "side": {"fx": [{"type": "room", "seconds": 1.5}]}
+                    }
+                ]
+            }
+        }
+    }"#;
+    let ir = compile_project(&parse_project(json).unwrap(), Path::new("."), None).unwrap();
+    let sr = ir.sample_rate;
+    let fx = &ir.tracks["Lead"].fx;
+    let assets = stemdesk_dsp::inst::AssetBank::new();
+
+    assert_eq!(fx_spec_latency_samples(&fx[0], sr), 0);
+    assert_eq!(fx_spec_latency_samples(&fx[1], sr), 15);
+    assert_eq!(fx_spec_latency_samples(&fx[2], sr), 0);
+    assert_eq!(fx_spec_latency_samples(&fx[3], sr), 96 + 15);
+    assert_eq!(fx_spec_latency_samples(&fx[4], sr), 512);
+    assert_eq!(fx_spec_latency_samples(&fx[5], sr), 240);
+    assert_eq!(fx_spec_latency_samples(&fx[6], sr), 96 + 15);
+
+    // Exact parity against live stemdesk-dsp processors
+    for slot in fx {
+        let proc = stemdesk_dsp::fx::build_processor(slot, sr, 128, &assets).unwrap();
+        assert_eq!(
+            fx_spec_latency_samples(slot, sr),
+            proc.latency_samples(),
+            "latency mismatch on slot {} ({})",
+            slot.id,
+            slot.fx_type
+        );
+    }
+
+    // Recursive preroll picks up Room inside MidSide & DynamicEq release
+    let dag = compile_dag(&ir, None).unwrap();
+    let mut opts = RenderOptions::new("/tmp/unused".into());
+    opts.bar_range = Some(BarRange {
+        start_bar: 3,
+        end_bar: 4,
+    });
+    opts.fast_range = true;
+    let win = compute_render_window(&ir, &dag, &opts, &BTreeMap::new()).unwrap();
+    assert!(
+        win.preroll_frames >= (1.5 * sr as f64).round() as u64,
+        "expected recursive Room(1.5s) preroll inside MidSide, got {}",
+        win.preroll_frames
+    );
+}
+
+#[test]
+fn test_phase2_output_none_dag_and_solo_sends() {
+    let json = r#"{
+        "format": 2, "bpm": 120, "bars": 2,
+        "tracks": {
+            "GhostKick": {
+                "stack": {"voices": [[0, 0.8, 0]], "harmonics": [1]},
+                "notes": [[0, 0.25, 36, 1.0]],
+                "output": "none"
+            },
+            "SendOnly": {
+                "stack": {"voices": [[0, 0.5, 0]], "harmonics": [1]},
+                "notes": [[0, 2, 60, 0.9]],
+                "output": "none",
+                "sends": {"Verb": 0.0}
+            },
+            "Pad": {
+                "stack": {"voices": [[0, 0.4, 0]], "harmonics": [1]},
+                "notes": [[0, 2, 64, 0.8]],
+                "output": "OtherBus"
+            }
+        },
+        "buses": {
+            "Verb": {"output": "master"},
+            "OtherBus": {"output": "master"}
+        }
+    }"#;
+    let ir = compile_project(&parse_project(json).unwrap(), Path::new("."), None).unwrap();
+
+    // Full DAG: GhostKick & SendOnly are audible (stems exported), neither has MainRoute to master
+    let dag_full = compile_dag(&ir, None).unwrap();
+    assert!(
+        dag_full
+            .audible_nodes
+            .contains(&NodeId::Track("GhostKick".into()))
+    );
+    assert!(
+        dag_full
+            .audible_nodes
+            .contains(&NodeId::Track("SendOnly".into()))
+    );
+    assert!(
+        !dag_full
+            .audio_edges
+            .iter()
+            .any(|e| e.from == NodeId::Track("GhostKick".into()))
+    );
+
+    // Solo SendOnly: Verb is reachable via Send edge and stays active; OtherBus is pruned
+    let dag_solo = compile_dag(&ir, Some(&["SendOnly".to_owned()])).unwrap();
+    assert!(dag_solo.audible_nodes.contains(&NodeId::Bus("Verb".into())));
+    assert!(
+        !dag_solo
+            .audible_nodes
+            .contains(&NodeId::Bus("OtherBus".into()))
+    );
+}
+
+#[test]
+fn test_phase2_container_ir_asset_hash_invalidates_cache() {
+    use stemdesk_engine::cache::compute_node_key;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let ir_path = tmp.path().join("hall.wav");
+    stemdesk_dsp::io::write_wav_f32(&ir_path, &StereoBuffer::zeros(1024, 48_000)).unwrap();
+
+    let json = r#"{
+        "format": 2, "bpm": 120, "bars": 1,
+        "tracks": {
+            "T": {
+                "stack": {"voices": [[0, 0.4, 0]], "harmonics": [1]},
+                "notes": [[0, 1, 60, 0.8]],
+                "fx": [{
+                    "id": "par",
+                    "type": "parallel",
+                    "branches": [{
+                        "id": "wet",
+                        "fx": [{"type": "room", "mode": "conv", "ir_file": "hall.wav", "wet": 1.0}]
+                    }]
+                }]
+            }
+        }
+    }"#;
+    let ir = compile_project(&parse_project(json).unwrap(), tmp.path(), None).unwrap();
+    let node = NodeId::Track("T".into());
+    let pdc_plan = stemdesk_engine::pdc::NodePdcPlan::default();
+    let t = &ir.tracks["T"];
+
+    let k1 = compute_node_key(
+        &ir,
+        128,
+        0,
+        0,
+        ir.total_frames,
+        &node,
+        &pdc_plan,
+        None,
+        &[],
+        &[],
+        &t.fx,
+        &t.gain,
+        &t.pan,
+        &[],
+    )
+    .unwrap();
+
+    // Mutate hall.wav bytes on disk -> container recursive asset hash MUST change node key
+    let mut changed = StereoBuffer::zeros(1024, 48_000);
+    changed.left[0] = 0.75;
+    stemdesk_dsp::io::write_wav_f32(&ir_path, &changed).unwrap();
+
+    let k2 = compute_node_key(
+        &ir,
+        128,
+        0,
+        0,
+        ir.total_frames,
+        &node,
+        &pdc_plan,
+        None,
+        &[],
+        &[],
+        &t.fx,
+        &t.gain,
+        &t.pan,
+        &[],
+    )
+    .unwrap();
+    assert_ne!(
+        k1, k2,
+        "editing IR inside parallel container must invalidate Layer B cache key"
+    );
+}

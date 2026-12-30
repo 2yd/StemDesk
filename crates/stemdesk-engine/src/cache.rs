@@ -215,6 +215,57 @@ fn hash_preset_assets(hw: &mut HashWriter, preset: &CanonicalPreset) -> Result<(
     Ok(())
 }
 
+fn hash_fx_list_assets(
+    hw: &mut HashWriter,
+    fx_list: &[CanonicalFx],
+    resolved_clap_fx: &[(usize, PathBuf, String)],
+) -> Result<(), EngineError> {
+    for (fx_idx, fx) in fx_list.iter().enumerate() {
+        if fx.bypass {
+            continue;
+        }
+        match &fx.kind {
+            CanonicalFxKind::Room {
+                ir_file: Some(p), ..
+            } => {
+                let h = hash_file_bytes(p)?;
+                hw.hash_value(&h);
+            }
+            CanonicalFxKind::Clap { preset, .. } => {
+                hash_preset_assets(hw, preset)?;
+                if let Some((_, bundle, id)) =
+                    resolved_clap_fx.iter().find(|(i, _, _)| *i == fx_idx)
+                {
+                    hash_clap_binary(hw, bundle, id)?;
+                }
+            }
+            CanonicalFxKind::Parallel { branches, .. } => {
+                for b in branches {
+                    if !b.mute {
+                        hash_fx_list_assets(hw, &b.fx, &[])?;
+                    }
+                }
+            }
+            CanonicalFxKind::MultibandSplit { low, mid, high, .. } => {
+                for b in [low, mid, high] {
+                    if !b.mute {
+                        hash_fx_list_assets(hw, &b.fx, &[])?;
+                    }
+                }
+            }
+            CanonicalFxKind::MidSide { mid, side } => {
+                for ch in [mid, side] {
+                    if !ch.mute {
+                        hash_fx_list_assets(hw, &ch.fx, &[])?;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 /// Computes the Layer A BLAKE3 cache key for a track's dry source buffer.
 #[allow(clippy::too_many_arguments)]
 pub fn compute_source_key(
@@ -339,28 +390,7 @@ pub fn compute_node_key(
     }
 
     hw.json(fx_list)?;
-    for (fx_idx, fx) in fx_list.iter().enumerate() {
-        if fx.bypass {
-            continue;
-        }
-        match &fx.kind {
-            CanonicalFxKind::Room {
-                ir_file: Some(p), ..
-            } => {
-                let h = hash_file_bytes(p)?;
-                hw.hash_value(&h);
-            }
-            CanonicalFxKind::Clap { preset, .. } => {
-                hash_preset_assets(&mut hw, preset)?;
-                if let Some((_, bundle, id)) =
-                    resolved_clap_fx.iter().find(|(i, _, _)| *i == fx_idx)
-                {
-                    hash_clap_binary(&mut hw, bundle, id)?;
-                }
-            }
-            _ => {}
-        }
-    }
+    hash_fx_list_assets(&mut hw, fx_list, resolved_clap_fx)?;
 
     hw.json(gain)?;
     hw.json(pan)?;

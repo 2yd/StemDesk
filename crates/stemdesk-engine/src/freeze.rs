@@ -369,6 +369,16 @@ pub fn freeze_project(
             }
         }
         ProjectDocument::V2(p) => {
+            let is_source_target = |t: &str| {
+                t.starts_with("modular.")
+                    || t.starts_with("drum_rack.")
+                    || t.starts_with("clap.")
+                    || t.starts_with("stack.")
+                    || t.starts_with("sampler.")
+                    || t.starts_with("clips.")
+                    || t.starts_with("patch.")
+            };
+            let mut removed_track_macros: BTreeSet<(String, String)> = BTreeSet::new();
             for id in &selected_tracks {
                 if let Some(t) = p.tracks.get_mut(id) {
                     t.clips = None;
@@ -378,7 +388,19 @@ pub fn freeze_project(
                     t.drum_rack = None;
                     t.clap = None;
                     t.patch = None;
-                    t.macros.clear();
+                    t.macros.retain(|m_name, entry| {
+                        let keep = match entry {
+                            stemdesk_schema::TrackMacroEntry::SurgeScalar(_) => false,
+                            stemdesk_schema::TrackMacroEntry::Native(spec) => {
+                                spec.bindings.retain(|b| !is_source_target(&b.target));
+                                !spec.bindings.is_empty()
+                            }
+                        };
+                        if !keep {
+                            removed_track_macros.insert((id.clone(), m_name.clone()));
+                        }
+                        keep
+                    });
                     t.midi = None;
                     t.midi_track = None;
                     t.notes = None;
@@ -386,6 +408,20 @@ pub fn freeze_project(
                     t.file = Some(format!("audio/{id}.wav"));
                 }
             }
+            for macro_spec in p.macros.values_mut() {
+                macro_spec.bindings.retain(|b| {
+                    let hits_frozen_source = selected_tracks.iter().any(|id| {
+                        b.target
+                            .strip_prefix(&format!("tracks.{id}."))
+                            .is_some_and(is_source_target)
+                    });
+                    let hits_removed_macro = removed_track_macros
+                        .iter()
+                        .any(|(id, m)| b.target == format!("tracks.{id}.macros.{m}.value"));
+                    !hits_frozen_source && !hits_removed_macro
+                });
+            }
+            p.macros.retain(|_, spec| !spec.bindings.is_empty());
         }
     }
 

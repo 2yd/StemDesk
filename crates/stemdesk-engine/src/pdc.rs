@@ -429,11 +429,26 @@ pub fn fx_spec_latency_samples(fx: &CanonicalFx, sample_rate: u32) -> usize {
         return 0;
     }
     let sr = sample_rate as f64;
+    let chain_latency = |list: &[CanonicalFx]| -> usize {
+        list.iter()
+            .filter(|child| !child.bypass)
+            .map(|child| fx_spec_latency_samples(child, sample_rate))
+            .sum()
+    };
     match &fx.kind {
         CanonicalFxKind::Image {
             phase: ImagePhase::Linear,
             ..
         } => 512,
+        CanonicalFxKind::Eq { oversample, .. } => oversampler_latency_samples(*oversample),
+        CanonicalFxKind::DynamicEq {
+            lookahead_ms,
+            oversample,
+            ..
+        } => {
+            ((lookahead_ms * sr) / 1000.0).round() as usize
+                + oversampler_latency_samples(*oversample)
+        }
         CanonicalFxKind::Saturate { oversample, .. }
         | CanonicalFxKind::MultibandDrive { oversample, .. }
         | CanonicalFxKind::Clipper { oversample, .. } => oversampler_latency_samples(*oversample),
@@ -450,6 +465,24 @@ pub fn fx_spec_latency_samples(fx: &CanonicalFx, sample_rate: u32) -> usize {
             let requested = ((lookahead_ms * sr) / 1000.0).round() as usize;
             requested.max(fir_delay + 4)
         }
+        CanonicalFxKind::Parallel { branches, .. } => branches
+            .iter()
+            .filter(|b| !b.mute)
+            .map(|b| chain_latency(&b.fx))
+            .max()
+            .unwrap_or(0),
+        CanonicalFxKind::MultibandSplit { low, mid, high, .. } => [low, mid, high]
+            .into_iter()
+            .filter(|b| !b.mute)
+            .map(|b| chain_latency(&b.fx))
+            .max()
+            .unwrap_or(0),
+        CanonicalFxKind::MidSide { mid, side } => [mid, side]
+            .into_iter()
+            .filter(|ch| !ch.mute)
+            .map(|ch| chain_latency(&ch.fx))
+            .max()
+            .unwrap_or(0),
         _ => 0,
     }
 }

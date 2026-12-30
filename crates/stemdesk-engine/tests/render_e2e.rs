@@ -329,3 +329,148 @@ fn clip_seeking_respects_reverse_fades_pitch_and_cache_invalidation() {
     let new = read_audio(&opts.output_dir.join("mix.wav"), 48000).unwrap();
     assert_ne!(new.left, slice.left);
 }
+
+#[test]
+fn test_e2e_phase2_containers_macros_output_none_dynamic_eq_and_freeze() {
+    let tmp = tempfile::tempdir().unwrap();
+    let project_path = tmp.path().join("phase2.json");
+    let cache_dir = tmp.path().join(".cache");
+
+    let json = r#"{
+        "format": 2,
+        "bpm": 120,
+        "bars": 2,
+        "tail": 0.25,
+        "fx_chains": {
+            "warmth": {
+                "params": {"drive": "sat.drive"},
+                "fx": [
+                    {"id": "sat", "type": "saturate", "drive": 3.0, "oversample": 2}
+                ]
+            }
+        },
+        "macros": {
+            "intensity": {
+                "value": 0.6,
+                "bindings": [
+                    {"target": "tracks.Bass.macros.grit.value", "min": 0.2, "max": 1.0}
+                ]
+            }
+        },
+        "tracks": {
+            "GhostKick": {
+                "stack": {"voices": [[0, 0.95, 0]], "harmonics": [1.0], "release": 30},
+                "notes": [[0, 0.25, 36, 1.0], [1, 0.25, 36, 1.0], [2, 0.25, 36, 1.0], [3, 0.25, 36, 1.0],
+                          [4, 0.25, 36, 1.0], [5, 0.25, 36, 1.0], [6, 0.25, 36, 1.0], [7, 0.25, 36, 1.0]],
+                "output": "none"
+            },
+            "Bass": {
+                "notes": [[0, 7.5, 36, 0.9]],
+                "output": "MixBus",
+                "modular": {
+                    "nodes": {
+                        "p": {"type": "pitch"},
+                        "o": {"type": "osc", "wave": "saw", "freq": "p"},
+                        "f": {"type": "svf", "input": "o", "mode": "lp", "hz": 300}
+                    },
+                    "output": "f"
+                },
+                "fx": [
+                    {"id": "w", "type": "fx_chain", "name": "warmth", "params": {"drive": 4.0}},
+                    {
+                        "id": "deq",
+                        "type": "dynamic_eq",
+                        "key": "GhostKick",
+                        "lookahead_ms": 2.0,
+                        "oversample": 2,
+                        "bands": [
+                            {"mode": "bell", "hz": 65, "q": 1.2, "threshold_db": -30, "range_db": -10, "ratio": 6, "attack_ms": 2, "release_ms": 80}
+                        ]
+                    },
+                    {
+                        "id": "par",
+                        "type": "parallel",
+                        "dry_db": -3.0,
+                        "branches": [
+                            {"id": "drive", "gain": -6.0, "fx": [{"type": "clipper", "oversample": 2}]}
+                        ]
+                    },
+                    {
+                        "id": "mb",
+                        "type": "multiband_split",
+                        "wet": 0.5,
+                        "low": {"fx": [{"type": "duck", "key": "GhostKick", "threshold": -30, "depth": 8}]},
+                        "mid": {"fx": [{"type": "saturate", "drive": 4, "oversample": 2}]},
+                        "high": {"fx": [{"type": "eq", "oversample": 2, "bands": [{"mode": "high_shelf", "hz": 12000, "db": 2}]}]}
+                    },
+                    {
+                        "id": "ms",
+                        "type": "mid_side",
+                        "mid": {"fx": [{"type": "eq", "oversample": 2, "bands": [{"mode": "bell", "hz": 120, "db": 1}]}]},
+                        "side": {"fx": [{"type": "hp", "hz": 180}]}
+                    }
+                ],
+                "macros": {
+                    "grit": {
+                        "value": 0.0,
+                        "bindings": [
+                            {"target": "modular.nodes.f.hz", "min": 200, "max": 2000, "curve": "exp"},
+                            {"target": "fx.w__sat.drive", "min": 2.0, "max": 10.0}
+                        ]
+                    }
+                }
+            }
+        },
+        "buses": {
+            "MixBus": {"output": "master"}
+        }
+    }"#;
+    std::fs::write(&project_path, json).unwrap();
+    let (doc, ir) = compile_and_validate(&project_path).unwrap();
+
+    // 1. Cold render
+    let out1 = tmp.path().join("p2_cold");
+    let mut o1 = RenderOptions::new(out1.clone());
+    o1.cache_dir = Some(cache_dir.clone());
+    let rep1 = render_project(&project_path, &doc, &ir, &o1).unwrap();
+    assert!(out1.join("mix.wav").is_file());
+    assert!(out1.join("tracks/GhostKick.wav").is_file());
+    assert!(out1.join("tracks/Bass.wav").is_file());
+    // Exact Bass PDC: w__sat(15) + deq(96+15=111) + par(15) + mb(15) + ms(15) = 171 samples
+    assert_eq!(rep1.pdc.total_samples, 15 + (96 + 15) + 15 + 15 + 15);
+    let deq_tele = rep1.fx_telemetry["Bass"]
+        .iter()
+        .find(|t| t.fx_id == "deq")
+        .expect("DynamicEq telemetry present");
+    assert!(
+        deq_tele.max_gr_db.unwrap_or(0.0) > 0.5,
+        "expected DynamicEq sidechain attenuation > 0.5 dB, got {deq_tele:?}"
+    );
+
+    // 2. Warm cached render is byte-identical
+    let out2 = tmp.path().join("p2_warm");
+    let mut o2 = RenderOptions::new(out2.clone());
+    o2.cache_dir = Some(cache_dir.clone());
+    let rep2 = render_project(&project_path, &doc, &ir, &o2).unwrap();
+    assert!(rep2.cache.node_hits >= 2);
+    assert_eq!(
+        std::fs::read(out1.join("mix.wav")).unwrap(),
+        std::fs::read(out2.join("mix.wav")).unwrap()
+    );
+
+    // 3. Partial freeze of macro-driven modular Bass track preserves FX macro & validates cleanly
+    let freeze_dir = tmp.path().join("p2_frozen");
+    let mut fopts = FreezeOptions::default_enabled();
+    fopts.tracks = Some(vec!["Bass".into()]);
+    fopts.cache_dir = Some(cache_dir);
+    freeze_project(&project_path, &doc, &ir, &freeze_dir, &fopts).unwrap();
+    assert!(freeze_dir.join("audio/Bass.wav").is_file());
+    let (fdoc, fir) = compile_and_validate(&freeze_dir.join("frozen.json")).unwrap();
+    assert!(
+        fir.tracks["Bass"].macros.contains_key("grit"),
+        "FX-targeting native macro must survive track freeze"
+    );
+    let mut o3 = RenderOptions::new(tmp.path().join("p2_from_frozen"));
+    o3.use_cache = false;
+    render_project(&freeze_dir.join("frozen.json"), &fdoc, &fir, &o3).unwrap();
+}
