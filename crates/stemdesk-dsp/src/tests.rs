@@ -4382,3 +4382,171 @@ fn dynamic_eq_internal_external_cut_boost_lookahead_and_2x_pdc() {
         "2x DynamicEq should cleanly cut 16 kHz: {cut_16k_db:.2} dB"
     );
 }
+
+#[test]
+fn muted_container_branches_skip_building_processors_and_ir_assets() {
+    use std::path::PathBuf;
+    use stemdesk_schema::{CanonicalFxBranch, CanonicalMidSideChannel};
+
+    let sr = 48_000u32;
+    let tm = const_tm(120.0);
+    // Empty AssetBank: any attempt to instantiate the muted convolution room must fail!
+    let empty_assets = AssetBank::new();
+
+    let missing_conv_room = CanonicalFx {
+        id: "muted_conv".into(),
+        fx_type: "room".into(),
+        bypass: false,
+        wet: Param::Scalar(1.0),
+        sidechain: None,
+        kind: CanonicalFxKind::Room {
+            mode: RoomMode::Conv,
+            seconds: 1.5,
+            pre_delay_ms: 0.0,
+            ir_file: Some(PathBuf::from("missing_muted_ir.wav")),
+            hp_hz: 80.0,
+            lp_hz: 12_000.0,
+            damping_hz: Param::Scalar(8_000.0),
+            width: Param::Scalar(1.0),
+            seed: 1,
+        },
+    };
+    let muted_sat_4x = CanonicalFx {
+        id: "muted_sat".into(),
+        fx_type: "saturate".into(),
+        bypass: false,
+        wet: Param::Scalar(1.0),
+        sidechain: None,
+        kind: CanonicalFxKind::Saturate {
+            drive: Param::Scalar(6.0),
+            trim: Param::Scalar(0.0),
+            mode: SaturateMode::Tanh,
+            oversample: 4, // 23 samples if built; muted branch must contribute 0 latency
+        },
+    };
+
+    let tone = sine_buf(440.0, 0.5, 2048, sr);
+
+    // 1) Parallel: live unity branch + muted branch with missing IR & 4x saturate
+    let fx_par = CanonicalFx {
+        id: "par_muted".into(),
+        fx_type: "parallel".into(),
+        bypass: false,
+        wet: Param::Scalar(1.0),
+        sidechain: None,
+        kind: CanonicalFxKind::Parallel {
+            dry_db: None,
+            branches: vec![
+                CanonicalFxBranch {
+                    id: "live".into(),
+                    gain: Param::Scalar(0.0),
+                    pan: Param::Scalar(0.0),
+                    mute: false,
+                    phase_invert: false,
+                    fx: vec![],
+                },
+                CanonicalFxBranch {
+                    id: "muted_conv_branch".into(),
+                    gain: Param::Scalar(0.0),
+                    pan: Param::Scalar(0.0),
+                    mute: true,
+                    phase_invert: false,
+                    fx: vec![missing_conv_room.clone(), muted_sat_4x.clone()],
+                },
+            ],
+        },
+    };
+    let mut par = build_processor(&fx_par, sr, 128, &empty_assets)
+        .expect("Parallel must skip building muted branch processors");
+    assert_eq!(par.latency_samples(), 0);
+    let par_out = run_fx(par.as_mut(), &tone, None, &tm, 128);
+    assert!(par_out.is_all_finite());
+    let par_err = tone
+        .left
+        .iter()
+        .zip(&par_out.left)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0_f64, f64::max);
+    assert!(par_err < 1e-14, "Parallel live unity mismatch: {par_err}");
+
+    // 2) MultibandSplit: muted high band with missing IR & 4x saturate
+    let fx_mb = CanonicalFx {
+        id: "mb_muted".into(),
+        fx_type: "multiband_split".into(),
+        bypass: false,
+        wet: Param::Scalar(1.0),
+        sidechain: None,
+        kind: CanonicalFxKind::MultibandSplit {
+            low_hz: 180.0,
+            high_hz: 2400.0,
+            low: CanonicalFxBranch {
+                id: "low".into(),
+                gain: Param::Scalar(0.0),
+                pan: Param::Scalar(0.0),
+                mute: false,
+                phase_invert: false,
+                fx: vec![],
+            },
+            mid: CanonicalFxBranch {
+                id: "mid".into(),
+                gain: Param::Scalar(0.0),
+                pan: Param::Scalar(0.0),
+                mute: false,
+                phase_invert: false,
+                fx: vec![],
+            },
+            high: CanonicalFxBranch {
+                id: "high".into(),
+                gain: Param::Scalar(0.0),
+                pan: Param::Scalar(0.0),
+                mute: true,
+                phase_invert: false,
+                fx: vec![missing_conv_room.clone(), muted_sat_4x.clone()],
+            },
+            wet: Param::Scalar(1.0),
+        },
+    };
+    let mut mb = build_processor(&fx_mb, sr, 128, &empty_assets)
+        .expect("MultibandSplit must skip building muted band processors");
+    assert_eq!(mb.latency_samples(), 0);
+    let mb_out = run_fx(mb.as_mut(), &tone, None, &tm, 128);
+    assert!(mb_out.is_all_finite());
+    mb.reset(sr, 128);
+    assert_eq!(mb.latency_samples(), 0);
+
+    // 3) MidSide: muted side channel with missing IR & 4x saturate
+    let fx_ms = CanonicalFx {
+        id: "ms_muted".into(),
+        fx_type: "mid_side".into(),
+        bypass: false,
+        wet: Param::Scalar(1.0),
+        sidechain: None,
+        kind: CanonicalFxKind::MidSide {
+            mid: CanonicalMidSideChannel {
+                gain: Param::Scalar(0.0),
+                mute: false,
+                fx: vec![],
+            },
+            side: CanonicalMidSideChannel {
+                gain: Param::Scalar(0.0),
+                mute: true,
+                fx: vec![missing_conv_room, muted_sat_4x],
+            },
+        },
+    };
+    let mut ms = build_processor(&fx_ms, sr, 128, &empty_assets)
+        .expect("MidSide must skip building muted channel processors");
+    assert_eq!(ms.latency_samples(), 0);
+    let ms_out = run_fx(ms.as_mut(), &tone, None, &tm, 128);
+    assert!(ms_out.is_all_finite());
+    let ms_err = tone
+        .left
+        .iter()
+        .zip(&ms_out.left)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0_f64, f64::max);
+    assert!(
+        ms_err < 1e-14,
+        "MidSide mono pass-through mismatch: {ms_err}"
+    );
+}

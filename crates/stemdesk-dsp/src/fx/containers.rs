@@ -81,25 +81,28 @@ impl CompiledBranch {
         max_block_size: usize,
         assets: &AssetBank,
     ) -> Result<Self, DspError> {
-        let mut slots = Vec::with_capacity(fx_specs.len());
+        let mut slots = Vec::new();
         let mut cur_lat = 0usize;
-        for f in fx_specs {
-            if f.bypass {
-                continue;
+        if !mute {
+            slots.reserve(fx_specs.len());
+            for f in fx_specs {
+                if f.bypass {
+                    continue;
+                }
+                let proc = build_processor(f, sr, max_block_size, assets)?;
+                let latency = proc.latency_samples();
+                let has_sidechain = f.sidechain.is_some();
+                let sc_delay = StereoIntDelay::new(if has_sidechain { cur_lat } else { 0 });
+                slots.push(CompiledSlot {
+                    proc,
+                    has_sidechain,
+                    latency,
+                    sc_delay,
+                });
+                cur_lat += latency;
             }
-            let proc = build_processor(f, sr, max_block_size, assets)?;
-            let latency = proc.latency_samples();
-            let has_sidechain = f.sidechain.is_some();
-            let sc_delay = StereoIntDelay::new(if has_sidechain { cur_lat } else { 0 });
-            slots.push(CompiledSlot {
-                proc,
-                has_sidechain,
-                latency,
-                sc_delay,
-            });
-            cur_lat += latency;
         }
-        let mbs = max_block_size.max(1);
+        let mbs = if mute { 0 } else { max_block_size.max(1) };
         Ok(Self {
             slots,
             branch_latency: cur_lat,
@@ -118,6 +121,11 @@ impl CompiledBranch {
     }
 
     fn reset(&mut self, sr: u32, max_block_size: usize) {
+        if self.mute {
+            self.branch_latency = 0;
+            self.align_delay = StereoIntDelay::new(0);
+            return;
+        }
         let mut cur_lat = 0usize;
         for slot in &mut self.slots {
             slot.proc.reset(sr, max_block_size);
@@ -539,9 +547,15 @@ impl AudioProcessor for MultibandSplitFx {
             self.dry_l.resize(n, 0.0);
             self.dry_r.resize(n, 0.0);
         }
-        self.low.ensure_len(n);
-        self.mid.ensure_len(n);
-        self.high.ensure_len(n);
+        if !self.low.mute {
+            self.low.ensure_len(n);
+        }
+        if !self.mid.mute {
+            self.mid.ensure_len(n);
+        }
+        if !self.high.mute {
+            self.high.ensure_len(n);
+        }
 
         for i in 0..n {
             let il = io.left[i];
@@ -550,12 +564,18 @@ impl AudioProcessor for MultibandSplitFx {
 
             let (ll, ml, hl) = self.xover_l.split(il);
             let (lr, mr, hr) = self.xover_r.split(ir);
-            self.low.work_l[i] = ll;
-            self.low.work_r[i] = lr;
-            self.mid.work_l[i] = ml;
-            self.mid.work_r[i] = mr;
-            self.high.work_l[i] = hl;
-            self.high.work_r[i] = hr;
+            if !self.low.mute {
+                self.low.work_l[i] = ll;
+                self.low.work_r[i] = lr;
+            }
+            if !self.mid.mute {
+                self.mid.work_l[i] = ml;
+                self.mid.work_r[i] = mr;
+            }
+            if !self.high.mute {
+                self.high.work_l[i] = hl;
+                self.high.work_r[i] = hr;
+            }
 
             let (dl, dr) = self.dry_lr4_delay.push_pop(ll + ml + hl, lr + mr + hr);
             self.dry_l[i] = dl;
@@ -685,8 +705,12 @@ impl AudioProcessor for MidSideFx {
         if n == 0 {
             return;
         }
-        self.mid.ensure_len(n);
-        self.side.ensure_len(n);
+        if !self.mid.mute {
+            self.mid.ensure_len(n);
+        }
+        if !self.side.mute {
+            self.side.ensure_len(n);
+        }
 
         for i in 0..n {
             let il = io.left[i];
@@ -694,10 +718,14 @@ impl AudioProcessor for MidSideFx {
             self.stats.record_in(il, ir);
             let m = 0.5 * (il + ir);
             let s = 0.5 * (il - ir);
-            self.mid.work_l[i] = m;
-            self.mid.work_r[i] = m;
-            self.side.work_l[i] = s;
-            self.side.work_r[i] = s;
+            if !self.mid.mute {
+                self.mid.work_l[i] = m;
+                self.mid.work_r[i] = m;
+            }
+            if !self.side.mute {
+                self.side.work_l[i] = s;
+                self.side.work_r[i] = s;
+            }
         }
 
         if !self.mid.mute {

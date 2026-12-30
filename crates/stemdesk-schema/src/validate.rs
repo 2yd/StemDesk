@@ -252,7 +252,145 @@ fn rewrite_preset_ref(preset: &mut PresetRef, old_base: &Path, new_base: &Path) 
     }
 }
 
-fn rewrite_fx_paths(fx_list: &mut [FxSpec], old_base: &Path, new_base: &Path) {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FxPathFieldKind {
+    None,
+    AssetPath,
+    ClapPluginPath,
+    PresetRefPath,
+}
+
+fn find_fx_spec_by_seg<'a>(fx_list: &'a [FxSpec], seg: &str) -> Option<&'a FxSpec> {
+    if let Ok(idx) = seg.parse::<usize>()
+        && let Some(item) = fx_list.get(idx)
+    {
+        return Some(item);
+    }
+    for (i, item) in fx_list.iter().enumerate() {
+        if fx_spec_id(item) == Some(seg) {
+            return Some(item);
+        }
+        if fx_spec_id(item).is_none() && format!("{}_{i}", fx_spec_type_name(item)) == seg {
+            return Some(item);
+        }
+    }
+    None
+}
+
+fn find_branch_spec_by_seg<'a>(
+    branches: &'a [FxBranchSpec],
+    seg: &str,
+) -> Option<&'a FxBranchSpec> {
+    if let Ok(idx) = seg.parse::<usize>()
+        && let Some(item) = branches.get(idx)
+    {
+        return Some(item);
+    }
+    for (i, item) in branches.iter().enumerate() {
+        if item.id.as_deref() == Some(seg) {
+            return Some(item);
+        }
+        if item.id.is_none() && format!("branch_{i}") == seg {
+            return Some(item);
+        }
+    }
+    None
+}
+
+fn resolve_fx_target_path_kind(
+    fx_list: &[FxSpec],
+    segs: &[&str],
+    fx_chains: &BTreeMap<String, FxChainSpec>,
+    visited: &mut BTreeSet<String>,
+) -> FxPathFieldKind {
+    if segs.len() < 2 {
+        return FxPathFieldKind::None;
+    }
+    let Some(slot) = find_fx_spec_by_seg(fx_list, segs[0]) else {
+        return FxPathFieldKind::None;
+    };
+    let rest = &segs[1..];
+    match (slot, rest) {
+        (FxSpec::Room { .. }, ["ir_file"]) => FxPathFieldKind::AssetPath,
+        (FxSpec::Clap(_), ["plugin"]) => FxPathFieldKind::ClapPluginPath,
+        (FxSpec::Clap(_), ["preset"]) => FxPathFieldKind::PresetRefPath,
+        (FxSpec::Clap(_), ["preset", "surge_fxp" | "clap_state"]) => FxPathFieldKind::AssetPath,
+        (FxSpec::Parallel { branches, .. }, ["branches", branch_seg, "fx", sub @ ..])
+            if !sub.is_empty() =>
+        {
+            let Some(branch) = find_branch_spec_by_seg(branches, branch_seg) else {
+                return FxPathFieldKind::None;
+            };
+            resolve_fx_target_path_kind(&branch.fx, sub, fx_chains, visited)
+        }
+        (FxSpec::MultibandSplit { low, mid, high, .. }, [band_seg, "fx", sub @ ..])
+            if !sub.is_empty() =>
+        {
+            let band = match *band_seg {
+                "low" => low,
+                "mid" => mid,
+                "high" => high,
+                _ => return FxPathFieldKind::None,
+            };
+            resolve_fx_target_path_kind(&band.fx, sub, fx_chains, visited)
+        }
+        (FxSpec::MidSide { mid, side, .. }, [ch_seg, "fx", sub @ ..]) if !sub.is_empty() => {
+            let ch = match *ch_seg {
+                "mid" => mid,
+                "side" => side,
+                _ => return FxPathFieldKind::None,
+            };
+            resolve_fx_target_path_kind(&ch.fx, sub, fx_chains, visited)
+        }
+        (FxSpec::FxChain { name, .. }, ["params", inner_param]) => {
+            let Some(inner_chain) = fx_chains.get(name) else {
+                return FxPathFieldKind::None;
+            };
+            let Some(inner_targets) = inner_chain.params.get(*inner_param) else {
+                return FxPathFieldKind::None;
+            };
+            if !visited.insert(name.clone()) {
+                return FxPathFieldKind::None;
+            }
+            let kind =
+                resolve_fx_chain_targets_kind(inner_chain, inner_targets, fx_chains, visited);
+            visited.remove(name);
+            kind
+        }
+        _ => FxPathFieldKind::None,
+    }
+}
+
+fn resolve_fx_chain_targets_kind(
+    chain: &FxChainSpec,
+    targets: &ParamTargets,
+    fx_chains: &BTreeMap<String, FxChainSpec>,
+    visited: &mut BTreeSet<String>,
+) -> FxPathFieldKind {
+    match targets {
+        ParamTargets::Single(t) => {
+            let segs: Vec<&str> = t.split('.').collect();
+            resolve_fx_target_path_kind(&chain.fx, &segs, fx_chains, visited)
+        }
+        ParamTargets::Multiple(list) => {
+            for t in list {
+                let segs: Vec<&str> = t.split('.').collect();
+                let kind = resolve_fx_target_path_kind(&chain.fx, &segs, fx_chains, visited);
+                if kind != FxPathFieldKind::None {
+                    return kind;
+                }
+            }
+            FxPathFieldKind::None
+        }
+    }
+}
+
+fn rewrite_fx_paths(
+    fx_list: &mut [FxSpec],
+    fx_chains: &BTreeMap<String, FxChainSpec>,
+    old_base: &Path,
+    new_base: &Path,
+) {
     for fx in fx_list {
         match fx {
             FxSpec::Room {
@@ -266,19 +404,56 @@ fn rewrite_fx_paths(fx_list: &mut [FxSpec], old_base: &Path, new_base: &Path) {
                     rewrite_preset_ref(preset, old_base, new_base);
                 }
             }
+            FxSpec::FxChain { name, params, .. } => {
+                if let Some(chain) = fx_chains.get(name) {
+                    for (param_name, override_val) in params.iter_mut() {
+                        let Some(targets) = chain.params.get(param_name) else {
+                            continue;
+                        };
+                        let mut visited = BTreeSet::new();
+                        visited.insert(name.clone());
+                        match resolve_fx_chain_targets_kind(chain, targets, fx_chains, &mut visited)
+                        {
+                            FxPathFieldKind::None => {}
+                            FxPathFieldKind::AssetPath => {
+                                if let serde_json::Value::String(s) = override_val {
+                                    rewrite_rel(s, old_base, new_base);
+                                }
+                            }
+                            FxPathFieldKind::ClapPluginPath => {
+                                if let serde_json::Value::String(s) = override_val
+                                    && is_filesystem_plugin_path(s)
+                                {
+                                    rewrite_rel(s, old_base, new_base);
+                                }
+                            }
+                            FxPathFieldKind::PresetRefPath => {
+                                if let Ok(mut preset) =
+                                    serde_json::from_value::<PresetRef>(override_val.clone())
+                                {
+                                    rewrite_preset_ref(&mut preset, old_base, new_base);
+                                    if let Ok(rewritten) = serde_json::to_value(preset) {
+                                        *override_val = rewritten;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             FxSpec::Parallel { branches, .. } => {
                 for b in branches {
-                    rewrite_fx_paths(&mut b.fx, old_base, new_base);
+                    rewrite_fx_paths(&mut b.fx, fx_chains, old_base, new_base);
                 }
             }
             FxSpec::MultibandSplit { low, mid, high, .. } => {
-                rewrite_fx_paths(&mut low.fx, old_base, new_base);
-                rewrite_fx_paths(&mut mid.fx, old_base, new_base);
-                rewrite_fx_paths(&mut high.fx, old_base, new_base);
+                rewrite_fx_paths(&mut low.fx, fx_chains, old_base, new_base);
+                rewrite_fx_paths(&mut mid.fx, fx_chains, old_base, new_base);
+                rewrite_fx_paths(&mut high.fx, fx_chains, old_base, new_base);
             }
             FxSpec::MidSide { mid, side, .. } => {
-                rewrite_fx_paths(&mut mid.fx, old_base, new_base);
-                rewrite_fx_paths(&mut side.fx, old_base, new_base);
+                rewrite_fx_paths(&mut mid.fx, fx_chains, old_base, new_base);
+                rewrite_fx_paths(&mut side.fx, fx_chains, old_base, new_base);
             }
             _ => {}
         }
@@ -312,6 +487,7 @@ pub fn rewrite_project_paths(
             }
         }
         ProjectDocument::V2(p) => {
+            let fx_chains_snapshot = p.fx_chains.clone();
             for (name, t) in &mut p.tracks {
                 if !skip_frozen_track_sources.contains(name) {
                     if let Some(f) = &mut t.file {
@@ -344,15 +520,15 @@ pub fn rewrite_project_paths(
                         }
                     }
                 }
-                rewrite_fx_paths(&mut t.fx, old_base, new_base);
+                rewrite_fx_paths(&mut t.fx, &fx_chains_snapshot, old_base, new_base);
             }
             for c in p.fx_chains.values_mut() {
-                rewrite_fx_paths(&mut c.fx, old_base, new_base);
+                rewrite_fx_paths(&mut c.fx, &fx_chains_snapshot, old_base, new_base);
             }
             for b in p.buses.values_mut() {
-                rewrite_fx_paths(&mut b.fx, old_base, new_base);
+                rewrite_fx_paths(&mut b.fx, &fx_chains_snapshot, old_base, new_base);
             }
-            rewrite_fx_paths(&mut p.master.fx, old_base, new_base);
+            rewrite_fx_paths(&mut p.master.fx, &fx_chains_snapshot, old_base, new_base);
         }
     }
 }
@@ -4993,6 +5169,45 @@ fn fx_spec_type_name(fx: &FxSpec) -> &'static str {
     }
 }
 
+fn fx_spec_id(fx: &FxSpec) -> Option<&str> {
+    match fx {
+        FxSpec::Hp { id, .. }
+        | FxSpec::Lp { id, .. }
+        | FxSpec::Bp { id, .. }
+        | FxSpec::Notch { id, .. }
+        | FxSpec::Bell { id, .. }
+        | FxSpec::LowShelf { id, .. }
+        | FxSpec::HighShelf { id, .. }
+        | FxSpec::Allpass { id, .. }
+        | FxSpec::Eq { id, .. }
+        | FxSpec::DynamicEq { id, .. }
+        | FxSpec::Sweep { id, .. }
+        | FxSpec::Gain { id, .. }
+        | FxSpec::Width { id, .. }
+        | FxSpec::Image { id, .. }
+        | FxSpec::DcBlock { id, .. }
+        | FxSpec::Saturate { id, .. }
+        | FxSpec::Bitcrush { id, .. }
+        | FxSpec::Ott { id, .. }
+        | FxSpec::Transient { id, .. }
+        | FxSpec::Clipper { id, .. }
+        | FxSpec::Chorus { id, .. }
+        | FxSpec::Phaser { id, .. }
+        | FxSpec::Diffuser { id, .. }
+        | FxSpec::MultibandDrive { id, .. }
+        | FxSpec::Compress { id, .. }
+        | FxSpec::Duck { id, .. }
+        | FxSpec::Limit { id, .. }
+        | FxSpec::Delay { id, .. }
+        | FxSpec::Room { id, .. }
+        | FxSpec::FxChain { id, .. }
+        | FxSpec::Parallel { id, .. }
+        | FxSpec::MultibandSplit { id, .. }
+        | FxSpec::MidSide { id, .. } => id.as_deref(),
+        FxSpec::Clap(c) => c.id.as_deref(),
+    }
+}
+
 fn fx_spec_id_mut(fx: &mut FxSpec) -> &mut Option<String> {
     match fx {
         FxSpec::Hp { id, .. }
@@ -5381,10 +5596,13 @@ fn splice_json_path(
             continue;
         }
 
-        // Special-case CLAP FX `params.<key>` inside an FX slot
+        // Special-case CLAP FX / nested fx_chain `params.<key>` inside an FX slot
         if seg == "params"
             && !is_last
-            && cur.get("type").and_then(serde_json::Value::as_str) == Some("clap")
+            && matches!(
+                cur.get("type").and_then(serde_json::Value::as_str),
+                Some("clap" | "fx_chain")
+            )
         {
             let param_key = segs[i + 1..].join(".");
             let obj = cur.as_object_mut().ok_or_else(|| {
@@ -5394,7 +5612,7 @@ fn splice_json_path(
                 .entry("params")
                 .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
             let params_obj = params_val.as_object_mut().ok_or_else(|| {
-                SchemaError::validation(format!("{context}: clap FX params is not an object"))
+                SchemaError::validation(format!("{context}: FX params is not an object"))
             })?;
             params_obj.insert(param_key.clone(), replacement);
             canon_parts.push("params".to_string());
@@ -5822,11 +6040,15 @@ fn map_macro_lfo(
             LfoShape::SampleAndHold => unreachable!(),
         }
     }
-    if let Some([lo, hi]) = lfo.clamp {
-        let a = b.min + span * lo;
-        let c = b.min + span * hi;
-        mapped.clamp = Some([a.min(c), a.max(c)]);
-    }
+    // Enforce normalized [0.0, 1.0] macro bounds (intersected with any explicit LFO clamp)
+    // before mapping into [b.min, b.max] so LFO swings never overshoot binding limits.
+    let (u_lo, u_hi) = match lfo.clamp {
+        Some([c_lo, c_hi]) if c_lo.max(0.0) <= c_hi.min(1.0) => (c_lo.max(0.0), c_hi.min(1.0)),
+        _ => (0.0, 1.0),
+    };
+    let a = b.min + span * u_lo;
+    let c = b.min + span * u_hi;
+    mapped.clamp = Some([a.min(c), a.max(c)]);
     Ok(mapped)
 }
 
@@ -7379,5 +7601,178 @@ mod tests {
         assert!(
             compile_project(&parse_project(bad_deq_sc).unwrap(), Path::new("."), None).is_err()
         );
+    }
+
+    #[test]
+    fn test_phase2_rewrite_fx_chain_path_overrides() {
+        let json = r#"{
+            "format": 2, "bpm": 120, "bars": 1,
+            "fx_chains": {
+                "inner": {
+                    "params": {
+                        "ir": "hall.ir_file",
+                        "par_ir": "par.branches.wet.fx.r.ir_file"
+                    },
+                    "fx": [
+                        {"id": "hall", "type": "room", "mode": "conv", "ir_file": "default.wav", "wet": 1.0},
+                        {
+                            "id": "par",
+                            "type": "parallel",
+                            "branches": [
+                                {"id": "wet", "fx": [{"id": "r", "type": "room", "mode": "conv", "ir_file": "default2.wav", "wet": 1.0}]}
+                            ]
+                        }
+                    ]
+                },
+                "outer": {
+                    "params": {"room_ir": "sub.params.ir"},
+                    "fx": [
+                        {"id": "sub", "type": "fx_chain", "name": "inner", "params": {"ir": "mid.wav"}}
+                    ]
+                }
+            },
+            "tracks": {
+                "T": {
+                    "stack": {"voices": [[0, 1, 0]], "harmonics": [1.0]},
+                    "notes": [[0, 1, 60, 0.8]],
+                    "fx": [
+                        {"id": "a", "type": "fx_chain", "name": "inner", "params": {"ir": "hall.wav", "par_ir": "sub/room.wav"}},
+                        {"id": "b", "type": "fx_chain", "name": "outer", "params": {"room_ir": "nested.wav"}}
+                    ]
+                }
+            }
+        }"#;
+        let mut doc = parse_project(json).unwrap();
+        let tmp_root = std::env::temp_dir().join(format!(
+            "stemdesk_fx_chain_rewrite_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_root);
+        let new_base = tmp_root.join("take1");
+        std::fs::create_dir_all(tmp_root.join("sub")).unwrap();
+        std::fs::create_dir_all(&new_base).unwrap();
+        for f in [
+            "default.wav",
+            "default2.wav",
+            "mid.wav",
+            "hall.wav",
+            "sub/room.wav",
+            "nested.wav",
+        ] {
+            std::fs::write(tmp_root.join(f), b"RIFF").unwrap();
+        }
+        rewrite_project_paths(&mut doc, &tmp_root, &new_base, &BTreeSet::new());
+
+        let ProjectDocument::V2(p) = &doc else {
+            panic!("expected V2");
+        };
+        let FxSpec::FxChain { params: pa, .. } = &p.tracks["T"].fx[0] else {
+            panic!("expected FxChain");
+        };
+        assert_eq!(pa["ir"], serde_json::json!("../hall.wav"));
+        assert_eq!(pa["par_ir"], serde_json::json!("../sub/room.wav"));
+        let FxSpec::FxChain { params: pb, .. } = &p.tracks["T"].fx[1] else {
+            panic!("expected nested FxChain");
+        };
+        assert_eq!(pb["room_ir"], serde_json::json!("../nested.wav"));
+        let FxSpec::FxChain { params: psub, .. } = &p.fx_chains["outer"].fx[0] else {
+            panic!("expected inner FxChain");
+        };
+        assert_eq!(psub["ir"], serde_json::json!("../mid.wav"));
+
+        // Compiled IR from rewritten doc resolves all paths cleanly relative to new_base
+        let ir = compile_project(&doc, &new_base, None).unwrap();
+        let t_fx = &ir.tracks["T"].fx;
+        match &t_fx[0].kind {
+            CanonicalFxKind::Room { ir_file, .. } => {
+                assert_eq!(
+                    ir_file.as_deref(),
+                    Some(
+                        std::fs::canonicalize(tmp_root.join("hall.wav"))
+                            .unwrap()
+                            .as_path()
+                    )
+                );
+            }
+            other => panic!("expected Room, got {other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(&tmp_root);
+    }
+
+    #[test]
+    fn test_phase2_lfo_macro_enforces_binding_bounds() {
+        let json = r#"{
+            "format": 2, "bpm": 120, "bars": 2,
+            "tracks": {
+                "Norm": {
+                    "stack": {"voices": [[0, 1, 0]], "harmonics": [1.0]},
+                    "notes": [[0, 4, 60, 0.8]],
+                    "macros": {
+                        "m": {
+                            "value": {"lfo": {"shape": "sine", "rate": {"hz": 1.0}, "center": 0.5, "depth": 1.0}},
+                            "bindings": [{"target": "gain", "min": -12.0, "max": 0.0}]
+                        }
+                    }
+                },
+                "Inv": {
+                    "stack": {"voices": [[0, 1, 0]], "harmonics": [1.0]},
+                    "notes": [[0, 4, 60, 0.8]],
+                    "macros": {
+                        "m": {
+                            "value": {"lfo": {"shape": "sine", "rate": {"hz": 1.0}, "center": 0.5, "depth": 1.0}},
+                            "bindings": [{"target": "gain", "min": 0.0, "max": -12.0}]
+                        }
+                    }
+                },
+                "Clamped": {
+                    "stack": {"voices": [[0, 1, 0]], "harmonics": [1.0]},
+                    "notes": [[0, 4, 60, 0.8]],
+                    "macros": {
+                        "m": {
+                            "value": {"lfo": {"shape": "sine", "rate": {"hz": 1.0}, "center": 0.5, "depth": 1.0, "clamp": [0.2, 0.8]}},
+                            "bindings": [{"target": "gain", "min": 0.0, "max": -12.0}]
+                        }
+                    }
+                },
+                "Additive": {
+                    "stack": {"voices": [[0, 1, 0]], "harmonics": [1.0]},
+                    "notes": [[0, 4, 60, 0.8]],
+                    "macros": {
+                        "m": {
+                            "value": {
+                                "points": [{"beat": 0.0, "value": 0.5}],
+                                "lfo": {"shape": "sine", "rate": {"hz": 1.0}, "center": 0.0, "depth": 1.0}
+                            },
+                            "bindings": [{"target": "gain", "min": -12.0, "max": 0.0}]
+                        }
+                    }
+                }
+            }
+        }"#;
+        let ir = compile_project(&parse_project(json).unwrap(), Path::new("."), None).unwrap();
+        let bounds = (-120.0, 24.0);
+
+        // Normal: 1 Hz sine center=0.5, depth=1.0 -> u in [-0.5, 1.5] clamped to [0, 1] -> [-12, 0] dB
+        let g_norm = &ir.tracks["Norm"].gain;
+        assert!((g_norm.eval_at(0.0, 0.0, bounds) - (-6.0)).abs() < 1e-9);
+        assert!((g_norm.eval_at(0.5, 0.25, bounds) - 0.0).abs() < 1e-9);
+        assert!((g_norm.eval_at(1.5, 0.75, bounds) - (-12.0)).abs() < 1e-9);
+
+        // Inverted: min=0, max=-12 -> at 0.25s (u=1.0) -> -12.0 dB; at 0.75s (u=0.0) -> 0.0 dB
+        let g_inv = &ir.tracks["Inv"].gain;
+        assert!((g_inv.eval_at(0.0, 0.0, bounds) - (-6.0)).abs() < 1e-9);
+        assert!((g_inv.eval_at(0.5, 0.25, bounds) - (-12.0)).abs() < 1e-9);
+        assert!((g_inv.eval_at(1.5, 0.75, bounds) - 0.0).abs() < 1e-9);
+
+        // Explicit clamp [0.2, 0.8] intersected with [0, 1] on inverted [0, -12] -> [-9.6, -2.4] dB
+        let g_clamped = &ir.tracks["Clamped"].gain;
+        assert!((g_clamped.eval_at(0.5, 0.25, bounds) - (-9.6)).abs() < 1e-9);
+        assert!((g_clamped.eval_at(1.5, 0.75, bounds) - (-2.4)).abs() < 1e-9);
+
+        // Additive Curve + LFO: points=0.5 + sine(depth=1.0) -> clamped to [-12, 0] dB
+        let g_add = &ir.tracks["Additive"].gain;
+        assert!((g_add.eval_at(0.0, 0.0, bounds) - (-6.0)).abs() < 1e-9);
+        assert!((g_add.eval_at(0.5, 0.25, bounds) - 0.0).abs() < 1e-9);
+        assert!((g_add.eval_at(1.5, 0.75, bounds) - (-12.0)).abs() < 1e-9);
     }
 }

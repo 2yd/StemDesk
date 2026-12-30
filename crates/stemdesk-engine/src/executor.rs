@@ -491,8 +491,14 @@ pub(crate) fn execute_with_reuse(
     }
 
     let pdc = solve_pdc_with_sr(dag, &latencies, sr);
-    let window = match compute_render_window_with_assets(ir, dag, opts, &clap_tails, Some(&assets))
-    {
+    let window = match compute_render_window_with_assets(
+        ir,
+        dag,
+        opts,
+        &clap_tails,
+        Some(&assets),
+        pdc.total_samples as u64,
+    ) {
         Ok(w) => w,
         Err(err) => {
             for (_, act) in preopened_clap_sources {
@@ -520,7 +526,7 @@ pub(crate) fn execute_with_reuse(
                     ir,
                     block_size,
                     window.sim_start,
-                    window.render_end,
+                    window.sim_end,
                     pdc.node_plan(node).dry_delay,
                     &ir.tracks[id].source,
                     clap_pair,
@@ -629,7 +635,7 @@ pub(crate) fn execute_with_reuse(
                             ir,
                             block_size,
                             window.sim_start,
-                            window.render_end,
+                            window.sim_end,
                             node,
                             node_pdc.dry_delay,
                             &upstream_keys,

@@ -2,7 +2,7 @@ use std::path::Path;
 
 use stemdesk_dsp::io::read_audio;
 use stemdesk_engine::{compile_and_validate, freeze_project, render_project};
-use stemdesk_schema::{BarRange, FreezeOptions, RenderOptions};
+use stemdesk_schema::{BarRange, FreezeOptions, RenderOptions, StereoBuffer};
 
 #[test]
 fn test_e2e_examples_tone_v1_render_cache_loop_and_settings_roundtrip() {
@@ -473,4 +473,195 @@ fn test_e2e_phase2_containers_macros_output_none_dynamic_eq_and_freeze() {
     let mut o3 = RenderOptions::new(tmp.path().join("p2_from_frozen"));
     o3.use_cache = false;
     render_project(&freeze_dir.join("frozen.json"), &fdoc, &fir, &o3).unwrap();
+}
+
+#[test]
+fn test_e2e_range_matches_full_for_bitcrush_tube_saturate_and_asym_clipper() {
+    let tmp = tempfile::tempdir().unwrap();
+    let sr = 48_000u32;
+    let total_frames = sr as usize * 6; // 3 bars @ 120 BPM 4/4
+    let mut sine = StereoBuffer::zeros(total_frames, sr);
+    for i in 0..total_frames {
+        let s = 0.1 * (std::f64::consts::TAU * 997.0 * (i as f64) / (sr as f64)).sin();
+        sine.left[i] = s;
+        sine.right[i] = s;
+    }
+    stemdesk_dsp::io::write_wav_f32(&tmp.path().join("sine997.wav"), &sine).unwrap();
+
+    let cases = [
+        (
+            "bitcrush",
+            r#"{"type": "bitcrush", "bits": 16, "rate_hz": 11025.25}"#,
+        ),
+        (
+            "tube_2x",
+            r#"{"type": "saturate", "mode": "tube", "drive": 12.0, "oversample": 2}"#,
+        ),
+        (
+            "asym_clipper_2x",
+            r#"{"type": "clipper", "drive_db": 12.0, "ceiling_db": -6.0, "asymmetry": 0.3, "oversample": 2}"#,
+        ),
+    ];
+
+    for (label, fx_json) in cases {
+        let project_path = tmp.path().join(format!("{label}.json"));
+        let json = format!(
+            r#"{{
+                "format": 2,
+                "bpm": 120,
+                "bars": 3,
+                "tail": 0.0,
+                "tracks": {{
+                    "Tone": {{
+                        "file": "sine997.wav",
+                        "fx": [{fx_json}]
+                    }}
+                }}
+            }}"#
+        );
+        std::fs::write(&project_path, json).unwrap();
+        let (doc, ir) = compile_and_validate(&project_path).unwrap();
+
+        let full_dir = tmp.path().join(format!("{label}_full"));
+        let mut o_full = RenderOptions::new(full_dir.clone());
+        o_full.use_cache = false;
+        render_project(&project_path, &doc, &ir, &o_full).unwrap();
+
+        let range_dir = tmp.path().join(format!("{label}_bar2"));
+        let mut o_range = RenderOptions::new(range_dir.clone());
+        o_range.use_cache = false;
+        o_range.bar_range = Some(BarRange {
+            start_bar: 2,
+            end_bar: 3,
+        });
+        render_project(&project_path, &doc, &ir, &o_range).unwrap();
+
+        let full_mix = read_audio(&full_dir.join("mix.wav"), sr).unwrap();
+        let range_mix = read_audio(&range_dir.join("mix.wav"), sr).unwrap();
+        let bar2_start = ir.tempo_map.bar_to_frame(2, sr) as usize;
+        let bar2_end = ir.tempo_map.bar_to_frame(3, sr) as usize;
+        assert_eq!(range_mix.len(), bar2_end - bar2_start);
+
+        let mut max_diff = 0.0_f64;
+        for i in 0..range_mix.len() {
+            max_diff = max_diff
+                .max((full_mix.left[bar2_start + i] - range_mix.left[i]).abs())
+                .max((full_mix.right[bar2_start + i] - range_mix.right[i]).abs());
+        }
+        assert!(
+            max_diff < 1e-6,
+            "{label}: bar 2 range render diverged from full render (max_diff={max_diff})"
+        );
+    }
+}
+
+#[test]
+fn test_e2e_muted_conv_branch_in_containers_cold_render() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut ir_buf = StereoBuffer::zeros(1024, 48_000);
+    ir_buf.left[0] = 1.0;
+    ir_buf.right[0] = 1.0;
+    stemdesk_dsp::io::write_wav_f32(&tmp.path().join("hall.wav"), &ir_buf).unwrap();
+
+    let project_path = tmp.path().join("muted_conv.json");
+    let json = r#"{
+        "format": 2,
+        "bpm": 120,
+        "bars": 1,
+        "tracks": {
+            "Lead": {
+                "stack": {"voices": [[0, 0.5, 0]], "harmonics": [1.0]},
+                "notes": [[0, 2, 60, 0.8]],
+                "fx": [
+                    {
+                        "id": "par",
+                        "type": "parallel",
+                        "branches": [
+                            {"id": "live", "fx": []},
+                            {"id": "muted_hall", "mute": true, "fx": [{"type": "room", "mode": "conv", "ir_file": "hall.wav", "wet": 1.0}]}
+                        ]
+                    },
+                    {
+                        "id": "mb",
+                        "type": "multiband_split",
+                        "low": {"fx": []},
+                        "mid": {"mute": true, "fx": [{"type": "room", "mode": "conv", "ir_file": "hall.wav", "wet": 1.0}]},
+                        "high": {"fx": []}
+                    },
+                    {
+                        "id": "ms",
+                        "type": "mid_side",
+                        "mid": {"fx": []},
+                        "side": {"mute": true, "fx": [{"type": "room", "mode": "conv", "ir_file": "hall.wav", "wet": 1.0}]}
+                    }
+                ]
+            }
+        }
+    }"#;
+    std::fs::write(&project_path, json).unwrap();
+    let (doc, ir) = compile_and_validate(&project_path).unwrap();
+
+    let out_dir = tmp.path().join("cold_take");
+    let mut opts = RenderOptions::new(out_dir.clone());
+    opts.use_cache = false;
+    render_project(&project_path, &doc, &ir, &opts).unwrap();
+    assert!(out_dir.join("mix.wav").is_file());
+}
+
+#[test]
+fn test_e2e_fx_chain_ir_override_settings_and_freeze() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut ir_buf = StereoBuffer::zeros(1024, 48_000);
+    ir_buf.left[0] = 0.8;
+    ir_buf.right[0] = 0.8;
+    stemdesk_dsp::io::write_wav_f32(&tmp.path().join("default_ir.wav"), &ir_buf).unwrap();
+    ir_buf.left[1] = 0.4;
+    ir_buf.right[1] = 0.4;
+    stemdesk_dsp::io::write_wav_f32(&tmp.path().join("hall.wav"), &ir_buf).unwrap();
+
+    let project_path = tmp.path().join("chain_ir.json");
+    let json = r#"{
+        "format": 2,
+        "bpm": 120,
+        "bars": 1,
+        "fx_chains": {
+            "space": {
+                "params": {"ir": "hall.ir_file"},
+                "fx": [
+                    {"id": "hall", "type": "room", "mode": "conv", "ir_file": "default_ir.wav", "wet": 0.5}
+                ]
+            }
+        },
+        "tracks": {
+            "Synth": {
+                "stack": {"voices": [[0, 0.5, 0]], "harmonics": [1.0]},
+                "notes": [[0, 2, 60, 0.8]],
+                "fx": [
+                    {"id": "sp", "type": "fx_chain", "name": "space", "params": {"ir": "hall.wav"}}
+                ]
+            }
+        }
+    }"#;
+    std::fs::write(&project_path, json).unwrap();
+    let (doc, ir) = compile_and_validate(&project_path).unwrap();
+
+    // 1. Exported <take>/settings.json must validate cleanly with DefaultAssetValidator
+    let take_dir = tmp.path().join("take1");
+    let mut opts = RenderOptions::new(take_dir.clone());
+    opts.use_cache = false;
+    render_project(&project_path, &doc, &ir, &opts).unwrap();
+    let settings_path = take_dir.join("settings.json");
+    let (_, settings_ir) = compile_and_validate(&settings_path).unwrap();
+    assert!(!settings_ir.tracks["Synth"].fx.is_empty());
+
+    // 2. Freeze must also rewrite fx_chain params override cleanly and render from frozen.json
+    let freeze_dir = tmp.path().join("frozen1");
+    let mut fopts = FreezeOptions::default_enabled();
+    fopts.use_cache = false;
+    freeze_project(&project_path, &doc, &ir, &freeze_dir, &fopts).unwrap();
+    let frozen_path = freeze_dir.join("frozen.json");
+    let (fdoc, fir) = compile_and_validate(&frozen_path).unwrap();
+    let mut f_render = RenderOptions::new(tmp.path().join("from_frozen"));
+    f_render.use_cache = false;
+    render_project(&frozen_path, &fdoc, &fir, &f_render).unwrap();
 }
