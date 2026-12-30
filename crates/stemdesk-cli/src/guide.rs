@@ -45,11 +45,11 @@ const SOURCES: &[(&str, &str)] = &[
 pub fn guide() -> Value {
     json!({
         "start":["desk examples neuro-bass -o song.json","desk check song.json","desk render song.json --preview -o take1"],
-        "discover":"list fx|nodes|instruments|examples|types → describe NAME [FIELD]. Use node.NAME or instrument.NAME for collisions. schema --type TYPE for full syntax.",
-        "edit":"get FILE paths... [--effective [--beat B] | --bars A..B] → edit FILE --if-rev REV --ops JSON [--delete PATH] [--dry-run] → render → report DIR. Undo: undo FILE.",
-        "time":"Format 2. Notes [beat,dur,MIDI,vel] or {beat,dur,key,vel,slide?,bend?} from beat 0. Bars from 1, end exclusive. Gains dB. Param: scalar, [[beat,val],...] or LFO.",
-        "repeat":"iterate FILE --edit JSON --compare DIR -o NEXT. report NEXT --compare DIR for deltas. batch-ab FILE --variants '[{...},{...}]' -o PAIRS leaves FILE unchanged.",
-        "cost":"--preview --focus ID. Limit an excerpt with --bars 1..3. Avoid full schema, show --ir and --full unless needed. explain-cache FILE --changed ID."
+        "discover":"list fx|nodes|instruments|examples|types → describe NAME [FIELD] (node./instrument. on clash). schema --type TYPE for full syntax.",
+        "edit":"get FILE paths... [--effective [--beat B]|--bars A..B] → edit FILE --if-rev REV --ops JSON ($transform/$detach) [--delete P] [--dry-run] → render → report|receipt DIR. Undo: undo FILE.",
+        "time":"Format 2. Notes [beat,dur,MIDI,vel] or {beat,dur,key,vel,slide?,bend?} from beat 0. Bars 1-based, end exclusive. Gains dB. Param: scalar, [[beat,val],...] or LFO.",
+        "repeat":"iterate FILE --edit JSON --compare DIR -o NEXT (or --from-batch B --variant v1). batch-ab FILE --variants '[...]' -o B leaves FILE unchanged. receipt DIR.",
+        "cost":"--preview --focus ID --bars 1..3. Avoid full schema, show --ir and --full unless needed. explain-cache FILE --changed ID."
     })
 }
 

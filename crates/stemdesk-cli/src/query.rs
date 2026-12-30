@@ -6,12 +6,14 @@ use std::{
 
 use crate::diagnostic::failure;
 use crate::mutate::{get, revision};
+use crate::transform::midi_clip_loop_beats;
 use anyhow::{Result, bail};
 use serde_json::{Map, Value, json};
 use stemdesk_schema::{
-    AudioAnalysis, AutomationCurve, Breakpoint, CurveKind, MaskingStatus, NoteInput, Param,
-    ProjectDocument, RenderMode, RenderReport, TempoMap, TimeSig, eval_param_at_beat, json_schema,
-    parse_bar_range, parse_project, resolve_macro_ownership, tempo_map_from_project_v2,
+    AudioAnalysis, AutomationCurve, Breakpoint, CurveKind, MaskingStatus, MidiClipSpec, NoteInput,
+    Param, ProjectDocument, RenderMode, RenderReport, TempoMap, TimeSig, TrackClipSpec,
+    compile_inline_midi_clip_note_timings, eval_param_at_beat, json_schema, parse_bar_range,
+    parse_project, resolve_macro_ownership, tempo_map_from_project_v2,
 };
 
 const INSTRUMENT_TYPES: &[(&str, &str)] = &[
@@ -152,21 +154,232 @@ fn is_notes_array(key: &str, val: &Value) -> bool {
     false
 }
 
-fn track_start_for_notes_path(doc: &ProjectDocument, key: &str) -> Result<f64> {
-    let Some(rest) = key.strip_prefix("tracks.") else {
-        return Ok(0.0);
-    };
-    let Some(track_id) = rest.strip_suffix(".notes") else {
-        return Ok(0.0);
-    };
-    let start = match doc {
-        ProjectDocument::V2(p) => p.tracks.get(track_id).map_or(0.0, |t| t.start),
-        ProjectDocument::V1(p) => p.tracks.get(track_id).map_or(0.0, |t| t.start),
-    };
-    if !start.is_finite() || start < 0.0 {
-        bail!("Track {track_id:?} has invalid start offset {start}");
+#[inline]
+fn round6(v: f64) -> f64 {
+    (v * 1_000_000.0).round() / 1_000_000.0
+}
+
+struct NotesTimingContext {
+    track_start: f64,
+    clip_start_beat: Option<f64>,
+    compiled_timings: Option<Vec<(f64, f64)>>,
+    stochastic_timing: bool,
+}
+
+fn notes_timing_context(
+    doc: &ProjectDocument,
+    root: &Value,
+    key: &str,
+) -> Result<NotesTimingContext> {
+    if let Some(tid) = key
+        .strip_prefix("tracks.")
+        .and_then(|r| r.strip_suffix(".notes"))
+        .filter(|tid| !tid.contains('.'))
+    {
+        let start = match doc {
+            ProjectDocument::V2(p) => p.tracks.get(tid).map_or(0.0, |t| t.start),
+            ProjectDocument::V1(p) => p.tracks.get(tid).map_or(0.0, |t| t.start),
+        };
+        if !start.is_finite() || start < 0.0 {
+            bail!("Track {tid:?} has invalid start offset {start}");
+        }
+        return Ok(NotesTimingContext {
+            track_start: start,
+            clip_start_beat: None,
+            compiled_timings: None,
+            stochastic_timing: false,
+        });
     }
-    Ok(start)
+    if let Some(rest) = key.strip_prefix("tracks.")
+        && let Some((tid, tail)) = rest.split_once(".clips.")
+        && let Some((idx_str, field)) = tail.split_once('.')
+        && field == "notes"
+        && let Ok(clip_idx) = idx_str.parse::<usize>()
+    {
+        let clip_val = get(root, &format!("tracks.{tid}.clips.{clip_idx}"))?;
+        let has_pattern = clip_val.get("pattern").is_some_and(|v| !v.is_null());
+        if has_pattern {
+            return Err(failure(
+                "PATTERN_SHARED_SOURCE",
+                json!({
+                    "path": key,
+                    "hint": format!("Query `tracks.{tid}.clips --bars` to inspect repeat occurrences and `$detach` first"),
+                }),
+                format!(
+                    "Clip {clip_idx} references a shared pattern; query `tracks.{tid}.clips --bars` instead"
+                ),
+            ));
+        }
+        let repeat = clip_val.get("repeat").and_then(Value::as_u64).unwrap_or(1);
+        if repeat != 1 {
+            return Err(failure(
+                "UNSUPPORTED_SCOPED_TARGET",
+                json!({
+                    "path": key,
+                    "hint": format!("Query `tracks.{tid}.clips --bars` to inspect repeat occurrences and `$detach` first"),
+                }),
+                format!(
+                    "Clip {clip_idx} repeats {repeat} times; query `tracks.{tid}.clips --bars` instead"
+                ),
+            ));
+        }
+        let mc: MidiClipSpec = serde_json::from_value(clip_val.clone())?;
+        let compiled = compile_inline_midi_clip_note_timings(tid, &mc)?;
+        let timings: Vec<(f64, f64)> = compiled
+            .notes
+            .iter()
+            .map(|n| (n.compiled_beat, n.compiled_end_beat))
+            .collect();
+        return Ok(NotesTimingContext {
+            track_start: 0.0,
+            clip_start_beat: Some(compiled.start_beat),
+            compiled_timings: Some(timings),
+            stochastic_timing: compiled.has_stochastic_timing,
+        });
+    }
+    Ok(NotesTimingContext {
+        track_start: 0.0,
+        clip_start_beat: None,
+        compiled_timings: None,
+        stochastic_timing: false,
+    })
+}
+
+fn slice_clips_value(
+    doc: &ProjectDocument,
+    key: &str,
+    bars_label: &str,
+    start_beat: f64,
+    end_beat: f64,
+    tempo: &TempoMap,
+) -> Result<Value> {
+    let tid = key
+        .strip_prefix("tracks.")
+        .and_then(|r| r.strip_suffix(".clips"))
+        .filter(|tid| !tid.contains('.'))
+        .ok_or_else(|| {
+            failure(
+                "UNSUPPORTED_SCOPED_TARGET",
+                json!({"path": key}),
+                "Scoped `--bars` clip attribution targets `tracks.<id>.clips`",
+            )
+        })?;
+    let ProjectDocument::V2(p) = doc else {
+        return Err(failure(
+            "UNSUPPORTED_SCOPED_TARGET",
+            json!({"path": key}),
+            "`clips` requires a Format 2 project",
+        ));
+    };
+    let track = p.tracks.get(tid).ok_or_else(|| {
+        failure(
+            "PATH_NOT_FOUND",
+            json!({"path": key, "segment": tid}),
+            format!("Unknown track {tid:?}"),
+        )
+    })?;
+    let clips = track.clips.as_ref().ok_or_else(|| {
+        failure(
+            "PATH_NOT_FOUND",
+            json!({"path": key, "segment": "clips"}),
+            format!("Track {tid:?} has no `clips` array"),
+        )
+    })?;
+
+    // Precompute cross-project pattern sharing counts (affected_clips, affected_uses).
+    let mut pattern_sharing: BTreeMap<&str, (usize, u64)> = BTreeMap::new();
+    for tr in p.tracks.values() {
+        if let Some(tr_clips) = &tr.clips {
+            for tc in tr_clips {
+                if let TrackClipSpec::Midi(mc) = tc
+                    && let Some(pat) = mc.pattern.as_deref()
+                {
+                    let entry = pattern_sharing.entry(pat).or_insert((0, 0));
+                    entry.0 += 1;
+                    entry.1 += u64::from(mc.repeat);
+                }
+            }
+        }
+    }
+
+    let mut occurrences = Vec::new();
+    for (clip_idx, tc) in clips.iter().enumerate() {
+        match tc {
+            TrackClipSpec::Midi(mc) => {
+                let lb = midi_clip_loop_beats(mc, &p.patterns)?;
+                let (affected_clips, affected_uses) = match mc.pattern.as_deref() {
+                    Some(pat) => pattern_sharing
+                        .get(pat)
+                        .copied()
+                        .unwrap_or((1, u64::from(mc.repeat))),
+                    None => (1usize, u64::from(mc.repeat)),
+                };
+                for r in 0..(mc.repeat as usize) {
+                    let occ_s = mc.start_beat + (r as f64) * lb;
+                    let occ_e = occ_s + lb;
+                    if occ_s < end_beat && occ_e > start_beat {
+                        let detach_hint = if mc.pattern.is_none() && mc.repeat == 1 {
+                            format!(
+                                "Already isolated; edit `tracks.{tid}.clips.{clip_idx}.notes` directly"
+                            )
+                        } else {
+                            format!(
+                                "desk edit <file> --ops '{{\"{key}\":{{\"$detach\":{{\"clip\":{clip_idx},\"repeat\":{r}}}}}}}'"
+                            )
+                        };
+                        occurrences.push(json!({
+                            "clip_index": clip_idx,
+                            "clip_kind": "midi",
+                            "pattern": mc.pattern,
+                            "repeat_index": r,
+                            "total_repeats": mc.repeat,
+                            "loop_beats": lb,
+                            "occurrence_beat_range": [occ_s, occ_e],
+                            "affected_uses": affected_uses,
+                            "affected_clips": affected_clips,
+                            "detach_hint": detach_hint,
+                        }));
+                    }
+                }
+            }
+            TrackClipSpec::Audio(ac) => {
+                let occ_s = ac.start_beat;
+                let occ_e = ac.length_beats.map(|lb| occ_s + lb).or_else(|| {
+                    ac.length_sec.map(|ls| {
+                        let s0 = tempo.beat_to_seconds(occ_s);
+                        tempo.seconds_to_beat(s0 + ls)
+                    })
+                });
+                let intersects = match occ_e {
+                    Some(e) => occ_s < end_beat && e > start_beat,
+                    None => occ_s < end_beat,
+                };
+                if intersects {
+                    occurrences.push(json!({
+                        "clip_index": clip_idx,
+                        "clip_kind": "audio",
+                        "file": ac.file,
+                        "pattern": Value::Null,
+                        "repeat_index": 0,
+                        "total_repeats": 1,
+                        "loop_beats": occ_e.map(|e| e - occ_s),
+                        "occurrence_beat_range": [occ_s, occ_e],
+                        "affected_uses": 1,
+                        "affected_clips": 1,
+                        "detach_hint": Value::Null,
+                    }));
+                }
+            }
+        }
+    }
+
+    Ok(json!({
+        "kind": "clips",
+        "bars": bars_label,
+        "beat_range": [start_beat, end_beat],
+        "total_clips": clips.len(),
+        "occurrences": occurrences,
+    }))
 }
 
 fn slice_notes_value(
@@ -174,7 +387,7 @@ fn slice_notes_value(
     bars_label: &str,
     start_beat: f64,
     end_beat: f64,
-    track_start: f64,
+    ctx: &NotesTimingContext,
     include_overlapping: bool,
 ) -> Result<Value> {
     let arr = val
@@ -203,16 +416,25 @@ fn slice_notes_value(
                 (r.beat, r.dur, Value::Object(map))
             }
         };
-        let project_beat = local_beat + track_start;
-        let project_end = project_beat + dur;
+        let (project_beat, project_end) =
+            match ctx.compiled_timings.as_ref().and_then(|t| t.get(idx)) {
+                Some(&(cb, ce)) => (cb, ce),
+                None => {
+                    let pb = local_beat + ctx.track_start;
+                    (pb, pb + dur)
+                }
+            };
         let in_window = project_beat >= start_beat && project_beat < end_beat;
         let overlaps_start = project_beat < start_beat && project_end > start_beat;
         if overlaps_start {
             overlapping_count += 1;
         }
         if in_window || (include_overlapping && overlaps_start) {
-            if track_start > 0.0 {
-                note_obj["project_beat"] = json!(project_beat);
+            if ctx.track_start > 0.0
+                || ctx.clip_start_beat.is_some()
+                || (project_beat - local_beat).abs() > 1e-9
+            {
+                note_obj["project_beat"] = json!(round6(project_beat));
             }
             if overlaps_start && !in_window {
                 note_obj["overlapping"] = json!(true);
@@ -231,8 +453,14 @@ fn slice_notes_value(
         "include_overlapping": include_overlapping,
         "notes": matched,
     });
-    if track_start > 0.0 {
-        out["track_start"] = json!(track_start);
+    if ctx.track_start > 0.0 {
+        out["track_start"] = json!(ctx.track_start);
+    }
+    if let Some(cs) = ctx.clip_start_beat {
+        out["clip_start_beat"] = json!(cs);
+    }
+    if ctx.stochastic_timing {
+        out["stochastic_timing"] = json!(true);
     }
     Ok(out)
 }
@@ -367,16 +595,16 @@ pub fn read_bars(
 
     let mut fields = Map::new();
     for key in keys {
-        if key == "clips" || key.ends_with(".clips") || key.contains(".clips.") {
-            return Err(failure(
-                "UNSUPPORTED_SCOPED_TARGET",
-                json!({"path": key}),
-                "Scoped --bars reads do not yet support expanded clips; target explicit notes arrays or automation parameters",
-            ));
+        if key.starts_with("tracks.") && key.ends_with(".clips") {
+            fields.insert(
+                key.clone(),
+                slice_clips_value(&doc, key, &bars_label, start_beat, end_beat, &tempo)?,
+            );
+            continue;
         }
         let val = get(&root, key)?;
         if is_notes_array(key, val) {
-            let track_start = track_start_for_notes_path(&doc, key)?;
+            let ctx = notes_timing_context(&doc, &root, key)?;
             fields.insert(
                 key.clone(),
                 slice_notes_value(
@@ -384,7 +612,7 @@ pub fn read_bars(
                     &bars_label,
                     start_beat,
                     end_beat,
-                    track_start,
+                    &ctx,
                     include_overlapping,
                 )?,
             );
@@ -396,7 +624,7 @@ pub fn read_bars(
             return Err(failure(
                 "UNSUPPORTED_SCOPED_TARGET",
                 json!({"path": key}),
-                "Scoped --bars reads apply to explicit notes arrays or automatable parameters/curves",
+                "Scoped --bars reads apply to explicit notes arrays, tracks.<id>.clips, or automatable parameters/curves",
             ));
         }
     }

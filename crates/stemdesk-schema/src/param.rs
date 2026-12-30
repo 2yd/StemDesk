@@ -252,19 +252,33 @@ impl Param {
                         "{name}: automation points must not be empty"
                     )));
                 }
-                let mut prev = -1.0_f64;
+                let mut prev_beat = -1.0_f64;
+                let mut prev_curve: Option<CurveKind> = None;
+                let mut same_beat_run = 0usize;
                 for pt in &c.points {
                     validate_finite_range(pt.beat, 0.0, 1e6, "beat")?;
-                    if pt.beat <= prev {
+                    if pt.beat < prev_beat {
                         return Err(SchemaError::validation(format!(
-                            "{name}: automation beats must strictly increase"
+                            "{name}: automation beats must not decrease"
                         )));
+                    }
+                    if pt.beat == prev_beat {
+                        same_beat_run += 1;
+                        if prev_curve != Some(CurveKind::Step) || same_beat_run > 1 {
+                            return Err(SchemaError::validation(format!(
+                                "{name}: duplicate automation beat {} is only allowed once immediately after a `step` breakpoint",
+                                pt.beat
+                            )));
+                        }
+                    } else {
+                        same_beat_run = 0;
                     }
                     validate_finite_range(pt.value, lo, hi, name)?;
                     if let Some(k) = pt.tension {
                         validate_finite_range(k, 0.25, 16.0, "tension")?;
                     }
-                    prev = pt.beat;
+                    prev_beat = pt.beat;
+                    prev_curve = Some(pt.curve);
                 }
                 if let Some(lfo) = &c.lfo {
                     lfo.validate(name)?;
@@ -348,7 +362,7 @@ pub fn eval_breakpoints(pts: &[Breakpoint], beat: f64) -> f64 {
     if pts.is_empty() {
         return 0.0;
     }
-    if beat <= pts[0].beat {
+    if beat < pts[0].beat {
         return pts[0].value;
     }
     let last = &pts[pts.len() - 1];
@@ -434,5 +448,679 @@ pub enum SignalOrParam {
 impl SignalOrParam {
     pub fn scalar(v: f64) -> Self {
         Self::Param(Param::Scalar(v))
+    }
+}
+
+/// Result of applying a local linear automation ramp over `[start_beat, end_beat]`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct LinearRampOutcome {
+    pub param: Param,
+    pub start_beat: f64,
+    pub end_beat: f64,
+    pub from: f64,
+    pub to: f64,
+    pub points_before: usize,
+    pub points_after: usize,
+    pub value_at_start_before: f64,
+    pub value_at_start_after: f64,
+    pub value_at_end_before: f64,
+    pub value_at_end_after: f64,
+    pub discontinuous_start: bool,
+    pub discontinuous_end: bool,
+}
+
+/// Applies a local linear automation ramp over `[start_beat, end_beat]` while preserving exact
+/// evaluated values strictly outside `[start_beat, end_beat]`.
+///
+/// Rules:
+/// - Rejects `LfoOnly` or `Curve` with `lfo.is_some()` (`UNSUPPORTED_AUTOMATION_TRANSFORM:`).
+/// - Rejects if any positive-length segment touching or overlapping `[start_beat, end_beat]`
+///   (`p0.beat <= end_beat && p1.beat >= start_beat`) is nonlinear (`curve != Linear` or
+///   `tension.is_some()`), or if a zero-length step discontinuity lies strictly inside
+///   `(start_beat, end_beat)`. Nonlinear segments strictly outside `[start_beat, end_beat]`
+///   are preserved intact.
+/// - Converts `Scalar(v)` into a linear breakpoint curve preserving constant `v` outside
+///   `[start_beat, end_beat]`.
+/// - When `from` is `None`, defaults `from` to the exact original value at `start_beat`.
+/// - When `from != v_left_limit` (for `start_beat > 0`) or `to != v_right_limit`, emits a valid
+///   same-beat `CurveKind::Step` boundary pair so all `t < start_beat` and `t >= end_beat`
+///   remain mathematically identical to the original parameter while `t in [start_beat, end_beat)`
+///   ramps linearly from `from` toward `to`.
+pub fn apply_linear_local_ramp(
+    param: &Param,
+    start_beat: f64,
+    end_beat: f64,
+    from: Option<f64>,
+    to: f64,
+) -> Result<LinearRampOutcome, SchemaError> {
+    if !start_beat.is_finite() || !(0.0..=1e6).contains(&start_beat) {
+        return Err(SchemaError::validation(format!(
+            "UNSUPPORTED_AUTOMATION_TRANSFORM: invalid start_beat {start_beat} (expected finite 0..=1e6)"
+        )));
+    }
+    if !end_beat.is_finite() || !(0.0..=1e6).contains(&end_beat) || end_beat <= start_beat {
+        return Err(SchemaError::validation(format!(
+            "UNSUPPORTED_AUTOMATION_TRANSFORM: end_beat ({end_beat}) must be finite, <= 1e6, and > start_beat ({start_beat})"
+        )));
+    }
+    if !to.is_finite() {
+        return Err(SchemaError::validation(format!(
+            "UNSUPPORTED_AUTOMATION_TRANSFORM: non-finite ramp target `to` ({to})"
+        )));
+    }
+    if let Some(f) = from
+        && !f.is_finite()
+    {
+        return Err(SchemaError::validation(format!(
+            "UNSUPPORTED_AUTOMATION_TRANSFORM: non-finite ramp start `from` ({f})"
+        )));
+    }
+
+    match param {
+        Param::LfoOnly(_) => {
+            return Err(SchemaError::validation(
+                "UNSUPPORTED_AUTOMATION_TRANSFORM: cannot apply local linear ramp to an LFO-only parameter",
+            ));
+        }
+        Param::Curve(c) if c.lfo.is_some() => {
+            return Err(SchemaError::validation(
+                "UNSUPPORTED_AUTOMATION_TRANSFORM: cannot apply local linear ramp to an LFO-modulated automation curve",
+            ));
+        }
+        _ => {}
+    }
+
+    param.validate(-1e12, 1e12, "param")?;
+
+    let (pts, points_before): (Vec<Breakpoint>, usize) = match param {
+        Param::Scalar(v) => (
+            vec![Breakpoint {
+                beat: 0.0,
+                value: *v,
+                curve: CurveKind::Linear,
+                tension: None,
+            }],
+            0,
+        ),
+        Param::LegacyPoints(list) => (
+            list.iter()
+                .map(|&[beat, value]| Breakpoint {
+                    beat,
+                    value,
+                    curve: CurveKind::Linear,
+                    tension: None,
+                })
+                .collect(),
+            list.len(),
+        ),
+        Param::Curve(c) => (c.points.clone(), c.points.len()),
+        Param::LfoOnly(_) => unreachable!(),
+    };
+
+    // Reject any nonlinear segment overlapping or touching [start_beat, end_beat],
+    // or any zero-length step discontinuity strictly inside (start_beat, end_beat).
+    for win in pts.windows(2) {
+        let p0 = &win[0];
+        let p1 = &win[1];
+        if p0.beat <= end_beat && p1.beat >= start_beat {
+            if p0.beat == p1.beat {
+                if p0.beat > start_beat && p0.beat < end_beat {
+                    return Err(SchemaError::validation(format!(
+                        "UNSUPPORTED_AUTOMATION_TRANSFORM: step discontinuity at beat {} lies inside [{start_beat}, {end_beat}]",
+                        p0.beat
+                    )));
+                }
+            } else if p0.curve != CurveKind::Linear || p0.tension.is_some() {
+                return Err(SchemaError::validation(format!(
+                    "UNSUPPORTED_AUTOMATION_TRANSFORM: nonlinear segment ({:?}, tension {:?}) on [{}, {}] overlaps or touches [{start_beat}, {end_beat}]",
+                    p0.curve, p0.tension, p0.beat, p1.beat
+                )));
+            }
+        }
+    }
+
+    let value_at_start_before = eval_breakpoints(&pts, start_beat);
+    let value_at_end_before = eval_breakpoints(&pts, end_beat);
+
+    // Exact left-hand limit as t -> start_beat^- (honors any existing step pair at start_beat)
+    let v_before_start = pts
+        .windows(2)
+        .find(|w| w[0].beat == start_beat && w[1].beat == start_beat)
+        .map_or(value_at_start_before, |w| w[0].value);
+    // Right-hand limit as t -> end_beat^+ (eval_breakpoints is right-continuous)
+    let v_after_end = value_at_end_before;
+
+    let ramp_from = from.unwrap_or(value_at_start_before);
+    let discontinuous_start = start_beat > 0.0 && (ramp_from - v_before_start).abs() > 1e-12;
+    let discontinuous_end = (to - v_after_end).abs() > 1e-12;
+
+    let mut left_pts: Vec<Breakpoint> = pts
+        .iter()
+        .filter(|p| p.beat < start_beat)
+        .cloned()
+        .collect();
+    let right_pts: Vec<Breakpoint> = pts.iter().filter(|p| p.beat > end_beat).cloned().collect();
+
+    // If original curve ended strictly before start_beat (constant hold into [start_beat, ...]),
+    // clear any unused curve/tension on that old tail point so the connecting segment is linear.
+    if !left_pts.is_empty()
+        && pts.iter().all(|p| p.beat < start_beat)
+        && let Some(last_left) = left_pts.last_mut()
+    {
+        last_left.curve = CurveKind::Linear;
+        last_left.tension = None;
+    }
+
+    let mut out: Vec<Breakpoint> = Vec::with_capacity(left_pts.len() + right_pts.len() + 5);
+    out.extend(left_pts);
+
+    if discontinuous_start {
+        // Ensure a point strictly before start_beat exists so both Rust & JS evaluators
+        // hold `v_before_start` for t < start_beat and jump cleanly to `ramp_from` at start_beat.
+        if out.is_empty() {
+            out.push(Breakpoint {
+                beat: 0.0,
+                value: v_before_start,
+                curve: CurveKind::Linear,
+                tension: None,
+            });
+        }
+        out.push(Breakpoint {
+            beat: start_beat,
+            value: v_before_start,
+            curve: CurveKind::Step,
+            tension: None,
+        });
+    }
+    out.push(Breakpoint {
+        beat: start_beat,
+        value: ramp_from,
+        curve: CurveKind::Linear,
+        tension: None,
+    });
+
+    if discontinuous_end {
+        out.push(Breakpoint {
+            beat: end_beat,
+            value: to,
+            curve: CurveKind::Step,
+            tension: None,
+        });
+        out.push(Breakpoint {
+            beat: end_beat,
+            value: v_after_end,
+            curve: CurveKind::Linear,
+            tension: None,
+        });
+    } else {
+        out.push(Breakpoint {
+            beat: end_beat,
+            value: to,
+            curve: CurveKind::Linear,
+            tension: None,
+        });
+    }
+
+    out.extend(right_pts);
+
+    let value_at_start_after = eval_breakpoints(&out, start_beat);
+    let value_at_end_after = eval_breakpoints(&out, end_beat);
+    let points_after = out.len();
+    let new_param = Param::Curve(AutomationCurve {
+        points: out,
+        lfo: None,
+    });
+    new_param.validate(-1e12, 1e12, "ramp")?;
+
+    Ok(LinearRampOutcome {
+        param: new_param,
+        start_beat,
+        end_beat,
+        from: ramp_from,
+        to,
+        points_before,
+        points_after,
+        value_at_start_before,
+        value_at_start_after,
+        value_at_end_before,
+        value_at_end_after,
+        discontinuous_start,
+        discontinuous_end,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn eval_no_lfo(p: &Param, beat: f64) -> f64 {
+        p.eval_at(beat, 0.0, (-1e12, 1e12))
+    }
+
+    #[test]
+    fn test_same_beat_step_validation_and_eval() {
+        // Valid single same-beat step pair
+        let valid = Param::Curve(AutomationCurve {
+            points: vec![
+                Breakpoint {
+                    beat: 0.0,
+                    value: 0.0,
+                    curve: CurveKind::Linear,
+                    tension: None,
+                },
+                Breakpoint {
+                    beat: 4.0,
+                    value: 0.0,
+                    curve: CurveKind::Step,
+                    tension: None,
+                },
+                Breakpoint {
+                    beat: 4.0,
+                    value: 10.0,
+                    curve: CurveKind::Linear,
+                    tension: None,
+                },
+                Breakpoint {
+                    beat: 8.0,
+                    value: 20.0,
+                    curve: CurveKind::Linear,
+                    tension: None,
+                },
+            ],
+            lfo: None,
+        });
+        assert!(valid.validate(-100.0, 100.0, "test").is_ok());
+        assert!((eval_no_lfo(&valid, 3.999) - 0.0).abs() < 1e-12);
+        assert!((eval_no_lfo(&valid, 4.0) - 10.0).abs() < 1e-12);
+        assert!((eval_no_lfo(&valid, 6.0) - 15.0).abs() < 1e-12);
+        assert_eq!(valid.step_transition_beats(), vec![4.0]);
+
+        // Duplicate beat after non-step curve MUST be rejected
+        let dup_linear = Param::Curve(AutomationCurve {
+            points: vec![
+                Breakpoint {
+                    beat: 4.0,
+                    value: 0.0,
+                    curve: CurveKind::Linear,
+                    tension: None,
+                },
+                Breakpoint {
+                    beat: 4.0,
+                    value: 10.0,
+                    curve: CurveKind::Linear,
+                    tension: None,
+                },
+            ],
+            lfo: None,
+        });
+        assert!(dup_linear.validate(-100.0, 100.0, "test").is_err());
+
+        // Three points at the exact same beat MUST be rejected even with Step
+        let triple_step = Param::Curve(AutomationCurve {
+            points: vec![
+                Breakpoint {
+                    beat: 4.0,
+                    value: 0.0,
+                    curve: CurveKind::Step,
+                    tension: None,
+                },
+                Breakpoint {
+                    beat: 4.0,
+                    value: 5.0,
+                    curve: CurveKind::Step,
+                    tension: None,
+                },
+                Breakpoint {
+                    beat: 4.0,
+                    value: 10.0,
+                    curve: CurveKind::Linear,
+                    tension: None,
+                },
+            ],
+            lfo: None,
+        });
+        assert!(triple_step.validate(-100.0, 100.0, "test").is_err());
+
+        // LegacyPoints still rejects duplicate beats
+        let dup_legacy = Param::LegacyPoints(vec![[4.0, 0.0], [4.0, 10.0]]);
+        assert!(dup_legacy.validate(-100.0, 100.0, "test").is_err());
+
+        // First step-pair right at beat 0 evaluates right-continuously to the post-step value (-3)
+        let first_step_zero = Param::Curve(AutomationCurve {
+            points: vec![
+                Breakpoint {
+                    beat: 0.0,
+                    value: -12.0,
+                    curve: CurveKind::Step,
+                    tension: None,
+                },
+                Breakpoint {
+                    beat: 0.0,
+                    value: -3.0,
+                    curve: CurveKind::Linear,
+                    tension: None,
+                },
+            ],
+            lfo: None,
+        });
+        assert!(first_step_zero.validate(-100.0, 100.0, "test").is_ok());
+        assert!((eval_no_lfo(&first_step_zero, 0.0) - (-3.0)).abs() < 1e-12);
+        assert!((eval_no_lfo(&first_step_zero, 1.0) - (-3.0)).abs() < 1e-12);
+
+        // First step-pair at beat 4 holds -12 before 4, jumps to -3 at 4, ramps to 0 at 8
+        let first_step_four = Param::Curve(AutomationCurve {
+            points: vec![
+                Breakpoint {
+                    beat: 4.0,
+                    value: -12.0,
+                    curve: CurveKind::Step,
+                    tension: None,
+                },
+                Breakpoint {
+                    beat: 4.0,
+                    value: -3.0,
+                    curve: CurveKind::Linear,
+                    tension: None,
+                },
+                Breakpoint {
+                    beat: 8.0,
+                    value: 0.0,
+                    curve: CurveKind::Linear,
+                    tension: None,
+                },
+            ],
+            lfo: None,
+        });
+        assert!(first_step_four.validate(-100.0, 100.0, "test").is_ok());
+        assert!((eval_no_lfo(&first_step_four, 3.999) - (-12.0)).abs() < 1e-12);
+        assert!((eval_no_lfo(&first_step_four, 4.0) - (-3.0)).abs() < 1e-12);
+        assert!((eval_no_lfo(&first_step_four, 6.0) - (-1.5)).abs() < 1e-12);
+        assert!((eval_no_lfo(&first_step_four, 8.0) - 0.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn test_apply_linear_local_ramp_from_scalar_continuous_and_discontinuous() {
+        let base = Param::Scalar(-6.0);
+
+        // Continuous start (from=None -> -6.0) to -1.0 over [4.0, 8.0]
+        let r1 = apply_linear_local_ramp(&base, 4.0, 8.0, None, -1.0).unwrap();
+        assert_eq!(r1.points_before, 0);
+        assert!(!r1.discontinuous_start);
+        assert!(r1.discontinuous_end);
+        assert!((r1.from - (-6.0)).abs() < 1e-12);
+        assert!((r1.value_at_start_after - (-6.0)).abs() < 1e-12);
+        assert!((r1.value_at_end_after - (-6.0)).abs() < 1e-12);
+        for t in [0.0, 1.5, 3.9999, 8.0, 8.0001, 12.0, 20.0] {
+            assert!(
+                (eval_no_lfo(&r1.param, t) - (-6.0)).abs() < 1e-6,
+                "outside mismatch at t={t}: {}",
+                eval_no_lfo(&r1.param, t)
+            );
+        }
+        for step in 0..40 {
+            let t = 4.0 + (step as f64) * 0.1;
+            let expected = -6.0 + (-1.0 - (-6.0)) * ((t - 4.0) / 4.0);
+            assert!(
+                (eval_no_lfo(&r1.param, t) - expected).abs() < 1e-6,
+                "inside mismatch at t={t}"
+            );
+        }
+
+        // Discontinuous both ends: from=-12.0, to=0.0 over [4.0, 8.0]
+        let r2 = apply_linear_local_ramp(&base, 4.0, 8.0, Some(-12.0), 0.0).unwrap();
+        assert!(r2.discontinuous_start);
+        assert!(r2.discontinuous_end);
+        assert!((r2.value_at_start_before - (-6.0)).abs() < 1e-12);
+        assert!((r2.value_at_start_after - (-12.0)).abs() < 1e-12);
+        assert!((r2.value_at_end_before - (-6.0)).abs() < 1e-12);
+        assert!((r2.value_at_end_after - (-6.0)).abs() < 1e-12);
+        for t in [0.0, 2.0, 3.9999, 8.0, 8.0001, 16.0] {
+            assert!(
+                (eval_no_lfo(&r2.param, t) - (-6.0)).abs() < 1e-6,
+                "outside mismatch at t={t}: {}",
+                eval_no_lfo(&r2.param, t)
+            );
+        }
+        for step in 0..40 {
+            let t = 4.0 + (step as f64) * 0.1;
+            let expected = -12.0 + 12.0 * ((t - 4.0) / 4.0);
+            assert!((eval_no_lfo(&r2.param, t) - expected).abs() < 1e-6);
+        }
+
+        // Re-ramping the exact same [4.0, 8.0] window composes idempotently!
+        let r3 = apply_linear_local_ramp(&r2.param, 4.0, 8.0, Some(-3.0), 3.0).unwrap();
+        assert_eq!(r3.points_after, r2.points_after);
+        for t in [0.0, 3.9999, 8.0, 12.0] {
+            assert!((eval_no_lfo(&r3.param, t) - (-6.0)).abs() < 1e-6);
+        }
+        assert!((eval_no_lfo(&r3.param, 4.0) - (-3.0)).abs() < 1e-6);
+        assert!((eval_no_lfo(&r3.param, 6.0) - 0.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_apply_linear_local_ramp_replaces_interior_and_preserves_linear_outside() {
+        // Linear curve with interior breakpoints inside [4, 8] and sloped segments outside
+        let base = Param::LegacyPoints(vec![
+            [0.0, 0.0],
+            [2.0, 2.0],
+            [5.0, 9.0],
+            [7.0, 1.0],
+            [10.0, 10.0],
+            [16.0, 4.0],
+        ]);
+
+        // Continuous start (from=None), discontinuous end (to=20.0)
+        let r = apply_linear_local_ramp(&base, 4.0, 8.0, None, 20.0).unwrap();
+        assert_eq!(r.points_before, 6);
+        assert!(!r.discontinuous_start);
+        assert!(r.discontinuous_end);
+
+        // Dense checks strictly outside [4, 8]: must match `base` within 1e-6
+        for i in 0..40 {
+            let t = (i as f64) * 0.1; // 0.0 .. 3.9
+            assert!(
+                (eval_no_lfo(&r.param, t) - eval_no_lfo(&base, t)).abs() < 1e-6,
+                "left outside mismatch at t={t}"
+            );
+        }
+        for i in 80..=160 {
+            let t = (i as f64) * 0.1; // 8.0 .. 16.0
+            assert!(
+                (eval_no_lfo(&r.param, t) - eval_no_lfo(&base, t)).abs() < 1e-6,
+                "right outside mismatch at t={t}: got {} vs {}",
+                eval_no_lfo(&r.param, t),
+                eval_no_lfo(&base, t)
+            );
+        }
+
+        // Dense checks inside [4, 8): exact linear ramp from v(4) to 20.0
+        let v4 = eval_no_lfo(&base, 4.0);
+        for i in 0..40 {
+            let t = 4.0 + (i as f64) * 0.1;
+            let expected = v4 + (20.0 - v4) * ((t - 4.0) / 4.0);
+            assert!(
+                (eval_no_lfo(&r.param, t) - expected).abs() < 1e-6,
+                "inside mismatch at t={t}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_apply_linear_local_ramp_rejections_and_strictly_outside_nonlinear() {
+        // 1. LfoOnly and Curve+LFO rejected
+        let lfo_only = Param::LfoOnly(LfoOnlySpec {
+            lfo: LfoSpec {
+                shape: LfoShape::Sine,
+                rate: LfoRate::Beats { beats: 4.0 },
+                center: 0.5,
+                depth: 0.25,
+                phase: 0.0,
+                seed: 0,
+                clamp: None,
+            },
+        });
+        assert!(
+            apply_linear_local_ramp(&lfo_only, 0.0, 4.0, None, 1.0)
+                .unwrap_err()
+                .to_string()
+                .contains("UNSUPPORTED_AUTOMATION_TRANSFORM")
+        );
+
+        let curve_lfo = Param::Curve(AutomationCurve {
+            points: vec![Breakpoint {
+                beat: 0.0,
+                value: 0.5,
+                curve: CurveKind::Linear,
+                tension: None,
+            }],
+            lfo: Some(LfoSpec {
+                shape: LfoShape::Sine,
+                rate: LfoRate::Beats { beats: 2.0 },
+                center: 0.0,
+                depth: 0.1,
+                phase: 0.0,
+                seed: 0,
+                clamp: None,
+            }),
+        });
+        assert!(
+            apply_linear_local_ramp(&curve_lfo, 0.0, 4.0, None, 1.0)
+                .unwrap_err()
+                .to_string()
+                .contains("UNSUPPORTED_AUTOMATION_TRANSFORM")
+        );
+
+        // 2. Nonlinear segments (Exp, Log, SCurve, Step, tension) overlapping or touching [4, 8] rejected
+        for (curve, tension) in [
+            (CurveKind::Exp, None),
+            (CurveKind::Log, None),
+            (CurveKind::SCurve, None),
+            (CurveKind::Step, None),
+            (CurveKind::Linear, Some(2.0)),
+        ] {
+            // Segment entering start_beat [0, 4]
+            let entering = Param::Curve(AutomationCurve {
+                points: vec![
+                    Breakpoint {
+                        beat: 0.0,
+                        value: 100.0,
+                        curve,
+                        tension,
+                    },
+                    Breakpoint {
+                        beat: 4.0,
+                        value: 400.0,
+                        curve: CurveKind::Linear,
+                        tension: None,
+                    },
+                    Breakpoint {
+                        beat: 8.0,
+                        value: 400.0,
+                        curve: CurveKind::Linear,
+                        tension: None,
+                    },
+                ],
+                lfo: None,
+            });
+            assert!(
+                apply_linear_local_ramp(&entering, 4.0, 8.0, None, 800.0)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("UNSUPPORTED_AUTOMATION_TRANSFORM"),
+                "expected entering ({curve:?}, {tension:?}) to be rejected"
+            );
+
+            // Segment leaving end_beat [8, 12]
+            let leaving = Param::Curve(AutomationCurve {
+                points: vec![
+                    Breakpoint {
+                        beat: 0.0,
+                        value: 100.0,
+                        curve: CurveKind::Linear,
+                        tension: None,
+                    },
+                    Breakpoint {
+                        beat: 8.0,
+                        value: 400.0,
+                        curve,
+                        tension,
+                    },
+                    Breakpoint {
+                        beat: 12.0,
+                        value: 800.0,
+                        curve: CurveKind::Linear,
+                        tension: None,
+                    },
+                ],
+                lfo: None,
+            });
+            assert!(
+                apply_linear_local_ramp(&leaving, 4.0, 8.0, None, 600.0)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("UNSUPPORTED_AUTOMATION_TRANSFORM"),
+                "expected leaving ({curve:?}, {tension:?}) to be rejected"
+            );
+        }
+
+        // 3. Nonlinear segments STRICTLY OUTSIDE [4, 8] (separated by linear segments) are preserved!
+        let mixed = Param::Curve(AutomationCurve {
+            points: vec![
+                Breakpoint {
+                    beat: 0.0,
+                    value: 100.0,
+                    curve: CurveKind::Exp,
+                    tension: None,
+                },
+                Breakpoint {
+                    beat: 2.0,
+                    value: 400.0,
+                    curve: CurveKind::Linear,
+                    tension: None,
+                },
+                Breakpoint {
+                    beat: 10.0,
+                    value: 400.0,
+                    curve: CurveKind::Linear,
+                    tension: None,
+                },
+                Breakpoint {
+                    beat: 12.0,
+                    value: 800.0,
+                    curve: CurveKind::SCurve,
+                    tension: None,
+                },
+                Breakpoint {
+                    beat: 16.0,
+                    value: 1600.0,
+                    curve: CurveKind::Linear,
+                    tension: None,
+                },
+            ],
+            lfo: None,
+        });
+        let res = apply_linear_local_ramp(&mixed, 4.0, 8.0, Some(500.0), 900.0).unwrap();
+        // Exp segment on [0, 2] and SCurve segment on [12, 16] preserved verbatim
+        for t in [
+            0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 8.0, 9.0, 10.0, 13.0, 14.0, 15.0, 16.0,
+        ] {
+            assert!(
+                (eval_no_lfo(&res.param, t) - eval_no_lfo(&mixed, t)).abs() < 1e-6,
+                "strictly outside nonlinear mismatch at t={t}"
+            );
+        }
+        assert!((eval_no_lfo(&res.param, 4.0) - 500.0).abs() < 1e-6);
+        assert!((eval_no_lfo(&res.param, 6.0) - 700.0).abs() < 1e-6);
+
+        // 4. Invalid ranges & non-finite values rejected
+        assert!(apply_linear_local_ramp(&Param::Scalar(0.0), 4.0, 4.0, None, 1.0).is_err());
+        assert!(apply_linear_local_ramp(&Param::Scalar(0.0), 8.0, 4.0, None, 1.0).is_err());
+        assert!(apply_linear_local_ramp(&Param::Scalar(0.0), -1.0, 4.0, None, 1.0).is_err());
+        assert!(
+            apply_linear_local_ramp(&Param::Scalar(0.0), 0.0, 4.0, Some(f64::NAN), 1.0).is_err()
+        );
+        assert!(
+            apply_linear_local_ramp(&Param::Scalar(0.0), 0.0, 4.0, None, f64::INFINITY).is_err()
+        );
     }
 }

@@ -4550,3 +4550,86 @@ fn muted_container_branches_skip_building_processors_and_ir_assets() {
         "MidSide mono pass-through mismatch: {ms_err}"
     );
 }
+
+#[test]
+fn local_linear_ramp_same_beat_step_pairs_evaluate_cleanly_in_dsp() {
+    use crate::param::ParamEvaluator;
+    use stemdesk_schema::apply_linear_local_ramp;
+
+    let sr = 48_000u32;
+    let tm = const_tm(120.0); // 0.5 s/beat -> 24,000 samples/beat
+    let base = Param::Scalar(-6.0);
+    // Discontinuous local ramp on bar 2 [4.0, 8.0) from -12.0 dB to 0.0 dB
+    let ramp = apply_linear_local_ramp(&base, 4.0, 8.0, Some(-12.0), 0.0).unwrap();
+
+    // 1. ParamEvaluator::eval_block + step_transition_offsets across bar boundaries
+    let mut ev = ParamEvaluator::new(256);
+    let b2_start = tm.beat_to_frame(4.0, sr) as i64; // 96,000
+    let b3_start = tm.beat_to_frame(8.0, sr) as i64; // 192,000
+
+    let ctx_b2 = ProcessContext {
+        sample_rate: sr,
+        musical_start_frame: b2_start - 16,
+        block_len: 32,
+        tempo_map: &tm,
+        sidechain: None,
+    };
+    let steps_b2 = ParamEvaluator::step_transition_offsets(&ramp.param, &ctx_b2);
+    assert_eq!(steps_b2.len(), 1);
+    assert_eq!(steps_b2[0].0, 16);
+    assert!((steps_b2[0].1 - (-12.0)).abs() < 1e-9);
+    let blk_b2 = ev.eval_block(&ramp.param, &ctx_b2, (-96.0, 24.0));
+    assert!((blk_b2.at(15) - (-6.0)).abs() < 1e-9);
+    assert!((blk_b2.at(16) - (-12.0)).abs() < 1e-9);
+
+    let ctx_b3 = ProcessContext {
+        sample_rate: sr,
+        musical_start_frame: b3_start - 16,
+        block_len: 32,
+        tempo_map: &tm,
+        sidechain: None,
+    };
+    let steps_b3 = ParamEvaluator::step_transition_offsets(&ramp.param, &ctx_b3);
+    assert_eq!(steps_b3.len(), 1);
+    assert_eq!(steps_b3[0].0, 16);
+    assert!((steps_b3[0].1 - (-6.0)).abs() < 1e-9);
+    let blk_b3 = ev.eval_block(&ramp.param, &ctx_b3, (-96.0, 24.0));
+    assert!(blk_b3.at(15) > -0.01 && blk_b3.at(15) <= 0.0);
+    assert!((blk_b3.at(16) - (-6.0)).abs() < 1e-9);
+
+    // 2. Live Gain processor driven by the local ramp preserves exact audio outside [4, 8)
+    let total_frames = tm.beat_to_frame(12.0, sr) as usize; // 3 bars
+    let mut dc_in = StereoBuffer::zeros(total_frames, sr);
+    dc_in.left.fill(1.0);
+    dc_in.right.fill(1.0);
+
+    let fx_gain = CanonicalFx {
+        id: "g".into(),
+        fx_type: "gain".into(),
+        bypass: false,
+        wet: Param::Scalar(1.0),
+        sidechain: None,
+        kind: CanonicalFxKind::Gain {
+            db: ramp.param.clone(),
+        },
+    };
+    let assets = AssetBank::new();
+    let mut proc = build_processor(&fx_gain, sr, 128, &assets).unwrap();
+    let out = run_fx(proc.as_mut(), &dc_in, None, &tm, 128);
+    assert!(out.is_all_finite());
+
+    let amp_m6 = db_to_amp(-6.0);
+    let amp_m12 = db_to_amp(-12.0);
+    let amp_0 = db_to_amp(0.0);
+    // Bar 1 [0..96000) == -6 dB exactly
+    assert!((out.left[0] - amp_m6).abs() < 1e-12);
+    assert!((out.left[b2_start as usize - 1] - amp_m6).abs() < 1e-12);
+    // Bar 2 start == -12 dB, midpoint == -6 dB, end^- == ~0 dB
+    assert!((out.left[b2_start as usize] - amp_m12).abs() < 1e-12);
+    let mid_b2 = (b2_start as usize + b3_start as usize) / 2;
+    assert!((out.left[mid_b2] - amp_m6).abs() < 1e-9);
+    assert!((out.left[b3_start as usize - 1] - amp_0).abs() < 1e-3);
+    // Bar 3 [192000..288000) == -6 dB exactly
+    assert!((out.left[b3_start as usize] - amp_m6).abs() < 1e-12);
+    assert!((out.left[total_frames - 1] - amp_m6).abs() < 1e-12);
+}

@@ -1,5 +1,6 @@
 use crate::diagnostic::{EditPath, failure};
 use crate::history::{lock_project, replace_project, save_snapshot, unified_diff_docs};
+use crate::transform::{self, DirectiveKind};
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json, value::RawValue};
 use std::{
@@ -408,6 +409,46 @@ pub fn run_set(path: &Path, key: &str, value: &str, expected: Option<&str>) -> R
     .context(EditPath(key.to_owned()))
 }
 
+/// Summarize a JSON edit value into a compact bounded representation so receipts and mixed
+/// `--dry-run` previews never dump huge note arrays or objects into agent context.
+pub fn summarize_value_compact(v: &Value) -> Value {
+    const MAX_INLINE_CHARS: usize = 160;
+    const MAX_INLINE_ARRAY: usize = 4;
+    const MAX_INLINE_OBJECT_KEYS: usize = 6;
+
+    match v {
+        Value::Null | Value::Bool(_) | Value::Number(_) => v.clone(),
+        Value::String(s) => {
+            let chars = s.chars().count();
+            if chars <= MAX_INLINE_CHARS
+                && serde_json::to_string(v).is_ok_and(|j| j.len() <= MAX_INLINE_CHARS)
+            {
+                v.clone()
+            } else {
+                json!({"type": "string", "chars": chars, "truncated": true})
+            }
+        }
+        Value::Array(arr) => {
+            if arr.len() <= MAX_INLINE_ARRAY
+                && serde_json::to_string(v).is_ok_and(|j| j.len() <= MAX_INLINE_CHARS)
+            {
+                v.clone()
+            } else {
+                json!({"type": "array", "count": arr.len(), "truncated": true})
+            }
+        }
+        Value::Object(map) => {
+            if map.len() <= MAX_INLINE_OBJECT_KEYS
+                && serde_json::to_string(v).is_ok_and(|j| j.len() <= MAX_INLINE_CHARS)
+            {
+                v.clone()
+            } else {
+                json!({"type": "object", "keys": map.len(), "truncated": true})
+            }
+        }
+    }
+}
+
 pub fn run_edit(
     path: &Path,
     ops: Option<&str>,
@@ -433,23 +474,41 @@ pub fn run_edit(
                 "Project changed; read it again"
             ))
         }
-        let next = apply_edits_text(&old, &values, deletes)?;
+        let outcome = apply_edits_with_meta(&old, &values, deletes)?;
+        let next = outcome.text;
         let doc = parse_project(&next)?;
         compile_project(
             &doc,
             path.parent().unwrap_or(Path::new(".")),
             Some(&DefaultAssetValidator),
         )?;
-        let changes = unified_diff_docs(&old, "current", &next, "candidate")?;
+        let candidate_rev = revision(&next);
         let mut out = json!({
             "dry_run": true,
             "valid": true,
             "operations": op_count,
             "rev": rev,
-            "next_rev": revision(&next),
-            "changes": changes,
+            "candidate_rev": candidate_rev,
+            "next_rev": candidate_rev,
         });
-        let warns = macro_override_warnings(&doc, &edited_paths);
+        if outcome.transforms.is_empty() {
+            out["changes"] = json!(unified_diff_docs(&old, "current", &next, "candidate")?);
+        } else {
+            out["transforms"] = Value::Array(outcome.transforms);
+            let plain_assignments: Vec<Value> = values
+                .iter()
+                .filter(|(k, v)| transform::detect_directive(k, v).ok().flatten().is_none())
+                .map(|(k, v)| json!({"path": k, "value": summarize_value_compact(v)}))
+                .collect();
+            if !plain_assignments.is_empty() {
+                out["assignments"] = Value::Array(plain_assignments);
+            }
+            if !deletes.is_empty() {
+                out["deletes"] = json!(deletes);
+            }
+        }
+        let mut warns = outcome.warnings;
+        warns.extend(macro_override_warnings(&doc, &edited_paths));
         if !warns.is_empty() {
             out["warnings"] = json!(warns);
         }
@@ -460,17 +519,27 @@ pub fn run_edit(
         expected,
         "before_edit",
         |text| {
-            let next = apply_edits_text(text, &values, deletes)?;
+            let outcome = apply_edits_with_meta(text, &values, deletes)?;
             let mut out = json!({"operations": op_count});
             if !deletes.is_empty() {
                 out["deleted"] = json!(deletes.len());
             }
-            Ok((next, out))
+            if !outcome.transforms.is_empty() {
+                out["transforms"] = Value::Array(outcome.transforms);
+            }
+            if !outcome.warnings.is_empty() {
+                out["warnings"] = Value::Array(outcome.warnings);
+            }
+            Ok((outcome.text, out))
         },
         |_, doc, _, result| {
-            let warns = macro_override_warnings(doc, &edited_paths);
-            if !warns.is_empty() {
-                result["warnings"] = json!(warns);
+            let macro_warns = macro_override_warnings(doc, &edited_paths);
+            if !macro_warns.is_empty() {
+                if let Some(arr) = result.get_mut("warnings").and_then(Value::as_array_mut) {
+                    arr.extend(macro_warns);
+                } else {
+                    result["warnings"] = Value::Array(macro_warns);
+                }
             }
             Ok(())
         },
@@ -479,11 +548,17 @@ pub fn run_edit(
 
 pub type Assignments = BTreeMap<String, Value>;
 
-pub fn edited_text(text: &str, values: &Assignments) -> Result<String> {
-    apply_edits_text(text, values, &[])
+pub struct EditOutcome {
+    pub text: String,
+    pub transforms: Vec<Value>,
+    pub warnings: Vec<Value>,
 }
 
-pub fn apply_edits_text(text: &str, values: &Assignments, deletes: &[String]) -> Result<String> {
+pub fn apply_edits_with_meta(
+    text: &str,
+    values: &Assignments,
+    deletes: &[String],
+) -> Result<EditOutcome> {
     if values.is_empty() && deletes.is_empty() {
         bail!("Expected at least one dot-path assignment or --delete path")
     }
@@ -492,11 +567,16 @@ pub fn apply_edits_text(text: &str, values: &Assignments, deletes: &[String]) ->
 
     enum Op<'a> {
         Set(&'a Value),
+        Directive(DirectiveKind, &'a Value),
         Delete,
     }
     let mut plan: Vec<(Target, &str, Op<'_>)> = Vec::with_capacity(values.len() + deletes.len());
     for (key, value) in values {
-        plan.push((resolve(&root, key, true)?, key.as_str(), Op::Set(value)));
+        let op = match transform::detect_directive(key, value)? {
+            Some(kind) => Op::Directive(kind, value),
+            None => Op::Set(value),
+        };
+        plan.push((resolve(&root, key, true)?, key.as_str(), op));
     }
     for key in deletes {
         plan.push((resolve(&root, key, false)?, key.as_str(), Op::Delete));
@@ -512,18 +592,49 @@ pub fn apply_edits_text(text: &str, values: &Assignments, deletes: &[String]) ->
         }
     }
 
+    let mut any_plain_set = false;
+    let mut pending_directives: Vec<(DirectiveKind, &str, &Value)> = Vec::new();
     let mut pending_deletes = Vec::new();
     for (target, key, op) in plan {
         match op {
-            Op::Set(value) => target.assign(&mut root, value.clone()),
+            Op::Set(value) => {
+                target.assign(&mut root, value.clone());
+                any_plain_set = true;
+            }
+            Op::Directive(kind, value) => pending_directives.push((kind, key, value)),
             Op::Delete => pending_deletes.push((target, key)),
         }
     }
+
+    let mut transforms = Vec::new();
+    let mut warnings = Vec::new();
+    if !pending_directives.is_empty() {
+        let doc = if any_plain_set {
+            parse_project(&serde_json::to_string(&root)?)?
+        } else {
+            parse_project(text)?
+        };
+        for (kind, key, value) in pending_directives {
+            let res = match kind {
+                DirectiveKind::Transform => {
+                    transform::apply_transform(&mut root, &doc, key, value)?
+                }
+                DirectiveKind::Detach => transform::apply_detach(&mut root, &doc, key, value)?,
+            };
+            transforms.push(res.summary);
+            warnings.extend(res.warnings);
+        }
+    }
+
     // Apply deletions in reverse path order so higher array indices are removed before lower ones.
     for (target, key) in pending_deletes.into_iter().rev() {
         target.delete(&mut root, key)?;
     }
-    rewrite(text, &original, &root)
+    Ok(EditOutcome {
+        text: rewrite(text, &original, &root)?,
+        transforms,
+        warnings,
+    })
 }
 
 pub fn run_patch(path: &Path, ops: &str, merge: bool, expected: Option<&str>) -> Result<Value> {
