@@ -491,13 +491,23 @@ pub(crate) fn execute_with_reuse(
     }
 
     let pdc = solve_pdc_with_sr(dag, &latencies, sr);
+    // Size range postroll by the maximum cumulative post-fader latency across master and all
+    // audible nodes so unrouted (`output: "none"`) stems and telemetry with lookahead/FIR FX
+    // still see real post-boundary audio while leaving reported master `pdc.total_samples` intact.
+    let postroll_samples = dag
+        .audible_nodes
+        .iter()
+        .map(|n| pdc.node_plan(n).postfader_delay)
+        .max()
+        .unwrap_or(0)
+        .max(pdc.total_samples);
     let window = match compute_render_window_with_assets(
         ir,
         dag,
         opts,
         &clap_tails,
         Some(&assets),
-        pdc.total_samples as u64,
+        postroll_samples as u64,
     ) {
         Ok(w) => w,
         Err(err) => {

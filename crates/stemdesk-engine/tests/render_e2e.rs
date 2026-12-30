@@ -665,3 +665,91 @@ fn test_e2e_fx_chain_ir_override_settings_and_freeze() {
     f_render.use_cache = false;
     render_project(&frozen_path, &fdoc, &fir, &f_render).unwrap();
 }
+
+#[test]
+fn test_e2e_range_output_none_stem_with_lookahead_matches_full_render() {
+    let tmp = tempfile::tempdir().unwrap();
+    let sr = 48_000u32;
+    let bar_frames = sr as usize * 2; // 120 BPM 4/4 -> 2s/bar = 96,000 samples
+    let total_frames = bar_frames * 3; // 3 bars
+    let bar3_start = bar_frames * 2; // 192,000
+    let spike_len = (0.020 * sr as f64).round() as usize; // 20 ms = 960 samples
+
+    let mut sine = StereoBuffer::zeros(total_frames, sr);
+    for i in 0..total_frames {
+        let amp = if i >= bar3_start && i < bar3_start + spike_len {
+            0.9
+        } else {
+            0.1
+        };
+        let s = amp * (std::f64::consts::TAU * 997.0 * (i as f64) / (sr as f64)).sin();
+        sine.left[i] = s;
+        sine.right[i] = s;
+    }
+    stemdesk_dsp::io::write_wav_f32(&tmp.path().join("sine_spike.wav"), &sine).unwrap();
+
+    let project_path = tmp.path().join("dry_key_stem.json");
+    let json = r#"{
+        "format": 2,
+        "bpm": 120,
+        "bars": 3,
+        "tail": 0.0,
+        "tracks": {
+            "A": {
+                "file": "sine_spike.wav",
+                "output": "none",
+                "fx": [
+                    {"id": "lim", "type": "limit", "ceiling_dbtp": -10.0, "lookahead_ms": 15.0}
+                ]
+            },
+            "B": {
+                "file": "sine_spike.wav",
+                "gain": -12.0,
+                "fx": [
+                    {"id": "duck", "type": "duck", "sidechain": {"source": "A", "tap": "dry"}}
+                ]
+            }
+        }
+    }"#;
+    std::fs::write(&project_path, json).unwrap();
+    let (doc, ir) = compile_and_validate(&project_path).unwrap();
+
+    let full_dir = tmp.path().join("full");
+    let mut o_full = RenderOptions::new(full_dir.clone());
+    o_full.use_cache = false;
+    let rep_full = render_project(&project_path, &doc, &ir, &o_full).unwrap();
+    assert_eq!(rep_full.pdc.total_samples, 0);
+    assert_eq!(rep_full.pdc.node_latencies["A"], 720);
+
+    let range_dir = tmp.path().join("bar2");
+    let mut o_range = RenderOptions::new(range_dir.clone());
+    o_range.use_cache = false;
+    o_range.bar_range = Some(BarRange {
+        start_bar: 2,
+        end_bar: 3,
+    });
+    let rep_range = render_project(&project_path, &doc, &ir, &o_range).unwrap();
+    // Reported master PDC latency stays 0 while Track A stem sees full 720-sample lookahead
+    assert_eq!(rep_range.pdc.total_samples, 0);
+    assert_eq!(rep_range.pdc.node_latencies["A"], 720);
+
+    let bar2_start = ir.tempo_map.bar_to_frame(2, sr) as usize;
+    let bar2_end = ir.tempo_map.bar_to_frame(3, sr) as usize;
+
+    for (rel, tol) in [("tracks/A.wav", 0.0), ("mix.wav", 5e-7)] {
+        let full_buf = read_audio(&full_dir.join(rel), sr).unwrap();
+        let range_buf = read_audio(&range_dir.join(rel), sr).unwrap();
+        assert_eq!(range_buf.len(), bar2_end - bar2_start);
+
+        let mut max_diff = 0.0_f64;
+        for i in 0..range_buf.len() {
+            max_diff = max_diff
+                .max((full_buf.left[bar2_start + i] - range_buf.left[i]).abs())
+                .max((full_buf.right[bar2_start + i] - range_buf.right[i]).abs());
+        }
+        assert!(
+            max_diff <= tol,
+            "{rel}: bar 2 range render diverged from full render (max_diff={max_diff}, tol={tol})"
+        );
+    }
+}
