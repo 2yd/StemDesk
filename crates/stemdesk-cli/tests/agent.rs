@@ -2305,3 +2305,105 @@ fn report_channel_bars_on_preview_gives_one_step_verbose_rerender_hint() {
         "missing --verbose-report: {nv_hint}"
     );
 }
+
+#[test]
+fn get_effective_on_same_structure_macro_and_target_curve_subpath_reports_macro() {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path();
+
+    let proj = json!({
+        "format": 2,
+        "bpm": 120,
+        "bars": 2,
+        "macros": {
+            "energy": {
+                "value": {
+                    "points": [
+                        {"beat": 0.0, "value": 0.1},
+                        {"beat": 4.0, "value": 0.9}
+                    ]
+                },
+                "bindings": [
+                    {"target": "tracks.Pad.fx.pump.depth", "min": 2.0, "max": 12.0}
+                ]
+            }
+        },
+        "tracks": {
+            "Pulse": {
+                "output": "none",
+                "stack": {"voices": [[0, 0.5, 0]], "harmonics": [1.0]},
+                "notes": [[0.0, 0.25, 36, 1.0]]
+            },
+            "Pad": {
+                "stack": {"voices": [[0, 0.3, 0]], "harmonics": [1.0]},
+                "notes": [[0.0, 8.0, 60, 0.9]],
+                "fx": [
+                    {
+                        "id": "pump",
+                        "type": "duck",
+                        "key": "Pulse",
+                        "depth": {
+                            "points": [
+                                {"beat": 0.0, "value": 8.0},
+                                {"beat": 4.0, "value": 10.0}
+                            ]
+                        }
+                    }
+                ]
+            }
+        }
+    });
+    fs::write(
+        d.join("curve.json"),
+        serde_json::to_string_pretty(&proj).unwrap(),
+    )
+    .unwrap();
+
+    // Without --beat
+    let eff = run(
+        d,
+        &[
+            "get",
+            "curve.json",
+            "--effective",
+            "tracks.Pad.fx.pump.depth.points.0.value",
+        ],
+    );
+    let item = &eff["values"]["tracks.Pad.fx.pump.depth.points.0.value"];
+    assert_eq!(item["source"], "macro");
+    assert_eq!(item["controlled_by"], "macros.energy");
+    assert_eq!(item["canonical_path"], "tracks.Pad.fx.pump.depth");
+    assert_eq!(item["authored"], 8.0);
+    assert_eq!(item["effective"]["points"][0]["value"], 3.0);
+
+    // With --beat 0 -> evaluates macro curve at beat 0 (3.0)
+    let eff_b0 = run(
+        d,
+        &[
+            "get",
+            "curve.json",
+            "--effective",
+            "--beat",
+            "0",
+            "tracks.Pad.fx.pump.depth.points.0.value",
+        ],
+    );
+    let item_b0 = &eff_b0["values"]["tracks.Pad.fx.pump.depth.points.0.value"];
+    assert_eq!(item_b0["source"], "macro");
+    assert_eq!(item_b0["controlled_by"], "macros.energy");
+    assert!((item_b0["value_at_beat"].as_f64().unwrap() - 3.0).abs() < 1e-9);
+
+    // Out-of-bounds point index still returns UNKNOWN_PATH
+    let bad = invoke(
+        d,
+        &[
+            "get",
+            "curve.json",
+            "--effective",
+            "tracks.Pad.fx.pump.depth.points.99.value",
+        ],
+        "",
+        1,
+    );
+    assert_eq!(bad["code"], "UNKNOWN_PATH");
+}

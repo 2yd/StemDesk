@@ -77,32 +77,6 @@ pub fn read_effective(file: &Path, keys: &[String], beat: Option<f64>) -> Result
                 values.insert(key.clone(), entry);
             }
             Err(e) => {
-                // If the queried path is an authored automation sub-path (e.g. `...depth.0.1`)
-                // inside a macro-controlled parameter whose post-macro value became a scalar or
-                // different curve shape, surface the owning macro parameter instead of UNKNOWN_PATH.
-                if let Ok(authored_val) = get(&root, key)
-                    && let Some(mo) = map.lookup(key)
-                {
-                    let eff_val = serde_json::to_value(&mo.effective_param)?;
-                    let mut entry = json!({
-                        "canonical_path": mo.target,
-                        "source": "macro",
-                        "authored": authored_val,
-                        "effective": eff_val,
-                        "controlled_by": mo.controlled_by,
-                        "other_targets": mo.other_targets,
-                    });
-                    if mo.direct_macro != mo.controlled_by {
-                        entry["direct_macro"] = json!(mo.direct_macro);
-                    }
-                    if let Some(b) = beat
-                        && let Some(v) = eval_param_at_beat(&mo.effective_param, b, Some(&tempo))
-                    {
-                        entry["value_at_beat"] = json!(v);
-                    }
-                    values.insert(key.clone(), entry);
-                    continue;
-                }
                 let msg = e.to_string();
                 if msg.contains("UNKNOWN_PATH:") {
                     return Err(failure("UNKNOWN_PATH", json!({"path": key}), msg));

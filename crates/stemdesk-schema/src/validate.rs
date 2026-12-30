@@ -6650,77 +6650,111 @@ impl MacroOwnershipMap {
             .unwrap_or_else(|| raw_path.to_owned());
 
         // Resolve value from post-macro, post-default project representation
-        let (canonical_path, mut effective_val, enclosing_fx_type) = if let Some(rest) =
-            primary_canon.strip_prefix("tracks.")
-        {
-            let (tid, sub) = rest.split_once('.').ok_or_else(|| {
-                SchemaError::validation(format!("UNKNOWN_PATH: invalid path {raw_path:?}"))
-            })?;
-            let entity = self.post_tracks.get(tid).ok_or_else(|| {
-                SchemaError::validation(format!(
-                    "UNKNOWN_PATH: unknown track {tid:?} in {raw_path:?}"
-                ))
-            })?;
-            let (csub, val, fx_ty) = traverse_entity_json(entity, sub).ok_or_else(|| {
-                SchemaError::validation(format!("UNKNOWN_PATH: path {raw_path:?} not found"))
-            })?;
-            (format!("tracks.{tid}.{csub}"), val.clone(), fx_ty)
-        } else if let Some(rest) = primary_canon.strip_prefix("buses.") {
-            let (bid, sub) = rest.split_once('.').ok_or_else(|| {
-                SchemaError::validation(format!("UNKNOWN_PATH: invalid path {raw_path:?}"))
-            })?;
-            let entity = self.post_buses.get(bid).ok_or_else(|| {
-                SchemaError::validation(format!(
-                    "UNKNOWN_PATH: unknown bus {bid:?} in {raw_path:?}"
-                ))
-            })?;
-            let (csub, val, fx_ty) = traverse_entity_json(entity, sub).ok_or_else(|| {
-                SchemaError::validation(format!("UNKNOWN_PATH: path {raw_path:?} not found"))
-            })?;
-            (format!("buses.{bid}.{csub}"), val.clone(), fx_ty)
-        } else if let Some(sub) = primary_canon.strip_prefix("master.") {
-            let (csub, val, fx_ty) =
-                traverse_entity_json(&self.post_master, sub).ok_or_else(|| {
+        let resolved: Result<(String, serde_json::Value, Option<&str>), SchemaError> = (|| {
+            if let Some(rest) = primary_canon.strip_prefix("tracks.") {
+                let (tid, sub) = rest.split_once('.').ok_or_else(|| {
+                    SchemaError::validation(format!("UNKNOWN_PATH: invalid path {raw_path:?}"))
+                })?;
+                let entity = self.post_tracks.get(tid).ok_or_else(|| {
+                    SchemaError::validation(format!(
+                        "UNKNOWN_PATH: unknown track {tid:?} in {raw_path:?}"
+                    ))
+                })?;
+                let (csub, val, fx_ty) = traverse_entity_json(entity, sub).ok_or_else(|| {
                     SchemaError::validation(format!("UNKNOWN_PATH: path {raw_path:?} not found"))
                 })?;
-            (format!("master.{csub}"), val.clone(), fx_ty)
-        } else if let Some(rest) = primary_canon.strip_prefix("macros.") {
-            let mut parts = rest.split('.');
-            let mname = parts.next().unwrap_or("");
-            let mval = self.post_project_macros.get(mname).ok_or_else(|| {
-                SchemaError::validation(format!(
-                    "UNKNOWN_PATH: unknown project macro {mname:?} in {raw_path:?}"
-                ))
-            })?;
-            let mut cur = mval;
-            for seg in parts {
-                cur = match cur {
-                    serde_json::Value::Object(map) => map.get(seg),
-                    serde_json::Value::Array(arr) => {
-                        seg.parse::<usize>().ok().and_then(|idx| arr.get(idx))
+                Ok((format!("tracks.{tid}.{csub}"), val.clone(), fx_ty))
+            } else if let Some(rest) = primary_canon.strip_prefix("buses.") {
+                let (bid, sub) = rest.split_once('.').ok_or_else(|| {
+                    SchemaError::validation(format!("UNKNOWN_PATH: invalid path {raw_path:?}"))
+                })?;
+                let entity = self.post_buses.get(bid).ok_or_else(|| {
+                    SchemaError::validation(format!(
+                        "UNKNOWN_PATH: unknown bus {bid:?} in {raw_path:?}"
+                    ))
+                })?;
+                let (csub, val, fx_ty) = traverse_entity_json(entity, sub).ok_or_else(|| {
+                    SchemaError::validation(format!("UNKNOWN_PATH: path {raw_path:?} not found"))
+                })?;
+                Ok((format!("buses.{bid}.{csub}"), val.clone(), fx_ty))
+            } else if let Some(sub) = primary_canon.strip_prefix("master.") {
+                let (csub, val, fx_ty) =
+                    traverse_entity_json(&self.post_master, sub).ok_or_else(|| {
+                        SchemaError::validation(format!(
+                            "UNKNOWN_PATH: path {raw_path:?} not found"
+                        ))
+                    })?;
+                Ok((format!("master.{csub}"), val.clone(), fx_ty))
+            } else if let Some(rest) = primary_canon.strip_prefix("macros.") {
+                let mut parts = rest.split('.');
+                let mname = parts.next().unwrap_or("");
+                let mval = self.post_project_macros.get(mname).ok_or_else(|| {
+                    SchemaError::validation(format!(
+                        "UNKNOWN_PATH: unknown project macro {mname:?} in {raw_path:?}"
+                    ))
+                })?;
+                let mut cur = mval;
+                for seg in parts {
+                    cur = match cur {
+                        serde_json::Value::Object(map) => map.get(seg),
+                        serde_json::Value::Array(arr) => {
+                            seg.parse::<usize>().ok().and_then(|idx| arr.get(idx))
+                        }
+                        _ => None,
                     }
-                    _ => None,
+                    .ok_or_else(|| {
+                        SchemaError::validation(format!(
+                            "UNKNOWN_PATH: path {raw_path:?} not found"
+                        ))
+                    })?;
                 }
-                .ok_or_else(|| {
-                    SchemaError::validation(format!("UNKNOWN_PATH: path {raw_path:?} not found"))
-                })?;
-            }
-            (primary_canon.clone(), cur.clone(), None)
-        } else {
-            let mut cur = &self.post_project_top;
-            for seg in primary_canon.split('.') {
-                cur = match cur {
-                    serde_json::Value::Object(map) => map.get(seg),
-                    serde_json::Value::Array(arr) => {
-                        seg.parse::<usize>().ok().and_then(|idx| arr.get(idx))
+                Ok((primary_canon.clone(), cur.clone(), None))
+            } else {
+                let mut cur = &self.post_project_top;
+                for seg in primary_canon.split('.') {
+                    cur = match cur {
+                        serde_json::Value::Object(map) => map.get(seg),
+                        serde_json::Value::Array(arr) => {
+                            seg.parse::<usize>().ok().and_then(|idx| arr.get(idx))
+                        }
+                        _ => None,
                     }
-                    _ => None,
+                    .ok_or_else(|| {
+                        SchemaError::validation(format!(
+                            "UNKNOWN_PATH: path {raw_path:?} not found"
+                        ))
+                    })?;
                 }
-                .ok_or_else(|| {
-                    SchemaError::validation(format!("UNKNOWN_PATH: path {raw_path:?} not found"))
-                })?;
+                Ok((primary_canon.clone(), cur.clone(), None))
             }
-            (primary_canon.clone(), cur.clone(), None)
+        })();
+
+        let (mut canonical_path, mut effective_val, enclosing_fx_type) = match resolved {
+            Ok(tuple) => tuple,
+            Err(err) => {
+                // If post-macro traversal failed (e.g. an authored automation sub-path whose
+                // post-macro value became a scalar or different curve shape), surface the owning
+                // macro parameter when `raw_path` exists in the authored document.
+                if authored.is_some()
+                    && let Some(entry) = self.lookup(raw_path).cloned()
+                {
+                    let eff_val = serde_json::to_value(&entry.effective_param).map_err(|e| {
+                        SchemaError::validation(format!("failed to serialize effective param: {e}"))
+                    })?;
+                    let value_at_beat =
+                        beat.and_then(|b| eval_param_at_beat(&entry.effective_param, b, tempo_map));
+                    return Ok(EffectiveTarget {
+                        canonical_path: entry.target.clone(),
+                        source: EffectiveParamSource::Macro,
+                        authored,
+                        effective: eff_val,
+                        effective_param: Some(entry.effective_param.clone()),
+                        macro_ownership: Some(entry),
+                        value_at_beat,
+                    });
+                }
+                return Err(err);
+            }
         };
 
         // Fill lowered default for omitted `fx.*.wet` (`Option<Param>` serializes as `null`)
@@ -6731,8 +6765,15 @@ impl MacroOwnershipMap {
             effective_val = serde_json::json!(default_wet_for_fx_type(fx_ty));
         }
 
-        let macro_ownership = self.entries.get(&canonical_path).cloned();
+        // Check both exact ownership and owning `Param` ancestor ownership (handles when BOTH
+        // the macro and the target parameter use the same automation curve/LFO structure,
+        // e.g. `tracks.Pad.fx.pump.depth.points.0.value`).
+        let macro_ownership = self
+            .lookup(&canonical_path)
+            .or_else(|| self.lookup(raw_path))
+            .cloned();
         let (source, effective_param) = if let Some(entry) = &macro_ownership {
+            canonical_path = entry.target.clone();
             effective_val = serde_json::to_value(&entry.effective_param).unwrap_or(effective_val);
             (
                 EffectiveParamSource::Macro,
@@ -8930,6 +8971,144 @@ mod tests {
             );
             assert!(map.lookup_all(non_match).is_empty());
         }
+    }
+
+    #[test]
+    fn test_issue3_resolve_effective_same_structure_macro_and_target_curve_subpath() {
+        let json = r#"{
+            "format": 2,
+            "bpm": 120,
+            "bars": 4,
+            "macros": {
+                "energy": {
+                    "value": {
+                        "points": [
+                            {"beat": 0.0, "value": 0.1},
+                            {"beat": 4.0, "value": 0.9}
+                        ]
+                    },
+                    "bindings": [
+                        {"target": "tracks.Pad.fx.pump.depth", "min": 2.0, "max": 12.0},
+                        {"target": "tracks.Pad.sends.Verb.gain", "min": -20.0, "max": 0.0}
+                    ]
+                }
+            },
+            "tracks": {
+                "Kick": {
+                    "stack": {"voices": [[0, 1, 0]], "harmonics": [1.0]},
+                    "notes": [[0, 0.25, 36, 1.0]]
+                },
+                "Pad": {
+                    "stack": {"voices": [[0, 0.5, 0]], "harmonics": [1.0]},
+                    "notes": [[0, 8, 60, 0.8]],
+                    "sends": {
+                        "Verb": {
+                            "points": [
+                                {"beat": 0.0, "value": -10.0},
+                                {"beat": 4.0, "value": -6.0}
+                            ]
+                        }
+                    },
+                    "fx": [
+                        {
+                            "id": "pump",
+                            "type": "duck",
+                            "key": "Kick",
+                            "depth": {
+                                "points": [
+                                    {"beat": 0.0, "value": 8.0},
+                                    {"beat": 4.0, "value": 10.0}
+                                ]
+                            },
+                            "threshold": {
+                                "points": [
+                                    {"beat": 0.0, "value": -24.0},
+                                    {"beat": 4.0, "value": -18.0}
+                                ]
+                            }
+                        }
+                    ]
+                }
+            },
+            "buses": {
+                "Verb": {"output": "master"}
+            }
+        }"#;
+        let raw_val: serde_json::Value = serde_json::from_str(json).unwrap();
+        let ProjectDocument::V2(project) = parse_project(json).unwrap() else {
+            panic!("expected V2");
+        };
+        let tm = tempo_map_from_project_v2(&project).unwrap();
+        let map = resolve_macro_ownership(&project).unwrap();
+        let expected_entry = map.lookup_exact("tracks.Pad.fx.pump.depth").unwrap();
+
+        // Both macro and target use `points` curve -> sub-path must STILL report Macro ownership
+        for path in [
+            "tracks.Pad.fx.pump.depth.points.0.value",
+            "tracks.Pad.fx.0.depth.points.0.value",
+        ] {
+            let eff = map
+                .resolve_effective(&raw_val, path, Some(&tm), None)
+                .unwrap();
+            assert_eq!(eff.source, EffectiveParamSource::Macro, "path={path}");
+            assert_eq!(eff.canonical_path, "tracks.Pad.fx.pump.depth");
+            assert_eq!(eff.authored, Some(serde_json::json!(8.0)));
+            assert_eq!(
+                eff.effective,
+                serde_json::to_value(&expected_entry.effective_param).unwrap()
+            );
+            assert_eq!(eff.macro_ownership.as_ref(), Some(expected_entry));
+            assert_eq!(eff.value_at_beat, None);
+
+            // With beat=0.0 -> 2.0 + 0.1 * 10.0 = 3.0; with beat=2.0 -> 2.0 + 0.5 * 10.0 = 7.0
+            let eff_b0 = map
+                .resolve_effective(&raw_val, path, Some(&tm), Some(0.0))
+                .unwrap();
+            assert!((eff_b0.value_at_beat.unwrap() - 3.0).abs() < 1e-9);
+            let eff_b2 = map
+                .resolve_effective(&raw_val, path, Some(&tm), Some(2.0))
+                .unwrap();
+            assert!((eff_b2.value_at_beat.unwrap() - 7.0).abs() < 1e-9);
+        }
+
+        // Same-structure curve on sends shorthand sub-path
+        let eff_send = map
+            .resolve_effective(
+                &raw_val,
+                "tracks.Pad.sends.Verb.points.0.value",
+                Some(&tm),
+                Some(0.0),
+            )
+            .unwrap();
+        assert_eq!(eff_send.source, EffectiveParamSource::Macro);
+        assert_eq!(eff_send.canonical_path, "tracks.Pad.sends.Verb.gain");
+        assert_eq!(eff_send.authored, Some(serde_json::json!(-10.0)));
+        assert!((eff_send.value_at_beat.unwrap() - (-18.0)).abs() < 1e-9);
+
+        // Non-macro sibling curve sub-path remains Authored
+        let eff_thr = map
+            .resolve_effective(
+                &raw_val,
+                "tracks.Pad.fx.pump.threshold.points.0.value",
+                Some(&tm),
+                None,
+            )
+            .unwrap();
+        assert_eq!(eff_thr.source, EffectiveParamSource::Authored);
+        assert_eq!(eff_thr.authored, Some(serde_json::json!(-24.0)));
+        assert_eq!(eff_thr.effective, serde_json::json!(-24.0));
+        assert!(eff_thr.macro_ownership.is_none());
+
+        // Bogus out-of-range point index still fails with UNKNOWN_PATH
+        let err = map
+            .resolve_effective(
+                &raw_val,
+                "tracks.Pad.fx.pump.depth.points.99.value",
+                Some(&tm),
+                None,
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("UNKNOWN_PATH"), "got {err}");
     }
 
     #[test]
