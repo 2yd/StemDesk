@@ -1785,8 +1785,8 @@ fn get_bars_scoped_notes_overlap_and_automation_anchors() {
     assert!((auto["boundary_values"][1].as_f64().unwrap() - 1000.0).abs() < 1e-3);
     assert_eq!(auto["interpolation"], "linear");
 
-    // Targeting clips fails clearly instead of pretending clips are empty.
-    let clip_err = invoke(
+    // Targeting clips with --bars returns pattern repeat attribution & detach_hint.
+    let clip_res = run(
         d,
         &[
             "get",
@@ -1795,10 +1795,35 @@ fn get_bars_scoped_notes_overlap_and_automation_anchors() {
             "1..2",
             "tracks.ClipTrack.clips",
         ],
+    );
+    let clips = &clip_res["values"]["tracks.ClipTrack.clips"];
+    assert_eq!(clips["kind"], "clips");
+    assert_eq!(clips["beat_range"], json!([0.0, 4.0]));
+    assert_eq!(clips["total_clips"], 1);
+    let occs = clips["occurrences"].as_array().unwrap();
+    assert_eq!(occs.len(), 1);
+    assert_eq!(occs[0]["clip_index"], 0);
+    assert_eq!(occs[0]["pattern"], "pat");
+    assert_eq!(occs[0]["repeat_index"], 0);
+    assert_eq!(occs[0]["total_repeats"], 2);
+    assert_eq!(occs[0]["affected_uses"], 2);
+    assert_eq!(occs[0]["affected_clips"], 1);
+    assert!(occs[0]["detach_hint"].as_str().unwrap().contains("$detach"));
+
+    // Non-scoped paths still fail clearly with UNSUPPORTED_SCOPED_TARGET.
+    let bad_err = invoke(
+        d,
+        &[
+            "get",
+            "scoped.json",
+            "--bars",
+            "1..2",
+            "tracks.ClipTrack.stack",
+        ],
         "",
         1,
     );
-    assert_eq!(clip_err["code"], "UNSUPPORTED_SCOPED_TARGET");
+    assert_eq!(bad_err["code"], "UNSUPPORTED_SCOPED_TARGET");
 }
 
 #[test]
@@ -2406,4 +2431,768 @@ fn get_effective_on_same_structure_macro_and_target_curve_subpath_reports_macro(
         1,
     );
     assert_eq!(bad["code"], "UNKNOWN_PATH");
+}
+
+#[test]
+fn scoped_note_transform_dry_run_clamping_track_start_and_rejections() {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path();
+    let proj = json!({
+        "format": 2,
+        "bpm": 120,
+        "bars": 4,
+        "patterns": {
+            "pat": {
+                "length_beats": 4.0,
+                "notes": [[0.0, 1.0, 60, 0.8], [2.0, 1.0, 64, 0.8]]
+            }
+        },
+        "tracks": {
+            "Lead": {
+                "stack": {"voices": [[0, 0.2, 0]], "harmonics": [1.0, 0.4]},
+                "start": 4.0,
+                "notes": [
+                    [0.0, 6.0, 60, 0.8],
+                    {
+                        "beat": 4.0,
+                        "dur": 1.0,
+                        "key": "C4",
+                        "vel": 0.9,
+                        "slide": true,
+                        "bend": [[0.0, 0.0], [0.5, 200.0]]
+                    },
+                    [5.0, 1.0, 126, 0.95],
+                    [8.0, 1.0, 64, 0.5]
+                ]
+            },
+            "ClipTrack": {
+                "stack": {"voices": [[0, 0.2, 0]], "harmonics": [1.0]},
+                "clips": [{"pattern": "pat", "start_beat": 0.0, "repeat": 2}]
+            },
+            "InlineRepeat": {
+                "stack": {"voices": [[0, 0.2, 0]], "harmonics": [1.0]},
+                "clips": [{"notes": [[0.0, 1.0, 60, 0.8]], "start_beat": 0.0, "repeat": 2}]
+            }
+        }
+    });
+    let file = d.join("notes.json");
+    let orig_text = serde_json::to_string_pretty(&proj).unwrap();
+    fs::write(&file, &orig_text).unwrap();
+    let orig_rev = run(d, &["get", "notes.json", "bpm"])["rev"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Dry-run returns compact transform summary + candidate_rev without dumping full notes array.
+    let ops =
+        r#"{"tracks.Lead.notes":{"$transform":{"bars":[3,4],"scale_vel":1.5,"transpose":5}}}"#;
+    let dry = run(d, &["edit", "notes.json", "--ops", ops, "--dry-run"]);
+    assert_eq!(dry["dry_run"], true);
+    assert_eq!(dry["valid"], true);
+    assert!(dry.get("changes").is_none());
+    let cand_rev = dry["candidate_rev"].as_str().unwrap().to_owned();
+    assert_eq!(cand_rev.len(), 24);
+    assert_ne!(cand_rev, orig_rev);
+    let tf = &dry["transforms"][0];
+    assert_eq!(tf["path"], "tracks.Lead.notes");
+    assert_eq!(tf["kind"], "notes");
+    assert_eq!(tf["bars"], "3..4");
+    assert_eq!(tf["beat_range"], json!([8.0, 12.0]));
+    assert_eq!(tf["matched"], 2);
+    assert_eq!(tf["changed"], 2);
+    assert_eq!(tf["clamped"], 3); // rich vel 1.35->1.0, tuple vel 1.425->1.0, tuple key 131->127
+    assert_eq!(tf["key_range_before"], json!([60, 126]));
+    assert_eq!(tf["key_range_after"], json!([65, 127]));
+    assert_eq!(fs::read_to_string(&file).unwrap(), orig_text);
+    assert!(!d.join(".history").exists());
+
+    // Real commit matches candidate_rev and mutates ONLY bar 3 onsets (project beats [8, 12)).
+    let applied = run(
+        d,
+        &["edit", "notes.json", "--if-rev", &orig_rev, "--ops", ops],
+    );
+    assert_eq!(applied["rev"], cand_rev);
+    assert_eq!(applied["transforms"][0]["matched"], 2);
+
+    let after: Value = serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
+    let notes = after["tracks"]["Lead"]["notes"].as_array().unwrap();
+    // Note 0 starts at project beat 4.0 and rings to 10.0 -> NOT mutated!
+    assert_eq!(notes[0], json!([0.0, 6.0, 60, 0.8]));
+    // Note 1 (rich note with "C4", slide, bend) transposed +5 -> "F4", vel clamped to 1.0, fields preserved.
+    assert_eq!(notes[1]["key"], "F4");
+    assert_eq!(notes[1]["vel"], 1.0);
+    assert_eq!(notes[1]["slide"], true);
+    assert_eq!(notes[1]["bend"], json!([[0.0, 0.0], [0.5, 200.0]]));
+    // Note 2 clamped to MIDI 127 & vel 1.0.
+    assert_eq!(notes[2], json!([5.0, 1.0, 127, 1.0]));
+    // Note 3 (project beat 12.0 = bar 4) untouched.
+    assert_eq!(notes[3], json!([8.0, 1.0, 64, 0.5]));
+
+    // Rejections: shared patterns, clips array, pattern-backed clip, repeating inline clip, invalid params.
+    let err_pat = invoke(
+        d,
+        &[
+            "edit",
+            "notes.json",
+            "--ops",
+            r#"{"patterns.pat.notes":{"$transform":{"bars":"1..2","scale_vel":0.8}}}"#,
+        ],
+        "",
+        1,
+    );
+    assert_eq!(err_pat["code"], "PATTERN_SHARED_SOURCE");
+
+    let err_clips = invoke(
+        d,
+        &[
+            "edit",
+            "notes.json",
+            "--ops",
+            r#"{"tracks.ClipTrack.clips":{"$transform":{"bars":"1..2","scale_vel":0.8}}}"#,
+        ],
+        "",
+        1,
+    );
+    assert_eq!(err_clips["code"], "UNSUPPORTED_SCOPED_TARGET");
+
+    let err_pat_clip = invoke(
+        d,
+        &[
+            "edit",
+            "notes.json",
+            "--ops",
+            r#"{"tracks.ClipTrack.clips.0.notes":{"$transform":{"bars":"1..2","scale_vel":0.8}}}"#,
+        ],
+        "",
+        1,
+    );
+    assert_eq!(err_pat_clip["code"], "PATTERN_SHARED_SOURCE");
+
+    let err_rep_inline = invoke(
+        d,
+        &[
+            "edit",
+            "notes.json",
+            "--ops",
+            r#"{"tracks.InlineRepeat.clips.0.notes":{"$transform":{"bars":"1..2","scale_vel":0.8}}}"#,
+        ],
+        "",
+        1,
+    );
+    assert_eq!(err_rep_inline["code"], "UNSUPPORTED_SCOPED_TARGET");
+
+    let err_unknown_key = invoke(
+        d,
+        &[
+            "edit",
+            "notes.json",
+            "--ops",
+            r#"{"tracks.Lead.notes":{"$transform":{"bars":[1,2],"scale_vel":0.8,"bogus":1}}}"#,
+        ],
+        "",
+        1,
+    );
+    assert_eq!(err_unknown_key["code"], "INVALID_TRANSFORM");
+
+    let err_zero_vel = invoke(
+        d,
+        &[
+            "edit",
+            "notes.json",
+            "--ops",
+            r#"{"tracks.Lead.notes":{"$transform":{"bars":[1,2],"scale_vel":0.0}}}"#,
+        ],
+        "",
+        1,
+    );
+    assert_eq!(err_zero_vel["code"], "INVALID_TRANSFORM");
+
+    // Undo cleanly restores original revision.
+    let undone = run(d, &["undo", "notes.json"]);
+    assert_eq!(undone["rev"], orig_rev);
+}
+
+#[test]
+fn local_linear_automation_ramp_preserves_outside_macro_warning_and_rejects_unsupported() {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path();
+    let proj = json!({
+        "format": 2,
+        "bpm": 120,
+        "bars": 8,
+        "macros": {
+            "bright": {
+                "value": 0.5,
+                "bindings": [
+                    {"target": "tracks.Pad.fx.lpf.hz", "min": 400.0, "max": 2400.0}
+                ]
+            },
+            "wobble": {
+                "value": {"lfo": {"rate": {"hz": 1.0}, "depth": 0.4, "center": 0.5}},
+                "bindings": [
+                    {"target": "tracks.MacroPad.gain", "min": -12.0, "max": 0.0}
+                ]
+            }
+        },
+        "tracks": {
+            "MacroPad": {
+                "stack": {"voices": [[0, 0.2, 0]], "harmonics": [1.0]},
+                "notes": [[0.0, 32.0, 48, 0.8]]
+            },
+            "Pad": {
+                "stack": {"voices": [[0, 0.2, 0]], "harmonics": [1.0, 0.5]},
+                "notes": [[0.0, 32.0, 48, 0.8]],
+                "gain": {
+                    "points": [
+                        {"beat": 0.0, "value": -12.0, "curve": "linear"},
+                        {"beat": 8.0, "value": -4.0, "curve": "linear"},
+                        {"beat": 16.0, "value": -4.0, "curve": "linear"},
+                        {"beat": 20.0, "value": -2.0, "curve": "linear"},
+                        {"beat": 24.0, "value": -6.0, "curve": "linear"},
+                        {"beat": 32.0, "value": -10.0, "curve": "linear"}
+                    ]
+                },
+                "fx": [
+                    {"id": "lpf", "type": "lp", "hz": 1000.0},
+                    {"id": "lfo_eq", "type": "bell", "hz": 800.0, "db": {"lfo": {"rate": {"hz": 1.0}, "depth": 3.0, "center": 0.0}}},
+                    {
+                        "id": "curve_lfo_eq",
+                        "type": "bell",
+                        "hz": 1200.0,
+                        "db": {
+                            "points": [
+                                {"beat": 0.0, "value": 0.0},
+                                {"beat": 32.0, "value": 2.0}
+                            ],
+                            "lfo": {"rate": {"hz": 1.0}, "depth": 1.0}
+                        }
+                    },
+                    {
+                        "id": "exp_eq",
+                        "type": "bell",
+                        "hz": 2000.0,
+                        "db": {
+                            "points": [
+                                {"beat": 0.0, "value": 0.0, "curve": "exp"},
+                                {"beat": 32.0, "value": 6.0}
+                            ]
+                        }
+                    }
+                ]
+            }
+        }
+    });
+    fs::write(
+        d.join("ramp.json"),
+        serde_json::to_string_pretty(&proj).unwrap(),
+    )
+    .unwrap();
+
+    // Ramp Pad.gain on bars 5..7 (beats 16..24) from -9.0 to -1.0 (discontinuous at both boundaries).
+    let ramp_ops =
+        r#"{"tracks.Pad.gain":{"$transform":{"bars":[5,7],"ramp":{"from":-9.0,"to":-1.0}}}}"#;
+    let dry = run(d, &["edit", "ramp.json", "--ops", ramp_ops, "--dry-run"]);
+    assert_eq!(dry["transforms"][0]["kind"], "automation_ramp");
+    assert_eq!(dry["transforms"][0]["discontinuous_start"], true);
+    assert_eq!(dry["transforms"][0]["discontinuous_end"], true);
+    assert_eq!(dry["transforms"][0]["beat_range"], json!([16.0, 24.0]));
+
+    let applied = run(d, &["edit", "ramp.json", "--ops", ramp_ops]);
+    assert_eq!(applied["rev"], dry["candidate_rev"]);
+
+    // Verify exact evaluated values outside and inside [16, 24):
+    // Before 16: beat 0 -> -12.0, beat 8 -> -4.0, beat 15.5 -> -4.0
+    // Inside [16, 24): beat 16 -> -9.0, beat 20 -> -5.0, beat 23 -> -2.0
+    // At/after 24: beat 24 -> -6.0 (restored!), beat 28 -> -8.0, beat 32 -> -10.0
+    for (beat, expected) in [
+        ("0", -12.0),
+        ("8", -4.0),
+        ("15.5", -4.0),
+        ("16", -9.0),
+        ("20", -5.0),
+        ("23", -2.0),
+        ("24", -6.0),
+        ("28", -8.0),
+        ("32", -10.0),
+    ] {
+        let g = run(
+            d,
+            &[
+                "get",
+                "ramp.json",
+                "--effective",
+                "--beat",
+                beat,
+                "tracks.Pad.gain",
+            ],
+        );
+        let actual = g["values"]["tracks.Pad.gain"]["value_at_beat"]
+            .as_f64()
+            .unwrap();
+        assert!(
+            (actual - expected).abs() < 1e-6,
+            "beat {beat}: expected {expected}, got {actual}"
+        );
+    }
+
+    // Ramp an omitted optional Param (`tracks.Pad.pan`, defaults to 0.0) omitting `from`.
+    let pan_res = run(
+        d,
+        &[
+            "edit",
+            "ramp.json",
+            "--ops",
+            r#"{"tracks.Pad.pan":{"$transform":{"bars":"2..3","ramp":{"to":0.5}}}}"#,
+        ],
+    );
+    assert_eq!(pan_res["transforms"][0]["from"], 0.0);
+    assert_eq!(pan_res["transforms"][0]["to"], 0.5);
+    let pan_mid = run(
+        d,
+        &[
+            "get",
+            "ramp.json",
+            "--effective",
+            "--beat",
+            "6",
+            "tracks.Pad.pan",
+        ],
+    );
+    assert!(
+        (pan_mid["values"]["tracks.Pad.pan"]["value_at_beat"]
+            .as_f64()
+            .unwrap()
+            - 0.25)
+            .abs()
+            < 1e-6
+    );
+    let pan_after = run(
+        d,
+        &[
+            "get",
+            "ramp.json",
+            "--effective",
+            "--beat",
+            "8",
+            "tracks.Pad.pan",
+        ],
+    );
+    assert!(
+        pan_after["values"]["tracks.Pad.pan"]["value_at_beat"]
+            .as_f64()
+            .unwrap()
+            .abs()
+            < 1e-6
+    );
+
+    // Macro-controlled param ramp stays legal and preserves OVERRIDDEN_BY_MACRO warning.
+    let macro_res = run(
+        d,
+        &[
+            "edit",
+            "ramp.json",
+            "--ops",
+            r#"{"tracks.Pad.fx.lpf.hz":{"$transform":{"bars":[1,3],"ramp":{"from":600.0,"to":1800.0}}}}"#,
+        ],
+    );
+    let warns = macro_res["warnings"].as_array().unwrap();
+    assert!(
+        warns
+            .iter()
+            .any(|w| w["code"] == "OVERRIDDEN_BY_MACRO" && w["controlled_by"] == "macros.bright")
+    );
+
+    // Ramping an omitted optional Param (`tracks.MacroPad.gain`) controlled by an LFO macro
+    // resolves the authored schema default (0.0) instead of failing on the macro's LFO, while
+    // still emitting OVERRIDDEN_BY_MACRO!
+    let omitted_lfo_macro = run(
+        d,
+        &[
+            "edit",
+            "ramp.json",
+            "--ops",
+            r#"{"tracks.MacroPad.gain":{"$transform":{"bars":[2,4],"ramp":{"to":-4.0}}}}"#,
+        ],
+    );
+    assert_eq!(omitted_lfo_macro["transforms"][0]["from"], 0.0);
+    assert_eq!(omitted_lfo_macro["transforms"][0]["to"], -4.0);
+    let om_warns = omitted_lfo_macro["warnings"].as_array().unwrap();
+    assert!(
+        om_warns
+            .iter()
+            .any(|w| w["code"] == "OVERRIDDEN_BY_MACRO" && w["controlled_by"] == "macros.wobble")
+    );
+
+    // Explicit UNSUPPORTED_AUTOMATION_TRANSFORM rejections for LfoOnly, Curve+LFO, and touching Exp segment.
+    for path in [
+        "tracks.Pad.fx.lfo_eq.db",
+        "tracks.Pad.fx.curve_lfo_eq.db",
+        "tracks.Pad.fx.exp_eq.db",
+    ] {
+        let ops = json!({path: {"$transform": {"bars": [2, 4], "ramp": {"to": 1.0}}}}).to_string();
+        let err = invoke(d, &["edit", "ramp.json", "--ops", &ops], "", 1);
+        assert_eq!(
+            err["code"], "UNSUPPORTED_AUTOMATION_TRANSFORM",
+            "expected UNSUPPORTED_AUTOMATION_TRANSFORM for {path}, got {err}"
+        );
+    }
+}
+
+#[test]
+fn pattern_repeat_attribution_detach_pcm_proof_and_rng_warning() {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path();
+    let proj = json!({
+        "format": 2,
+        "bpm": 120,
+        "bars": 4,
+        "patterns": {
+            "riff": {
+                "length_beats": 4.0,
+                "notes": [
+                    [0.0, 0.75, 60, 0.8],
+                    [1.0, 0.75, 64, 0.8],
+                    [2.0, 0.75, 67, 0.8],
+                    [3.0, 0.75, 72, 0.8]
+                ]
+            }
+        },
+        "tracks": {
+            "Lead": {
+                "stack": {"voices": [[0, 0.2, 0]], "harmonics": [1.0, 0.4]},
+                "clips": [{"pattern": "riff", "start_beat": 0.0, "repeat": 4}]
+            },
+            "Double": {
+                "stack": {"voices": [[0, 0.2, 0]], "harmonics": [1.0]},
+                "gain": -12.0,
+                "clips": [{"pattern": "riff", "start_beat": 0.0, "repeat": 2}]
+            },
+            "HumanLead": {
+                "stack": {"voices": [[0, 0.2, 0]], "harmonics": [1.0]},
+                "mute": true,
+                "clips": [{
+                    "pattern": "riff",
+                    "start_beat": 0.0,
+                    "repeat": 4,
+                    "humanize": {"timing_ms": 8.0, "velocity": 0.1, "seed": 42}
+                }]
+            }
+        }
+    });
+    fs::write(
+        d.join("pat.json"),
+        serde_json::to_string_pretty(&proj).unwrap(),
+    )
+    .unwrap();
+    let orig_rev = run(d, &["get", "pat.json", "bpm"])["rev"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Baseline renders: bars 1..3 (earlier repeats) and bars 4..5 (last repeat).
+    run(
+        d,
+        &[
+            "render",
+            "pat.json",
+            "--preview",
+            "--bars",
+            "1..3",
+            "-o",
+            "base_1_3",
+        ],
+    );
+    run(
+        d,
+        &[
+            "render",
+            "pat.json",
+            "--preview",
+            "--bars",
+            "4..5",
+            "-o",
+            "base_4_5",
+        ],
+    );
+
+    // 1. Attribution via `get ... clips --bars 4..5`
+    let attr = run(
+        d,
+        &["get", "pat.json", "--bars", "4..5", "tracks.Lead.clips"],
+    );
+    let occ = &attr["values"]["tracks.Lead.clips"]["occurrences"][0];
+    assert_eq!(occ["clip_index"], 0);
+    assert_eq!(occ["repeat_index"], 3);
+    assert_eq!(occ["total_repeats"], 4);
+    assert_eq!(occ["loop_beats"], 4.0);
+    assert_eq!(occ["occurrence_beat_range"], json!([12.0, 16.0]));
+    assert_eq!(occ["affected_clips"], 3); // Lead + Double + HumanLead all reference "riff"
+    assert_eq!(occ["affected_uses"], 10); // 4 + 2 + 4
+
+    // 2. Ambiguous `{bars}` selector returns AMBIGUOUS_DETACH.
+    let ambig = invoke(
+        d,
+        &[
+            "edit",
+            "pat.json",
+            "--ops",
+            r#"{"tracks.Lead.clips":{"$detach":{"bars":[1,3]}}}"#,
+        ],
+        "",
+        1,
+    );
+    assert_eq!(ambig["code"], "AMBIGUOUS_DETACH");
+    assert_eq!(ambig["matches"].as_array().unwrap().len(), 2);
+
+    // 3. Detach last repeat (repeat 3, bars 4..5) using `{bars}` selector.
+    let det = run(
+        d,
+        &[
+            "edit",
+            "pat.json",
+            "--ops",
+            r#"{"tracks.Lead.clips":{"$detach":{"bars":[4,5]}}}"#,
+        ],
+    );
+    let det_backup = det["backup"].as_str().unwrap().to_owned();
+    let tf = &det["transforms"][0];
+    assert_eq!(tf["kind"], "detach");
+    assert_eq!(tf["clip_index"], 0);
+    assert_eq!(tf["repeat_index"], 3);
+    assert_eq!(tf["detached_clip_index"], 1);
+    assert_eq!(tf["detached_notes_path"], "tracks.Lead.clips.1.notes");
+    assert!(det.get("warnings").is_none());
+
+    // Scoped `get --bars 4..5` works on the detached inline clip!
+    let det_get = run(
+        d,
+        &[
+            "get",
+            "pat.json",
+            "--bars",
+            "4..5",
+            "tracks.Lead.clips.1.notes",
+        ],
+    );
+    assert_eq!(det_get["values"]["tracks.Lead.clips.1.notes"]["matched"], 4);
+
+    // 4. Scoped `$transform` on the detached bar-4 clip -> proves bars 1..3 stay PCM byte-identical!
+    run(
+        d,
+        &[
+            "edit",
+            "pat.json",
+            "--ops",
+            r#"{"tracks.Lead.clips.1.notes":{"$transform":{"bars":[4,5],"scale_vel":0.4,"transpose":7}}}"#,
+        ],
+    );
+    run(
+        d,
+        &[
+            "render",
+            "pat.json",
+            "--preview",
+            "--bars",
+            "1..3",
+            "-o",
+            "after_1_3",
+        ],
+    );
+    run(
+        d,
+        &[
+            "render",
+            "pat.json",
+            "--preview",
+            "--bars",
+            "4..5",
+            "-o",
+            "after_4_5",
+        ],
+    );
+
+    let cmp_early = run(
+        d,
+        &[
+            "report",
+            "after_1_3",
+            "--compare",
+            "base_1_3",
+            "--pcm-check",
+        ],
+    );
+    assert_eq!(cmp_early["audio_identical"], true);
+
+    let cmp_late = run(
+        d,
+        &[
+            "report",
+            "after_4_5",
+            "--compare",
+            "base_4_5",
+            "--pcm-check",
+        ],
+    );
+    assert_eq!(cmp_late["audio_identical"], false);
+
+    // 5. Splitting a non-last repeat with active humanize emits SUFFIX_RNG_STREAM_CHANGED
+    //    and appends detached + suffix at the end while keeping prefix at index 0.
+    let pre_mid_rev = run(d, &["get", "pat.json", "bpm"])["rev"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let mid_det = run(
+        d,
+        &[
+            "edit",
+            "pat.json",
+            "--ops",
+            r#"{"tracks.HumanLead.clips":{"$detach":{"clip":0,"repeat":1}}}"#,
+        ],
+    );
+    assert_eq!(mid_det["transforms"][0]["detached_clip_index"], 1);
+    assert_eq!(mid_det["transforms"][0]["suffix_clip_index"], 2);
+    let warns = mid_det["warnings"].as_array().unwrap();
+    assert!(
+        warns
+            .iter()
+            .any(|w| w["code"] == "SUFFIX_RNG_STREAM_CHANGED")
+    );
+
+    let doc_after: Value =
+        serde_json::from_str(&fs::read_to_string(d.join("pat.json")).unwrap()).unwrap();
+    let hclips = doc_after["tracks"]["HumanLead"]["clips"]
+        .as_array()
+        .unwrap();
+    assert_eq!(hclips.len(), 3);
+    assert_eq!(hclips[0]["repeat"], 1);
+    assert_eq!(hclips[0]["loop_beats"], 4.0);
+    assert_eq!(hclips[1]["start_beat"], 4.0);
+    assert_eq!(hclips[1]["repeat"], 1);
+    assert!(hclips[1]["notes"].is_array());
+    assert_eq!(hclips[2]["start_beat"], 8.0);
+    assert_eq!(hclips[2]["repeat"], 2);
+    assert_eq!(hclips[2]["loop_beats"], 4.0);
+
+    // Undo reverts the latest detach; restore by first backup returns to original rev.
+    let undone = run(d, &["undo", "pat.json"]);
+    assert_eq!(undone["rev"], pre_mid_rev);
+    let restored = run(d, &["restore", "pat.json", &det_backup]);
+    assert_eq!(restored["rev"], orig_rev);
+}
+
+#[test]
+fn receipt_inspects_take_batch_staleness_legacy_and_missing() {
+    let tmp = project();
+    let d = tmp.path();
+
+    // 1. Render writes take.json alongside report.json
+    let rev0 = run(d, &["get", "p.json", "bpm"])["rev"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    run(
+        d,
+        &[
+            "render",
+            "p.json",
+            "--preview",
+            "--bars",
+            "1..2",
+            "-o",
+            "take_render",
+        ],
+    );
+    assert!(d.join("take_render/take.json").is_file());
+    let rec_render = run(d, &["receipt", "take_render"]);
+    assert_eq!(rec_render["kind"], "take");
+    assert_eq!(rec_render["command"], "render");
+    assert_eq!(rec_render["base_rev"], rev0);
+    assert_eq!(rec_render["current_rev"], rev0);
+    assert_eq!(rec_render["disk_rev"], rev0);
+    assert_eq!(rec_render["stale"], false);
+    assert_eq!(rec_render["bar_range"], json!([1, 2]));
+    assert_eq!(rec_render["render_mode"], "preview");
+    assert!(Path::new(rec_render["playable"]["mix"].as_str().unwrap()).is_file());
+
+    // 2. Iterate with a `$transform` writes take.json with edits + base_rev/current_rev
+    let iter = run(
+        d,
+        &[
+            "iterate",
+            "p.json",
+            "--bars",
+            "1..2",
+            "--edit",
+            r#"{"tracks.Bass.gain":{"$transform":{"bars":[1,2],"ramp":{"from":-3.0,"to":-6.0}}}}"#,
+            "--compare",
+            "take_render",
+            "-o",
+            "take_iter",
+        ],
+    );
+    let rev1 = iter["rev"].as_str().unwrap().to_owned();
+    assert_eq!(iter["transforms"][0]["kind"], "automation_ramp");
+    let rec_iter = run(d, &["receipt", "take_iter"]);
+    assert_eq!(rec_iter["kind"], "take");
+    assert_eq!(rec_iter["command"], "iterate");
+    assert_eq!(rec_iter["base_rev"], rev0);
+    assert_eq!(rec_iter["current_rev"], rev1);
+    assert_eq!(rec_iter["stale"], false);
+    assert!(rec_iter["edits"].is_object());
+    assert!(Path::new(rec_iter["playable"]["mix"].as_str().unwrap()).is_file());
+
+    // Earlier render is now stale relative to disk!
+    let rec_render_stale = run(d, &["receipt", "take_render"]);
+    assert_eq!(rec_render_stale["stale"], true);
+    assert_eq!(rec_render_stale["disk_rev"], rev1);
+
+    // 3. Batch-ab with `$transform` variant -> receipt reports batch metadata, playable pairs & promote_hint
+    let batch = run(
+        d,
+        &[
+            "batch-ab",
+            "p.json",
+            "--bars",
+            "1..2",
+            "--variants",
+            r#"[{"tracks.Bass.fx.trim.db":-3},{"tracks.Bass.notes":{"$transform":{"bars":[1,2],"scale_vel":0.5}}}]"#,
+            "-o",
+            "sweep",
+        ],
+    );
+    assert_eq!(batch["pairs"][1]["transforms"][0]["kind"], "notes");
+    let rec_batch = run(d, &["receipt", "sweep"]);
+    assert_eq!(rec_batch["kind"], "batch");
+    assert_eq!(rec_batch["base_rev"], rev1);
+    assert_eq!(rec_batch["stale"], false);
+    assert_eq!(rec_batch["bar_range"], json!([1, 2]));
+    assert_eq!(rec_batch["variants"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        rec_batch["playable"]["ab_pairs"].as_array().unwrap().len(),
+        2
+    );
+    assert!(Path::new(rec_batch["playable"]["base_mix"].as_str().unwrap()).is_file());
+    assert!(
+        rec_batch["promote_hint"]
+            .as_str()
+            .unwrap()
+            .contains("--from-batch")
+    );
+
+    // Mutating project marks batch receipt stale
+    run(d, &["set", "p.json", "bpm", "124"]);
+    let rec_batch_stale = run(d, &["receipt", "sweep"]);
+    assert_eq!(rec_batch_stale["stale"], true);
+
+    // 4. Legacy take dir without take.json still works gracefully via report.json
+    fs::remove_file(d.join("take_render/take.json")).unwrap();
+    let rec_legacy = run(d, &["receipt", "take_render"]);
+    assert_eq!(rec_legacy["kind"], "take");
+    assert_eq!(rec_legacy["bar_range"], json!([1, 2]));
+    assert!(Path::new(rec_legacy["playable"]["mix"].as_str().unwrap()).is_file());
+
+    // 5. Missing / invalid dir returns RECEIPT_NOT_FOUND
+    let err = invoke(d, &["receipt", "does_not_exist"], "", 1);
+    assert_eq!(err["code"], "RECEIPT_NOT_FOUND");
 }

@@ -17,7 +17,9 @@ use crate::{
     audio_cmd, delta,
     diagnostic::failure,
     mutate::{self, Assignments},
-    query, read_ops, select_range,
+    query, read_ops,
+    receipt::{self, TakeReceiptInput},
+    select_range,
 };
 
 #[derive(Debug, Args)]
@@ -324,13 +326,33 @@ pub fn iterate(args: Iterate) -> Result<Value> {
     };
 
     let edited_paths: Vec<String> = ops.keys().cloned().collect();
+    let edits_json = serde_json::to_value(&ops)?;
     let file = fs::canonicalize(&take.file)?;
     let out = take.output()?;
+    struct IterateMeta {
+        transforms: Vec<Value>,
+        directive_warnings: Vec<Value>,
+        next_rev: String,
+    }
+    let meta_cell = std::cell::RefCell::new(IterateMeta {
+        transforms: Vec::new(),
+        directive_warnings: Vec::new(),
+        next_rev: String::new(),
+    });
     mutate::transact_checked(
         &file,
         take.if_rev.as_deref(),
         "before_iterate",
-        |old| Ok((mutate::edited_text(old, &ops)?, json!({}))),
+        |old| {
+            let outcome = mutate::apply_edits_with_meta(old, &ops, &[])?;
+            let next_rev = mutate::revision(&outcome.text);
+            *meta_cell.borrow_mut() = IterateMeta {
+                transforms: outcome.transforms,
+                directive_warnings: outcome.warnings,
+                next_rev,
+            };
+            Ok((outcome.text, json!({})))
+        },
         |old, doc, ir, result| {
             let mut opts = take.options(ir, out)?;
             opts.preview = !args.mix_only;
@@ -375,7 +397,23 @@ pub fn iterate(args: Iterate) -> Result<Value> {
                 )?;
             }
             let report = render_project(&file, doc, ir, &opts)?;
-            let macro_warns = mutate::macro_override_warnings(doc, &edited_paths);
+            let mut meta = meta_cell.borrow_mut();
+            let mut extra_warns = std::mem::take(&mut meta.directive_warnings);
+            extra_warns.extend(mutate::macro_override_warnings(doc, &edited_paths));
+            let old_rev = mutate::revision(old);
+            receipt::write_take_receipt(
+                &opts.output_dir,
+                TakeReceiptInput {
+                    command: "iterate",
+                    project: &file,
+                    base_rev: &old_rev,
+                    current_rev: &meta.next_rev,
+                    report: &report,
+                    edits: Some(&edits_json),
+                    from_batch: from_batch_meta.as_ref(),
+                    extra_warnings: &extra_warns,
+                },
+            )?;
             *result = if let Some(base) = base {
                 let mut change = delta::compare(&base, &report, take.focus.as_deref(), None)?;
                 if take.pcm_check
@@ -391,9 +429,12 @@ pub fn iterate(args: Iterate) -> Result<Value> {
             } else {
                 query::summary(&report, take.focus.as_deref())
             };
-            append_warnings(result, macro_warns);
-            if let Some(meta) = from_batch_meta {
-                result["from_batch"] = meta;
+            append_warnings(result, extra_warns);
+            if !meta.transforms.is_empty() {
+                result["transforms"] = Value::Array(std::mem::take(&mut meta.transforms));
+            }
+            if let Some(batch_meta) = from_batch_meta {
+                result["from_batch"] = batch_meta;
             }
             drop(prev_tmp);
             Ok(())
@@ -467,8 +508,9 @@ pub fn batch(args: Batch) -> Result<Value> {
         let name = format!("v{}", i + 1);
         named_variants.insert(name.clone(), edits);
         let edited_paths: Vec<String> = edits.keys().cloned().collect();
-        let text = mutate::edited_text(&original, edits).with_context(|| name.clone())?;
-        let (doc, ir) = compile(&file, &text).with_context(|| name.clone())?;
+        let outcome =
+            mutate::apply_edits_with_meta(&original, edits, &[]).with_context(|| name.clone())?;
+        let (doc, ir) = compile(&file, &outcome.text).with_context(|| name.clone())?;
         let opts = take.options(&ir, root.join(&name))?;
         let (start, end, len) = if let Some(range) = opts.bar_range {
             let frame = |bar| ir.tempo_map.bar_to_frame(bar, ir.sample_rate);
@@ -499,10 +541,14 @@ pub fn batch(args: Batch) -> Result<Value> {
         let pair = format!("{name}.wav");
         reference.write_pair(&variant_mix_wav, &root.join(&pair))?;
         publish_paths(&mut report, &opts.output_dir, &out.join(&name))?;
-        let macro_warns = mutate::macro_override_warnings(&doc, &edited_paths);
+        let mut warns = outcome.warnings;
+        warns.extend(mutate::macro_override_warnings(&doc, &edited_paths));
         let mut pair_entry = json!({"ab": pair, "delta": change});
-        if !macro_warns.is_empty() {
-            pair_entry["warnings"] = Value::Array(macro_warns);
+        if !outcome.transforms.is_empty() {
+            pair_entry["transforms"] = Value::Array(outcome.transforms);
+        }
+        if !warns.is_empty() {
+            pair_entry["warnings"] = Value::Array(warns);
         }
         results.push(pair_entry);
     }

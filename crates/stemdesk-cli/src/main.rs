@@ -7,7 +7,9 @@ mod iteration;
 mod migrate;
 mod mutate;
 mod query;
+mod receipt;
 mod storage;
+mod transform;
 mod view;
 
 use std::path::{Path, PathBuf};
@@ -192,6 +194,12 @@ enum Command {
         /// Include notes that start before --bars and ring into the window
         #[arg(long, requires = "bars")]
         include_overlapping: bool,
+    },
+
+    /// Inspect a compact session receipt for a take or batch directory
+    Receipt {
+        /// Take directory (report.json / take.json) or batch directory (batch.json)
+        dir: PathBuf,
     },
 
     /// Inspect a saved render summary or one channel / effect
@@ -650,6 +658,7 @@ fn dispatch(cli: Cli) -> Result<Value> {
                 query::read(&file, &keys)
             }
         }
+        Command::Receipt { dir } => receipt::inspect(&dir),
         Command::Report {
             file,
             track,
@@ -972,6 +981,7 @@ fn dispatch(cli: Cli) -> Result<Value> {
             }
 
             let path = fs::canonicalize(&file).unwrap_or(file);
+            let rev = revision(&fs::read_to_string(&path)?);
             let (doc, ir) = compile_and_validate(&path)?;
 
             let bar_range =
@@ -1001,6 +1011,19 @@ fn dispatch(cli: Cli) -> Result<Value> {
             opts.extra_clap_paths = clap_paths;
 
             let report = render_project(&path, &doc, &ir, &opts)?;
+            receipt::write_take_receipt(
+                &opts.output_dir,
+                receipt::TakeReceiptInput {
+                    command: "render",
+                    project: &path,
+                    base_rev: &rev,
+                    current_rev: &rev,
+                    report: &report,
+                    edits: None,
+                    from_batch: None,
+                    extra_warnings: &[],
+                },
+            )?;
             if full {
                 Ok(serde_json::to_value(report)?)
             } else {

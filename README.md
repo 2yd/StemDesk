@@ -104,11 +104,11 @@ cp examples/showcase-v2.json song.json
 | Command | Behavior |
 |---|---|
 | `check FILE` | Validate project schema, assets, and DAG acyclicity; return `rev`, tracks, buses, sections, duration, source types, routing (`"none"` for sends-only), sends, FX IDs, `patterns`, `subgraphs`, `fx_chains`, and `macros` |
-| `get FILE PATH... [--effective [--beat B] \| --bars A..B [--include-overlapping]]` | Return `result.values` and `result.rev`; `--effective` resolves schema defaults, macro ownership, and optional beat evaluation; `--bars` scopes explicit `notes` and automation curves with anchors |
+| `get FILE PATH... [--effective [--beat B] \| --bars A..B [--include-overlapping]]` | Return `result.values` and `result.rev`; `--effective` resolves schema defaults, macro ownership, and optional beat evaluation; `--bars` scopes explicit `notes`, automation curves with anchors, and `tracks.<id>.clips` repeat attribution (`affected_uses`, `detach_hint`) |
 | `show FILE [--track ID \| --bus ID]` | Print authoring JSON, or compiled canonical IR with `--ir` |
 | `schema --type NAME` | Emit JSON Schema for one FX type, modular node, instrument, or schema definition (e.g. `duck`, `fm_osc`, `node.width`, `instrument.drum_rack`, `TrackSpec`); use `schema -o project.schema.json` for the full schema |
 | `set FILE PATH VALUE` | Update a single path with a JSON value (keep quotes for strings); can create leaf keys |
-| `edit FILE [--ops JSON] [--delete PATH]... [--dry-run]` | Apply dot-path assignments and/or deletions atomically; targets resolve against pre-edit state and overlapping paths are rejected; `--dry-run` validates and returns a unified diff without writing |
+| `edit FILE [--ops JSON] [--delete PATH]... [--dry-run]` | Apply dot-path assignments, scoped `$transform` (bar-scoped note `scale_vel`/`transpose` or local linear `ramp` on `Param`), clip `$detach`, and/or deletions atomically; `--dry-run` validates and returns compact `transforms` + `candidate_rev` (or unified diff for plain edits) without writing |
 | `patch FILE --ops JSON` | Apply RFC 6902 JSON Patch (JSON Pointer + array indices), or RFC 7396 Merge Patch with `--merge` |
 | `save / history / diff / restore / undo` | Save immutable snapshots, list history, view unified diffs, restore by tag/ID, or `undo` the most recent automatic backup |
 
@@ -129,6 +129,7 @@ cp examples/showcase-v2.json song.json
 | `--full` / `--verbose-report` | `--full` prints the complete report to stdout; `--verbose-report` adds per-channel per-bar stats to `report.json` |
 | `--no-cache` | Bypass cache reads, writes, and eviction (use `freeze` for deterministic third-party plugins) |
 | `report DIR [--track ID] [--fx FX_ID]` | Read saved summary, channel analysis (`MEASUREMENT_UNAVAILABLE` with rerender hint when skipped in `--preview`), single FX telemetry, `--timing`, `--masking` (explicit `status`), `--peaks`, `--bars`, `--tracks-summary`, or `--compare DIR [--pcm-check]` deltas |
+| `receipt DIR` | Inspect a compact session receipt for any take directory (`report.json` + `take.json`) or `batch-ab` directory (`batch.json`): provenance (`project`, `base_rev`, `current_rev`, `stale`), `bar_range`, `edits`, `warnings`, verified `playable` audio/view paths, and `promote_hint` |
 | `analyze FILE [--full] [--start-sec S] [--duration-sec D] [--bpm B --bars S..E] [--detailed-bars]` | Standalone BS.1770-4 loudness, 4x true peak, stereo correlation, and warnings at native sample rate; pass `--full` for the 7-band spectrum (`width`, `mono_loss_db`, `correlation`) |
 | `ref-diff MIX REF [--mix-start S] [--ref-start S] [--seconds D] [--bpm B --bars S..E] [--by-bar [--top K --metric M] [-o FILE]]` | Loudness-matched reference comparison (with silent-band floor gating, native sample-rate preservation, excerpt slicing, optional per-bar windows, top-K worst-bar ranking, and full JSON export) |
 | `ab A B -o OUT [--a-start S] [--b-start S] [--seconds D] [--bpm B --bars S..E]` | Loudness-matched A/B WAV export at native sample rate with optional aligned excerpt slicing |
