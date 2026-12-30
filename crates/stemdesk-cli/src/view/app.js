@@ -13,6 +13,7 @@ let ctx,
   seq = 0,
   loop = false,
   running = false,
+  starting = false,
   lastLoopCycle = 0,
   loopTimer = 0,
   suspendTimer = 0,
@@ -174,7 +175,7 @@ function scheduleIdleSuspend() {
   if (suspendTimer) clearTimeout(suspendTimer);
   suspendTimer = setTimeout(() => {
     suspendTimer = 0;
-    if (!running && ctx && ctx.state === "running" && typeof ctx.suspend === "function") {
+    if (!running && !starting && ctx && ctx.state === "running" && typeof ctx.suspend === "function") {
       ctx.suspend().catch(() => {});
     }
   }, 45);
@@ -184,11 +185,16 @@ function stop() {
   pos = position();
   seq++;
   running = false;
+  starting = false;
   lastLoopCycle = 0;
   clearTimers();
   stopSource();
   activeBuf = null;
   activeMeta = null;
+  if (ctx) {
+    offset = pos;
+    epoch = ctx.currentTime;
+  }
   $("#play").innerHTML = I("play", 16);
   scheduleIdleSuspend();
 }
@@ -276,6 +282,8 @@ function startBufferAt(buf, meta, playPos, id, n = audioName) {
           source = null;
           stop();
           pos = 0;
+          offset = 0;
+          if (ctx) epoch = ctx.currentTime;
         }
       };
     }
@@ -293,7 +301,7 @@ async function play() {
   }
   const id = seq,
     n = audioName;
-  running = true;
+  starting = true;
   lastLoopCycle = 0;
   clearTimers();
   $("#message").textContent = "";
@@ -307,6 +315,8 @@ async function play() {
     if (id !== seq) return;
     epoch = ctx.currentTime;
     offset = pos;
+    starting = false;
+    running = true;
     lastLoopCycle = 0;
     startBufferAt(buf, meta, pos, id, n);
   } catch (e) {
@@ -327,7 +337,7 @@ function seek(t, previewOnly = false) {
     updateClockReadout(pos);
     return;
   }
-  const was = running;
+  const was = running || starting;
   stop();
   pos = clamped;
   syncHeads(pos);
@@ -346,7 +356,7 @@ function setLoopRegion(a, b, enableLoop = true) {
     $("#loop").classList.add("on");
     $("#loop").setAttribute("aria-pressed", "true");
   }
-  if (running) {
+  if (running || starting) {
     const cur = position();
     pos = cur < loopStart || cur >= loopEnd ? loopStart : cur;
     play();
@@ -358,7 +368,7 @@ function setLoopRegion(a, b, enableLoop = true) {
 function clearLoopRegion() {
   loopStart = 0;
   loopEnd = D;
-  if (running && loop) {
+  if ((running || starting) && loop) {
     pos = position();
     play();
   }
@@ -368,7 +378,7 @@ function clearLoopRegion() {
 
 function audition(n) {
   if (!playable(n)) return;
-  const was = running;
+  const was = running || starting;
   stop();
   audioName = n === audioName ? "master" : n;
   if (!was && audioName !== "master") {
@@ -384,7 +394,7 @@ function audition(n) {
   if (was || audioName !== "master") play();
 }
 
-const toggle = () => (running ? stop() : play());
+const toggle = () => (running || starting ? stop() : play());
 
 // Zoom & height controls
 function clampView() {
@@ -1449,7 +1459,7 @@ $(".ruler").addEventListener("pointermove", (e) => {
 function finishBraceDrag() {
   if (!braceDrag) return;
   braceDrag = null;
-  if (running && loop && hasLoopRegion()) {
+  if ((running || starting) && loop && hasLoopRegion()) {
     const cur = position();
     pos = cur < loopStart || cur >= loopEnd ? loopStart : cur;
     play();
@@ -1561,7 +1571,7 @@ $("#master").addEventListener("pointerdown", (e) => {
     renderViewport();
   }
   if (chosen !== "master") info("master");
-  const wasPlaying = running;
+  const wasPlaying = running || starting;
   if (wasPlaying) stop();
   seek(t, true);
   mini.setPointerCapture(e.pointerId);
@@ -1654,7 +1664,7 @@ $("#zoomed").addEventListener("pointerdown", (e) => {
   if (e.button !== 0) return;
   e.target.setPointerCapture(e.pointerId);
   if (z.n && z.n !== chosen && hasChannel(z.n)) info(z.n);
-  const wasPlaying = running;
+  const wasPlaying = running || starting;
   if (wasPlaying) stop();
   seek(z.time, true);
   scrubDrag = { wasPlaying, lastT: z.time };
@@ -1884,6 +1894,8 @@ function tick() {
     if (!loop && rawT >= D) {
       stop();
       pos = 0;
+      offset = 0;
+      if (ctx) epoch = ctx.currentTime;
     } else if (loop) {
       const [ls, le] = activeLoopBounds();
       const span = Math.max(0.05, le - ls);

@@ -667,6 +667,42 @@ for (const [tid, tr] of Object.entries(dataObj.tracks || {})) {
   assert.ok(env.getSuspended() >= 1, "Idle AudioContext must suspend when paused");
 }
 
+// Regression check: Replaying after natural unlooped finish must work even if tick() fires while ctx.resume() is pending
+{
+  const fullMeta = { index: 100, playable: true, offset: 0, activeDuration: T.D, wave: new Uint8Array([200, 180, 120, 80]) };
+  T.audio.set("__replay_test__", fullMeta);
+  T.decoded.set("__replay_test__", Promise.resolve({ duration: T.D, sampleRate: 48000, numberOfChannels: 2 }));
+  T.setAudioName("__replay_test__");
+  T.setLoop(false);
+  T.setPos(0);
+  env.setNow(0.1);
+  await T.play();
+  const startsAfterFirstPlay = env.startedSources.length;
+  assert.equal(T.getState().running, true, "First unlooped play must enter running state");
+
+  // Play to completion and fire idle suspend
+  env.setNow(0.1 + T.D + 0.05);
+  T.tick();
+  assert.equal(T.getState().running, false, "Natural end must stop playback");
+  assert.equal(T.getState().pos, 0, "Natural end must reset playhead to 0");
+  const pendingSuspend = env.scheduledTimeouts.filter((t) => !t.cleared && t.ms === 45);
+  if (pendingSuspend.length > 0) pendingSuspend.at(-1).fn();
+
+  // Click Play again and simulate an animation-frame tick() arriving while ctx.resume() is still pending
+  const replayPromise = T.play();
+  T.tick();
+  await replayPromise;
+  assert.equal(T.getState().running, true, "Replay after natural end must NOT be cancelled by mid-resume tick()");
+  assert.equal(env.startedSources.length, startsAfterFirstPlay + 1, "Replay must start a fresh AudioBufferSourceNode");
+
+  // Clicking Play/Pause mid-startup must cancel cleanly
+  T.stop();
+  const cancelPromise = T.play();
+  T.stop();
+  await cancelPromise;
+  assert.equal(T.getState().running, false, "Stopping during async play() startup must cancel cleanly");
+}
+
 // Regression check: Loop Brace (loopStart..loopEnd) updates state cleanly
 {
   const a = T.D * 0.25;
