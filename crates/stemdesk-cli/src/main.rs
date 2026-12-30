@@ -74,6 +74,28 @@ impl From<CliDither> for DitherMode {
     }
 }
 
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum CliRefDiffMetric {
+    #[value(name = "max_band_abs")]
+    MaxBandAbs,
+    Lufs,
+    Rms,
+    Crest,
+    Width,
+}
+
+impl From<CliRefDiffMetric> for stemdesk_analyze::ref_diff::WindowRankMetric {
+    fn from(value: CliRefDiffMetric) -> Self {
+        match value {
+            CliRefDiffMetric::MaxBandAbs => Self::MaxBandAbs,
+            CliRefDiffMetric::Lufs => Self::Lufs,
+            CliRefDiffMetric::Rms => Self::Rms,
+            CliRefDiffMetric::Crest => Self::Crest,
+            CliRefDiffMetric::Width => Self::Width,
+        }
+    }
+}
+
 #[derive(Debug, Subcommand)]
 enum Command {
     /// Edit and preview in one call. Commit the project only after a successful render
@@ -158,6 +180,18 @@ enum Command {
         file: PathBuf,
         #[arg(required = true)]
         keys: Vec<String>,
+        /// Resolve post-default / post-macro effective values and macro ownership
+        #[arg(long, conflicts_with_all = ["bars", "include_overlapping"])]
+        effective: bool,
+        /// Evaluate automatable effective parameters at this musical beat (requires --effective)
+        #[arg(long, requires = "effective")]
+        beat: Option<f64>,
+        /// Scope notes or automation curve reads to one-based bars (e.g. 3..5)
+        #[arg(long)]
+        bars: Option<String>,
+        /// Include notes that start before --bars and ring into the window
+        #[arg(long, requires = "bars")]
+        include_overlapping: bool,
     },
 
     /// Inspect a saved render summary or one channel / effect
@@ -169,6 +203,9 @@ enum Command {
             conflicts_with_all = ["timing", "masking", "peaks", "bars", "tracks_summary"]
         )]
         compare: Option<PathBuf>,
+        /// Compare decoded PCM samples within the rendered window (requires --compare)
+        #[arg(long, requires = "compare")]
+        pcm_check: bool,
         /// Return just stage timings, range and cache counters
         #[arg(
             long,
@@ -366,6 +403,15 @@ enum Command {
         /// Include per-bar loudness-matched comparison windows (requires --bpm)
         #[arg(long)]
         by_bar: bool,
+        /// Return only the worst K bars ranked by --metric (requires --by-bar)
+        #[arg(long, requires = "by_bar")]
+        top: Option<usize>,
+        /// Ranking metric for --by-bar --top
+        #[arg(long, value_enum, default_value_t = CliRefDiffMetric::MaxBandAbs)]
+        metric: CliRefDiffMetric,
+        /// Write the full untruncated JSON report to this path
+        #[arg(short, long)]
+        out: Option<PathBuf>,
     },
 
     /// Loudness-matched A/B render with a 0.5 second pause
@@ -588,7 +634,22 @@ fn dispatch(cli: Cli) -> Result<Value> {
             changed,
             source,
         } => storage::explain(&file, changed.as_deref(), source),
-        Command::Get { file, keys } => query::read(&file, &keys),
+        Command::Get {
+            file,
+            keys,
+            effective,
+            beat,
+            bars,
+            include_overlapping,
+        } => {
+            if effective {
+                query::read_effective(&file, &keys, beat)
+            } else if let Some(bars_spec) = bars {
+                query::read_bars(&file, &keys, &bars_spec, include_overlapping)
+            } else {
+                query::read(&file, &keys)
+            }
+        }
         Command::Report {
             file,
             track,
@@ -599,14 +660,21 @@ fn dispatch(cli: Cli) -> Result<Value> {
             bars,
             tracks_summary,
             compare,
+            pcm_check,
         } => {
             if let Some(base) = compare {
-                delta::compare(
-                    &query::load_report(&base)?,
-                    &query::load_report(&file)?,
-                    track.as_deref(),
-                    fx.as_deref(),
-                )
+                let base_rep = query::load_report(&base)?;
+                let cur_rep = query::load_report(&file)?;
+                let mut changes =
+                    delta::compare(&base_rep, &cur_rep, track.as_deref(), fx.as_deref())?;
+                if pcm_check {
+                    delta::attach_pcm_check(
+                        &mut changes,
+                        &delta::wav_for_take(&base, &base_rep),
+                        &delta::wav_for_take(&file, &cur_rep),
+                    )?;
+                }
+                Ok(changes)
             } else {
                 let view = if timing {
                     query::ReportView::Timing
@@ -927,6 +995,9 @@ fn dispatch(cli: Cli) -> Result<Value> {
             opts.output_format = format.into();
             opts.dither = dither.into();
             opts.verbose_report = verbose_report;
+            if let Some(ref ch) = focus {
+                opts.focused_channels = vec![ch.clone()];
+            }
             opts.extra_clap_paths = clap_paths;
 
             let report = render_project(&path, &doc, &ir, &opts)?;
@@ -969,6 +1040,9 @@ fn dispatch(cli: Cli) -> Result<Value> {
             bpm,
             bars,
             by_bar,
+            top,
+            metric,
+            out,
         } => audio_cmd::run_ref_diff(
             &mix,
             &reference,
@@ -979,6 +1053,9 @@ fn dispatch(cli: Cli) -> Result<Value> {
                 bpm,
                 bars: bars.as_deref(),
                 by_bar,
+                top,
+                metric: metric.into(),
+                out: out.as_deref(),
             },
         ),
 

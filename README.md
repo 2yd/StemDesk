@@ -104,7 +104,7 @@ cp examples/showcase-v2.json song.json
 | Command | Behavior |
 |---|---|
 | `check FILE` | Validate project schema, assets, and DAG acyclicity; return `rev`, tracks, buses, sections, duration, source types, routing (`"none"` for sends-only), sends, FX IDs, `patterns`, `subgraphs`, `fx_chains`, and `macros` |
-| `get FILE PATH...` | Return `result.values` and content revision `result.rev` for paths present in the file |
+| `get FILE PATH... [--effective [--beat B] \| --bars A..B [--include-overlapping]]` | Return `result.values` and `result.rev`; `--effective` resolves schema defaults, macro ownership, and optional beat evaluation; `--bars` scopes explicit `notes` and automation curves with anchors |
 | `show FILE [--track ID \| --bus ID]` | Print authoring JSON, or compiled canonical IR with `--ir` |
 | `schema --type NAME` | Emit JSON Schema for one FX type, modular node, instrument, or schema definition (e.g. `duck`, `fm_osc`, `node.width`, `instrument.drum_rack`, `TrackSpec`); use `schema -o project.schema.json` for the full schema |
 | `set FILE PATH VALUE` | Update a single path with a JSON value (keep quotes for strings); can create leaf keys |
@@ -115,7 +115,7 @@ cp examples/showcase-v2.json song.json
 - `edit` and `patch` also accept `--file edits.json` or `--file -` (stdin), recommended for complex strings or nested JSON.
 - Dot paths support numeric array indices and named FX IDs. Format 2 FX slots without an explicit `id` can be addressed by their compiler-generated name (e.g. `hp_0`); the first edit writes that ID into the file. Use JSON Patch when a key contains literal dots.
 - `set`, `edit`, `patch`, `iterate`, `batch-ab`, and `restore` accept `--if-rev REV` from `get` to prevent stale overwrites. Concurrent `desk` writers coordinate via a project lock (external editors do not).
-- Every mutation validates the entire project before writing; failed edits leave the file untouched. Successful writes return `result.backup` (pre-write snapshot ID) and the new `result.rev`.
+- Every mutation validates the entire project before writing; failed edits leave the file untouched. Successful writes return `result.backup` (pre-write snapshot ID) and the new `result.rev`. Writing to a macro-controlled path remains legal and emits a structured `OVERRIDDEN_BY_MACRO` warning naming the controlling macro and shared target count.
 
 ### Rendering and Diagnostics
 
@@ -128,9 +128,9 @@ cp examples/showcase-v2.json song.json
 | `--section NAME` / `--bars START..END` | Render a bar range (1-based, end exclusive, e.g. `3..5` renders bars 3 and 4) |
 | `--full` / `--verbose-report` | `--full` prints the complete report to stdout; `--verbose-report` adds per-channel per-bar stats to `report.json` |
 | `--no-cache` | Bypass cache reads, writes, and eviction (use `freeze` for deterministic third-party plugins) |
-| `report DIR [--track ID] [--fx FX_ID]` | Read saved summary, channel analysis, single FX telemetry, `--timing`, `--masking`, `--peaks`, `--bars`, `--tracks-summary`, or `--compare DIR` deltas |
+| `report DIR [--track ID] [--fx FX_ID]` | Read saved summary, channel analysis (`MEASUREMENT_UNAVAILABLE` with rerender hint when skipped in `--preview`), single FX telemetry, `--timing`, `--masking` (explicit `status`), `--peaks`, `--bars`, `--tracks-summary`, or `--compare DIR [--pcm-check]` deltas |
 | `analyze FILE [--full] [--start-sec S] [--duration-sec D] [--bpm B --bars S..E] [--detailed-bars]` | Standalone BS.1770-4 loudness, 4x true peak, stereo correlation, and warnings at native sample rate; pass `--full` for the 7-band spectrum (`width`, `mono_loss_db`, `correlation`) |
-| `ref-diff MIX REF [--mix-start S] [--ref-start S] [--seconds D] [--bpm B --bars S..E] [--by-bar]` | Loudness-matched reference comparison (with silent-band floor gating, native sample-rate preservation, excerpt slicing, and optional per-bar windows) |
+| `ref-diff MIX REF [--mix-start S] [--ref-start S] [--seconds D] [--bpm B --bars S..E] [--by-bar [--top K --metric M] [-o FILE]]` | Loudness-matched reference comparison (with silent-band floor gating, native sample-rate preservation, excerpt slicing, optional per-bar windows, top-K worst-bar ranking, and full JSON export) |
 | `ab A B -o OUT [--a-start S] [--b-start S] [--seconds D] [--bpm B --bars S..E]` | Loudness-matched A/B WAV export at native sample rate with optional aligned excerpt slicing |
 | `freeze FILE -o DIR` | Bounce selected or all track sources to portable F32 WAVs plus `frozen.json` |
 | `plugin list` / `plugin inspect` / `doctor` | Inspect installed CLAP plugins, parameters, and host environment |

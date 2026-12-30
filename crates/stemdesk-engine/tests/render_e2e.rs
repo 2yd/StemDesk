@@ -2,7 +2,9 @@ use std::path::Path;
 
 use stemdesk_dsp::io::read_audio;
 use stemdesk_engine::{compile_and_validate, freeze_project, render_project};
-use stemdesk_schema::{BarRange, FreezeOptions, RenderOptions, StereoBuffer};
+use stemdesk_schema::{
+    BarRange, FreezeOptions, MaskingStatus, RenderMode, RenderOptions, StereoBuffer,
+};
 
 #[test]
 fn test_e2e_examples_tone_v1_render_cache_loop_and_settings_roundtrip() {
@@ -752,4 +754,106 @@ fn test_e2e_range_output_none_stem_with_lookahead_matches_full_render() {
             "{rel}: bar 2 range render diverged from full render (max_diff={max_diff}, tol={tol})"
         );
     }
+}
+
+#[test]
+fn test_e2e_issue3_render_coverage_preview_mix_only_full_and_measured_empty_masking() {
+    let tmp = tempfile::tempdir().unwrap();
+    let project_path = tmp.path().join("coverage.json");
+    let json = r#"{
+        "format": 2,
+        "bpm": 120,
+        "bars": 2,
+        "tail": 0.0,
+        "tracks": {
+            "Lead": {
+                "stack": {"voices": [[0, 0.5, 0]], "harmonics": [1.0]},
+                "notes": [[0, 4, 60, 0.8]],
+                "output": "MainBus"
+            },
+            "MutedPad": {
+                "stack": {"voices": [[0, 0.5, 0]], "harmonics": [1.0]},
+                "notes": [[0, 4, 64, 0.8]],
+                "mute": true,
+                "output": "MainBus"
+            }
+        },
+        "buses": {
+            "MainBus": {"output": "master"}
+        }
+    }"#;
+    std::fs::write(&project_path, json).unwrap();
+    let (doc, ir) = compile_and_validate(&project_path).unwrap();
+
+    // 1. Preview render with --bars 1..2 and focused_channels
+    let mut o_prev = RenderOptions::new(tmp.path().join("preview_take"));
+    o_prev.use_cache = false;
+    o_prev.preview = true;
+    o_prev.export_stems = false;
+    o_prev.bar_range = Some(BarRange {
+        start_bar: 1,
+        end_bar: 2,
+    });
+    o_prev.focused_channels = vec!["Lead".into()];
+    let r_prev = render_project(&project_path, &doc, &ir, &o_prev).unwrap();
+    let c_prev = r_prev.coverage.as_ref().expect("preview coverage present");
+    assert_eq!(c_prev.render_mode, RenderMode::Preview);
+    assert_eq!(c_prev.masking_status, MaskingStatus::SkippedInPreview);
+    assert!(!c_prev.stems_exported);
+    assert!(!c_prev.mix_per_bar);
+    assert!(!c_prev.channel_per_bar);
+    assert!(!c_prev.peak_attribution);
+    assert!(!c_prev.verbose_report);
+    assert_eq!(c_prev.bar_range, Some((1, 2)));
+    assert_eq!(c_prev.focused_channels, vec!["Lead"]);
+    assert_eq!(c_prev.channel_inventory.tracks, vec!["Lead", "MutedPad"]);
+    assert_eq!(c_prev.channel_inventory.buses, vec!["MainBus"]);
+    assert!(c_prev.channel_inventory.rendered_tracks.is_empty());
+    assert_eq!(c_prev.channel_inventory.skipped_tracks, vec!["Lead"]);
+    assert_eq!(c_prev.channel_inventory.muted_tracks, vec!["MutedPad"]);
+    assert_eq!(c_prev.channel_inventory.skipped_buses, vec!["MainBus"]);
+
+    // 2. Mix-only render with --bars 1..2 and --verbose-report (masking is measured, 0 clashes)
+    let mut o_mix = RenderOptions::new(tmp.path().join("mix_only_take"));
+    o_mix.use_cache = false;
+    o_mix.preview = false;
+    o_mix.export_stems = false;
+    o_mix.verbose_report = true;
+    o_mix.bar_range = Some(BarRange {
+        start_bar: 1,
+        end_bar: 2,
+    });
+    let r_mix = render_project(&project_path, &doc, &ir, &o_mix).unwrap();
+    let c_mix = r_mix.coverage.as_ref().expect("mix_only coverage present");
+    assert_eq!(c_mix.render_mode, RenderMode::MixOnly);
+    assert_eq!(c_mix.masking_status, MaskingStatus::Measured);
+    assert!(!c_mix.stems_exported);
+    assert!(c_mix.mix_per_bar);
+    assert!(c_mix.channel_per_bar);
+    assert!(c_mix.peak_attribution);
+    assert!(c_mix.verbose_report);
+    assert_eq!(c_mix.bar_range, Some((1, 2)));
+    assert_eq!(c_mix.channel_inventory.rendered_tracks, vec!["Lead"]);
+    assert_eq!(c_mix.channel_inventory.rendered_buses, vec!["MainBus"]);
+    assert!(c_mix.channel_inventory.skipped_tracks.is_empty());
+    assert_eq!(c_mix.channel_inventory.muted_tracks, vec!["MutedPad"]);
+    assert!(r_mix.masking_clashes.is_empty());
+
+    // 3. Full render (no bar_range, stems exported, channel_per_bar = false)
+    let full_dir = tmp.path().join("full_take");
+    let mut o_full = RenderOptions::new(full_dir.clone());
+    o_full.use_cache = false;
+    let r_full = render_project(&project_path, &doc, &ir, &o_full).unwrap();
+    let c_full = r_full.coverage.as_ref().expect("full coverage present");
+    assert_eq!(c_full.render_mode, RenderMode::Full);
+    assert_eq!(c_full.masking_status, MaskingStatus::Measured);
+    assert!(c_full.stems_exported);
+    assert!(c_full.mix_per_bar);
+    assert!(!c_full.channel_per_bar);
+    assert!(c_full.peak_attribution);
+    assert_eq!(c_full.bar_range, None);
+    assert_eq!(c_full.channel_inventory.rendered_tracks, vec!["Lead"]);
+    assert_eq!(c_full.channel_inventory.rendered_buses, vec!["MainBus"]);
+    assert!(full_dir.join("tracks/Lead.wav").is_file());
+    assert!(full_dir.join("buses/MainBus.wav").is_file());
 }

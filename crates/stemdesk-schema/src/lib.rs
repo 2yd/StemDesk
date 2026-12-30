@@ -27,9 +27,10 @@ pub use param::{
     SignalOrParam, eval_breakpoints, interpolate_segment,
 };
 pub use report::{
-    AudioAnalysis, BandDelta, BandMetrics, BandsProfile, BarMetrics, CacheReport, FreezeOptions,
-    MaskingClash, PdcEdgeReport, PdcReport, PeakLocation, ProcessorTelemetry, RefDiffReport,
-    RenderOptions, RenderRangeReport, RenderReport, TrackPeakContribution,
+    AudioAnalysis, BandDelta, BandMetrics, BandsProfile, BarMetrics, CacheReport, ChannelInventory,
+    FreezeOptions, MaskingClash, MaskingStatus, PdcEdgeReport, PdcReport, PeakLocation,
+    ProcessorTelemetry, RefDiffReport, RenderCoverage, RenderMode, RenderOptions,
+    RenderRangeReport, RenderReport, TrackPeakContribution,
 };
 pub use runtime::{AudioProcessor, AudioSource, BlockNoteEvent, NoteEventKind, ProcessContext};
 pub use spec::{
@@ -50,7 +51,8 @@ pub use tempo::{
     BarBeat, TempoCurve, TempoMap, TempoPoint, TempoSegment, TimeSig, parse_bar_range,
 };
 pub use validate::{
-    AssetValidator, AudioFileMeta, RawMidiNote, SURGE_XT_CLAP_ID, compile_project,
+    AssetValidator, AudioFileMeta, EffectiveParamSource, EffectiveTarget, MacroOwnershipEntry,
+    MacroOwnershipMap, RawMidiNote, SURGE_XT_CLAP_ID, compile_project, eval_param_at_beat,
     is_filesystem_plugin_path, json_schema, load_and_compile, parse_note_key, parse_project,
-    posix_relative_path, rewrite_project_paths,
+    posix_relative_path, resolve_macro_ownership, rewrite_project_paths, tempo_map_from_project_v2,
 };

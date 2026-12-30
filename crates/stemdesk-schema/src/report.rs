@@ -220,11 +220,96 @@ pub struct RenderRangeReport {
     pub sim_frames: u64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum RenderMode {
+    Full,
+    MixOnly,
+    Preview,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum MaskingStatus {
+    Measured,
+    SkippedInPreview,
+    SkippedMixOnly,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ChannelInventory {
+    /// All track IDs declared in the compiled project (sorted).
+    #[serde(default)]
+    pub tracks: Vec<String>,
+    /// All bus IDs declared in the compiled project (sorted).
+    #[serde(default)]
+    pub buses: Vec<String>,
+    /// Track IDs with per-track audio analysis present in `report.tracks`.
+    #[serde(default)]
+    pub rendered_tracks: Vec<String>,
+    /// Bus IDs with per-bus audio analysis present in `report.buses`.
+    #[serde(default)]
+    pub rendered_buses: Vec<String>,
+    /// Track IDs excluded from audible rendering (muted or pruned by `--solo`).
+    #[serde(default)]
+    pub muted_tracks: Vec<String>,
+    /// Bus IDs excluded from audible rendering (muted or pruned by `--solo`).
+    #[serde(default)]
+    pub muted_buses: Vec<String>,
+    /// Audible track IDs whose per-channel audio analysis was skipped (e.g. `--preview`).
+    #[serde(default)]
+    pub skipped_tracks: Vec<String>,
+    /// Audible bus IDs whose per-channel audio analysis was skipped (e.g. `--preview`).
+    #[serde(default)]
+    pub skipped_buses: Vec<String>,
+}
+
+impl ChannelInventory {
+    pub fn contains_track(&self, id: &str) -> bool {
+        self.tracks.iter().any(|t| t == id)
+    }
+
+    pub fn contains_bus(&self, id: &str) -> bool {
+        self.buses.iter().any(|b| b == id)
+    }
+
+    pub fn contains_channel(&self, id: &str) -> bool {
+        id == "master" || self.contains_track(id) || self.contains_bus(id)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct RenderCoverage {
+    pub render_mode: RenderMode,
+    pub masking_status: MaskingStatus,
+    #[serde(default)]
+    pub stems_exported: bool,
+    #[serde(default)]
+    pub mix_per_bar: bool,
+    #[serde(default)]
+    pub channel_per_bar: bool,
+    #[serde(default)]
+    pub peak_attribution: bool,
+    #[serde(default)]
+    pub verbose_report: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bar_range: Option<(u32, u32)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub solo: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub focused_channels: Vec<String>,
+    #[serde(default)]
+    pub channel_inventory: ChannelInventory,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct RenderReport {
     /// A preview contains master analysis and FX telemetry but no stem analysis.
     #[serde(default)]
     pub preview: bool,
+    /// Explicit render coverage & channel inventory (omitted on legacy reports).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coverage: Option<RenderCoverage>,
     pub path: String,
     pub report: String,
     pub bpm: f64,
@@ -265,6 +350,7 @@ pub struct RenderOptions {
     pub output_format: OutputFormat,
     pub dither: DitherMode,
     pub verbose_report: bool,
+    pub focused_channels: Vec<String>,
     pub extra_clap_paths: Vec<PathBuf>,
 }
 
@@ -287,6 +373,7 @@ impl RenderOptions {
             output_format: OutputFormat::Pcm24,
             dither: DitherMode::Tpdf,
             verbose_report: false,
+            focused_channels: Vec::new(),
             extra_clap_paths: Vec::new(),
         }
     }
