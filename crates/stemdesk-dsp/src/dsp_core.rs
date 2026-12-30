@@ -2,6 +2,17 @@ use std::f64::consts::PI;
 
 use stemdesk_schema::{SaturateMode, SvfMode};
 
+/// Flushes IEEE-754 subnormals (and tiny tail values `< 1e-30`) and non-finite values to `0.0`
+/// to prevent x86_64 denormal CPU stalls and permanent `NaN` state poisoning in recursive IIRs.
+#[inline]
+pub fn flush_denormal(x: f64) -> f64 {
+    if x.abs() >= 1e-30 && x.is_finite() {
+        x
+    } else {
+        0.0
+    }
+}
+
 #[inline]
 pub fn bessel_i0(x: f64) -> f64 {
     let half_x = 0.5 * x;
@@ -46,6 +57,18 @@ impl TptSvf {
 
     #[inline]
     pub fn set_params(&mut self, mode: SvfMode, hz: f64, q: f64, db: f64, sr: f64) {
+        let sr = if sr.is_finite() && sr > 0.0 {
+            sr
+        } else {
+            48_000.0
+        };
+        let hz = if hz.is_finite() { hz } else { 1000.0 };
+        let q = if q.is_finite() {
+            q
+        } else {
+            std::f64::consts::FRAC_1_SQRT_2
+        };
+        let db = if db.is_finite() { db } else { 0.0 };
         let fc = hz.clamp(5.0, 0.49 * sr);
         let q_safe = q.clamp(0.05, 30.0);
 
@@ -129,12 +152,13 @@ impl TptSvf {
 
     #[inline]
     pub fn process(&mut self, v0: f64) -> f64 {
+        let v0 = flush_denormal(v0);
         let v3 = v0 - self.ic2eq;
         let v1 = self.a1 * self.ic1eq + self.a2 * v3;
         let v2 = self.ic2eq + self.a2 * self.ic1eq + self.a3 * v3;
-        self.ic1eq = 2.0 * v1 - self.ic1eq;
-        self.ic2eq = 2.0 * v2 - self.ic2eq;
-        self.m0 * v0 + self.m1 * v1 + self.m2 * v2
+        self.ic1eq = flush_denormal(2.0 * v1 - self.ic1eq);
+        self.ic2eq = flush_denormal(2.0 * v2 - self.ic2eq);
+        flush_denormal(self.m0 * v0 + self.m1 * v1 + self.m2 * v2)
     }
 }
 
@@ -163,8 +187,9 @@ impl DcBlocker {
 
     #[inline]
     pub fn process(&mut self, x: f64) -> f64 {
-        let y = x - self.x1 + self.r * self.y1;
-        self.x1 = x;
+        let x = if x.is_finite() { x } else { 0.0 };
+        let y = flush_denormal(x - self.x1 + self.r * self.y1);
+        self.x1 = flush_denormal(x);
         self.y1 = y;
         y
     }
@@ -201,12 +226,13 @@ pub fn waveshape(x: f64, mode: SaturateMode) -> f64 {
             t + 0.08 * t * (1.0 - t * t)
         }
         SaturateMode::Fold => {
-            // Triangle wavefolder bounded to [-1, 1]
-            let v = x * 0.5 + 0.5;
+            // Odd-symmetric triangle wavefolder bounded to [-1, 1] with f(0)=0, f'(0)=+1, f(±1)=±1
+            if !x.is_finite() {
+                return 0.0;
+            }
+            let v = (x + 1.0) * 0.25;
             let tri = 2.0 * (v - v.floor() - 0.5).abs();
-            let folded = 1.0 - 2.0 * tri;
-            // Preserve sign near zero
-            -folded
+            1.0 - 2.0 * tri
         }
     }
 }
@@ -387,6 +413,54 @@ impl Oversampler {
             2 => HB_DELAY_1X,     // 15
             4 => HB_DELAY_1X + 8, // 23
             _ => HB_DELAY_1X,
+        }
+    }
+
+    /// Downsample-only integer 1x latency for oscillators synthesized directly at oversampled rate
+    /// via `synthesize_sample` (skipping the upsampling half-band stages):
+    /// - `1x` -> `0` samples
+    /// - `2x` -> `7` samples (`outer.downsample` lag 7)
+    /// - `4x` -> `11` samples (`inner.downsample` 3.5 + `align_2x` 0.5 + `outer.downsample` 7)
+    pub fn synth_latency_samples(&self) -> usize {
+        match self.factor {
+            1 => 0,
+            2 => HB_HALF_PAIRS - 1,     // 7
+            4 => HB_HALF_PAIRS - 1 + 4, // 11
+            _ => HB_HALF_PAIRS - 1,
+        }
+    }
+
+    /// Synthesizes 1/2/4 samples directly at the oversampled rate and downsamples to 1x with
+    /// exact integer latency `synth_latency_samples()` (`0` / `7` / `11`), avoiding dummy upsampling.
+    #[inline]
+    pub fn synthesize_sample<F: FnMut() -> f64>(&mut self, mut f: F) -> f64 {
+        match self.factor {
+            1 => f(),
+            2 => {
+                let e = f();
+                let o = f();
+                self.outer.downsample(e, o)
+            }
+            4 => {
+                let e4a = f();
+                let o4a = f();
+                let d_a = self.inner.downsample(e4a, o4a);
+                let out_e2 = self.align_2x;
+                self.align_2x = d_a;
+
+                let e4b = f();
+                let o4b = f();
+                let d_b = self.inner.downsample(e4b, o4b);
+                let out_o2 = self.align_2x;
+                self.align_2x = d_b;
+
+                self.outer.downsample(out_e2, out_o2)
+            }
+            _ => {
+                let e = f();
+                let o = f();
+                self.outer.downsample(e, o)
+            }
         }
     }
 

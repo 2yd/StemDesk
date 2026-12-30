@@ -1,4 +1,4 @@
-// Canvas rendering: Master minimap, ruler, track lanes, Piano-Roll expression, and automation lanes.
+// Canvas rendering: Master minimap, ruler, loop brace, track lanes, Piano-Roll/Drum-Roll, and automation lanes.
 function lowerBoundNotes(notes, minBeat) {
   let lo = 0,
     hi = notes.length;
@@ -10,19 +10,34 @@ function lowerBoundNotes(notes, minBeat) {
   return lo;
 }
 
-function plotWaveSlice(ctx, a, width, mid, height, t0, t1) {
+const WAVE_INV_GAMMA = 1 / 0.72;
+const WAVE_DB6_NORM_FRAC = Math.pow(Math.pow(10, -6 / 20), 0.72); // ~0.608
+const WAVE_DB6_LIN_FRAC = Math.pow(10, -6 / 20); // ~0.501
+const WAVE_DB12_LIN_FRAC = Math.pow(10, -12 / 20); // ~0.251
+
+function plotWaveSlice(ctx, meta, width, mid, height, t0, t1, useDbScale = false, dpr = 1) {
+  const a = meta?.wave;
   if (!a || !a.length) return;
   const n = a.length;
   const f0 = (t0 / D) * n;
   const f1 = (t1 / D) * n;
-  const step = (f1 - f0) / width;
-  for (let i = 0; i < width; i++) {
+  const pxScale = Math.max(1, Math.min(2, dpr || 1));
+  const cols = Math.max(1, Math.round(width * pxScale));
+  const colW = width / cols;
+  const step = (f1 - f0) / cols;
+  const wavePeak = Number.isFinite(meta.wavePeak) ? meta.wavePeak : 1;
+  for (let i = 0; i < cols; i++) {
     const s = Math.max(0, Math.floor(f0 + i * step));
     const e = Math.min(n, Math.max(s + 1, Math.ceil(f0 + (i + 1) * step)));
     let peak = 0;
     for (let j = s; j < e; j++) if (a[j] > peak) peak = a[j];
-    const h = (peak / 255) * height;
-    if (h) ctx.fillRect(i, mid - h / 2, 1, h);
+    if (!peak) continue;
+    let norm = peak / 255;
+    if (useDbScale) {
+      norm = Math.min(1, Math.pow(norm, WAVE_INV_GAMMA) * wavePeak);
+    }
+    const h = norm * height;
+    if (h > 0.25) ctx.fillRect(i * colW, mid - h / 2, Math.max(colW, 0.75), h);
   }
 }
 
@@ -31,17 +46,57 @@ function paintMaster() {
   if (!canvas) return;
   const { width: w, height: h } = canvas.getBoundingClientRect();
   if (!w || !h) return;
-  const scale = devicePixelRatio;
-  canvas.width = Math.round(w * scale);
-  canvas.height = Math.round(h * scale);
+  const scale = devicePixelRatio || 1;
+  const tw = Math.round(w * scale),
+    th = Math.round(h * scale);
+  if (canvas.width !== tw || canvas.height !== th) {
+    canvas.width = tw;
+    canvas.height = th;
+  }
   const c = canvas.getContext("2d");
-  c.scale(scale, scale);
+  c.setTransform(scale, 0, 0, scale, 0, 0);
+  c.clearRect(0, 0, w, h);
+
+  if (hasLoopRegion()) {
+    const lx0 = (loopStart / D) * w;
+    const lx1 = (loopEnd / D) * w;
+    c.fillStyle = "rgba(244,190,100,0.14)";
+    c.fillRect(lx0, 0, Math.max(2, lx1 - lx0), h);
+    c.fillStyle = "rgba(244,190,100,0.75)";
+    c.fillRect(lx0, 0, Math.max(2, lx1 - lx0), 2);
+  }
+
   c.fillStyle = color("master");
   c.globalAlpha = 1;
-  plotWaveSlice(c, audio.get("master")?.wave, w, h / 2, h * 0.84, 0, D);
+  plotWaveSlice(c, audio.get("master"), w, h / 2, h * 0.84, 0, D, waveDbMode, scale);
+
+  // Peak hotspot pin from embedded render telemetry
+  const pkSec = telemetry?.peakLocation?.seconds;
+  if (Number.isFinite(pkSec) && pkSec >= 0 && pkSec <= D) {
+    const px = (pkSec / D) * w;
+    const hot = (telemetry.peakLocation.value_dbtp ?? -99) > -1.0;
+    c.save();
+    c.strokeStyle = hot ? "#f87171cc" : "#f4be64aa";
+    c.lineWidth = 1;
+    c.setLineDash([2, 2]);
+    c.beginPath();
+    c.moveTo(px, 0);
+    c.lineTo(px, h);
+    c.stroke();
+    c.setLineDash([]);
+    c.fillStyle = hot ? "#f87171" : "#f4be64";
+    c.beginPath();
+    c.moveTo(px, 2);
+    c.lineTo(px + 3.5, 6);
+    c.lineTo(px, 10);
+    c.lineTo(px - 3.5, 6);
+    c.closePath();
+    c.fill();
+    c.restore();
+  }
 }
 
-function drawAutoCurve(c, auto, w, h, padT, usable, isOverlay, t0 = viewStart, tSpan = viewSpan) {
+function drawAutoCurve(c, auto, w, h, padT, usable, t0 = viewStart, tSpan = viewSpan) {
   const span = Math.max(1e-9, auto.max - auto.min);
   const valToY = (v) => padT + (1 - Math.max(0, Math.min(1, (v - auto.min) / span))) * usable;
   const viewEnd = t0 + tSpan;
@@ -58,7 +113,7 @@ function drawAutoCurve(c, auto, w, h, padT, usable, isOverlay, t0 = viewStart, t
     lfoCyclesPerPx = totalCycles / Math.max(1, w);
   }
 
-  const samples = Math.min(Math.max(80, Math.ceil(w)), 1200);
+  const samples = Math.min(Math.max(80, Math.ceil(w * 0.75)), 900);
   c.save();
   if (auto.lfo && lfoCyclesPerPx > 0.35) {
     const upper = [],
@@ -78,22 +133,40 @@ function drawAutoCurve(c, auto, w, h, padT, usable, isOverlay, t0 = viewStart, t
     for (let i = 1; i < upper.length; i++) c.lineTo(upper[i][0], upper[i][1]);
     for (let i = lower.length - 1; i >= 0; i--) c.lineTo(lower[i][0], lower[i][1]);
     c.closePath();
-    c.fillStyle = auto.color + (isOverlay ? "24" : "30");
+    c.fillStyle = auto.color + "30";
     c.fill();
     c.beginPath();
     c.moveTo(mid[0][0], mid[0][1]);
     for (let i = 1; i < mid.length; i++) c.lineTo(mid[i][0], mid[i][1]);
     c.strokeStyle = auto.color;
-    c.lineWidth = isOverlay ? 1.4 : 1.75;
+    c.lineWidth = 1.75;
     c.stroke();
   } else {
+    // Merge uniform samples with exact breakpoint timestamps (incl. pre-step edges)
+    const times = [];
+    for (let i = 0; i <= samples; i++) times.push(t0 + (i / samples) * tSpan);
+    if (auto.points?.length) {
+      for (let j = 0; j < auto.points.length; j++) {
+        const pt = auto.points[j];
+        const ptSec = seconds(pt.beat);
+        if (ptSec >= t0 && ptSec <= viewEnd) {
+          if (j > 0 && auto.points[j - 1].curve === "step") {
+            times.push(Math.max(t0, ptSec - 1e-5));
+          }
+          times.push(ptSec);
+        }
+      }
+      times.sort((a, b) => a - b);
+    }
     const xs = [];
-    for (let i = 0; i <= samples; i++) {
-      const t = t0 + (i / samples) * tSpan;
+    let prevT = -1;
+    for (const t of times) {
+      if (t - prevT < 1e-7) continue;
+      prevT = t;
       const b = musical(t).beat;
       xs.push([timeToX(t), valToY(auto.evalAt(b, t))]);
     }
-    if (!isOverlay) {
+    if (xs.length >= 2) {
       const grad = c.createLinearGradient(0, padT, 0, padT + usable);
       grad.addColorStop(0, auto.color + "30");
       grad.addColorStop(1, auto.color + "04");
@@ -104,24 +177,19 @@ function drawAutoCurve(c, auto, w, h, padT, usable, isOverlay, t0 = viewStart, t
       c.closePath();
       c.fillStyle = grad;
       c.fill();
-    }
-    c.beginPath();
-    c.moveTo(xs[0][0], xs[0][1]);
-    for (let i = 1; i < xs.length; i++) c.lineTo(xs[i][0], xs[i][1]);
-    if (isOverlay) {
-      c.strokeStyle = "#0a0c10b8";
-      c.lineWidth = 3;
+
+      c.beginPath();
+      c.moveTo(xs[0][0], xs[0][1]);
+      for (let i = 1; i < xs.length; i++) c.lineTo(xs[i][0], xs[i][1]);
+      c.strokeStyle = auto.color;
+      c.lineWidth = 1.85;
       c.stroke();
     }
-    c.strokeStyle = auto.color;
-    c.lineWidth = isOverlay ? 1.6 : 1.85;
-    c.stroke();
   }
 
   if (auto.points?.length && !auto.lfo) {
     const startBeat = musical(t0).beat;
     const endBeat = musical(viewEnd).beat;
-    const minGap = isOverlay ? 24 : 14;
     let lastDotX = -99;
     c.fillStyle = auto.color;
     c.strokeStyle = "#0c0f15";
@@ -129,11 +197,11 @@ function drawAutoCurve(c, auto, w, h, padT, usable, isOverlay, t0 = viewStart, t
     for (const pt of auto.points) {
       if (pt.beat < startBeat - 1 || pt.beat > endBeat + 1) continue;
       const px = timeToX(seconds(pt.beat));
-      if (px < -4 || px > w + 4 || px - lastDotX < minGap) continue;
+      if (px < -4 || px > w + 4 || px - lastDotX < 14) continue;
       lastDotX = px;
       const py = valToY(pt.value);
       c.beginPath();
-      c.arc(px, py, isOverlay ? 2.1 : 2.5, 0, Math.PI * 2);
+      c.arc(px, py, 2.5, 0, Math.PI * 2);
       c.fill();
       c.stroke();
     }
@@ -142,20 +210,40 @@ function drawAutoCurve(c, auto, w, h, padT, usable, isOverlay, t0 = viewStart, t
 }
 
 function pianoRollLayout(ch, h, id) {
-  const lo = ch._noteLo ?? 0,
-    hi = ch._noteHi ?? 127;
   const hasExprBar = h >= 140;
   const prTop = hasExprBar ? 28 : 4;
   const exprMode = trackExprMode.get(id) || null;
   const exprH = exprMode && h >= 140 ? Math.min(52, Math.max(36, Math.round(h * 0.22))) : 0;
   const prH = h - exprH;
+  const isDrum = !!(ch._isDrumMode && ch._drumKeys?.length);
+  const gutterW = isDrum ? 82 : 34;
+
+  if (isDrum) {
+    const dKeys = ch._drumKeys;
+    const rows = Math.max(1, dKeys.length);
+    const rowH = Math.max(10, (prH - prTop - 4) / rows);
+    const idxByKey = new Map();
+    dKeys.forEach((k, i) => idxByKey.set(k, i));
+    const keyY = (k) => {
+      const idx = idxByKey.get(Math.round(k));
+      if (idx != null) {
+        const frac = k - Math.round(k);
+        return prTop + (rows - 1 - idx - frac) * rowH;
+      }
+      return prTop + (rows - 1) * rowH * 0.5;
+    };
+    return { prTop, exprMode, exprH, prH, rLo: dKeys[0], rHi: dKeys[dKeys.length - 1], rows, rowH, keyY, isDrum: true, drumKeys: dKeys, gutterW };
+  }
+
+  const lo = ch._noteLo ?? 0,
+    hi = ch._noteHi ?? 127;
   const padS = hi > lo ? (ch._modPitchBend || ch._hasBend ? 2 : 1) : 3;
   const rLo = Math.max(0, lo - padS);
   const rHi = Math.min(127, hi + padS);
   const rows = Math.max(1, rHi - rLo + 1);
   const rowH = Math.max(2, (prH - prTop - 4) / rows);
   const keyY = (k) => prTop + (rHi - k) * rowH;
-  return { prTop, exprMode, exprH, prH, rLo, rHi, rows, rowH, keyY };
+  return { prTop, exprMode, exprH, prH, rLo, rHi, rows, rowH, keyY, isDrum: false, drumKeys: null, gutterW };
 }
 
 function paintAutoCanvas(canvas) {
@@ -167,7 +255,7 @@ function paintAutoCanvas(canvas) {
   try {
     const { width: w, height: h } = canvas.getBoundingClientRect();
     if (!w || !h) return;
-    const scale = devicePixelRatio;
+    const scale = devicePixelRatio || 1;
     const tw = Math.round(w * scale),
       th = Math.round(h * scale);
     if (canvas.width !== tw || canvas.height !== th) {
@@ -210,7 +298,7 @@ function paintAutoCanvas(canvas) {
     }
     c.restore();
 
-    drawAutoCurve(c, auto, w, h, padT, usable, false);
+    drawAutoCurve(c, auto, w, h, padT, usable);
 
     c.save();
     c.font = '9.5px "Cascadia Mono", Consolas, monospace';
@@ -271,7 +359,7 @@ function paint(canvas) {
     list = group && !isReturn ? groups.get(n) || [] : [n];
   const { width: w, height: h } = canvas.getBoundingClientRect();
   if (!w || !h) return;
-  const scale = devicePixelRatio;
+  const scale = devicePixelRatio || 1;
   const tw = Math.round(w * scale),
     th = Math.round(h * scale);
   if (canvas.width !== tw || canvas.height !== th) {
@@ -314,10 +402,20 @@ function paint(canvas) {
     }
   }
 
+  // Loop brace shading inside lanes
+  if (hasLoopRegion()) {
+    const lx0 = Math.max(0, timeToX(loopStart));
+    const lx1 = Math.min(w, timeToX(loopEnd));
+    if (lx1 > lx0) {
+      c.fillStyle = "rgba(244,190,100,0.045)";
+      c.fillRect(lx0, 0, lx1 - lx0, h);
+    }
+  }
+
   if (isReturn || (group && !folded.has(n))) {
     c.fillStyle = color(n);
     c.globalAlpha = isReturn ? 0.72 : 0.65;
-    plotWaveSlice(c, audio.get(n)?.wave, w, h / 2, h * 0.76, viewStart, viewEnd);
+    plotWaveSlice(c, audio.get(n), w, h / 2, h * 0.76, viewStart, viewEnd, waveDbMode, scale);
     return;
   }
 
@@ -326,36 +424,56 @@ function paint(canvas) {
   const waveDetail = !group && h >= 110;
 
   list.forEach((id, i) => {
-    const ch = channels.get(id),
-      mid = 3 + (i + 0.5) * unit,
+    const ch = channels.get(id);
+    if (!ch) return;
+    const mid = 3 + (i + 0.5) * unit,
       notes = ch.source?.notes;
     c.fillStyle = color(id);
     c.globalAlpha = ch.mute ? 0.35 : 1;
 
     if (mode === "waves" || !notes?.length) {
+      const halfH = unit * 0.45;
       if (waveDetail) {
         c.save();
-        c.fillStyle = "rgba(186,197,225,0.12)";
+        c.fillStyle = "rgba(186,197,225,0.14)";
         c.fillRect(0, Math.round(mid), w, 1);
-        c.fillStyle = "rgba(186,197,225,0.06)";
-        const q = unit * 0.23;
-        for (const off of [-q * 2, -q, q, q * 2]) c.fillRect(0, Math.round(mid + off), w, 1);
+        c.fillStyle = "rgba(186,197,225,0.07)";
+        const db6 = halfH * (waveDbMode ? WAVE_DB6_LIN_FRAC : WAVE_DB6_NORM_FRAC);
+        for (const off of [-halfH, -db6, db6, halfH]) c.fillRect(0, Math.round(mid + off), w, 1);
+        if (waveDbMode) {
+          c.fillStyle = "rgba(186,197,225,0.045)";
+          const db12 = halfH * WAVE_DB12_LIN_FRAC;
+          for (const off of [-db12, db12]) c.fillRect(0, Math.round(mid + off), w, 1);
+        }
         c.restore();
       }
       c.fillStyle = color(id);
       c.globalAlpha = ch.mute ? 0.35 : 1;
-      plotWaveSlice(c, audio.get(id)?.wave, w, mid, unit * 0.9, viewStart, viewEnd);
+      plotWaveSlice(c, audio.get(id), w, mid, halfH * 2, viewStart, viewEnd, waveDbMode, scale);
       for (const clip of ch.source?.clips || []) {
         const cx = beatToX(clip.start_beat);
-        if (cx >= -2 && cx <= w + 2) c.fillRect(cx, mid - unit * 0.45, 1, unit * 0.9);
+        if (cx >= -2 && cx <= w + 2) c.fillRect(cx, mid - halfH, 1, halfH * 2);
       }
       if (waveDetail) {
+        const aMeta = audio.get(id);
+        const topLbl = waveDbMode
+          ? "0 dBFS"
+          : Number.isFinite(aMeta?.peakDbfs)
+            ? "Peak " + aMeta.peakDbfs.toFixed(1) + " dB"
+            : "Peak";
+        const db6Y = Math.round(mid - halfH * (waveDbMode ? WAVE_DB6_LIN_FRAC : WAVE_DB6_NORM_FRAC));
         c.save();
         c.globalAlpha = 1;
         c.font = '10px "Cascadia Mono", Consolas, monospace';
+        c.fillStyle = "rgba(10,13,19,0.78)";
+        c.fillRect(3, 3, c.measureText(topLbl).width + 8, 13);
         c.fillStyle = "#8791a6";
-        c.fillText("0 dB", 6, 12);
-        c.fillText("-6 dB", 6, Math.round(mid - unit * 0.23) + 10);
+        c.fillText(topLbl, 6, 13);
+        c.fillText("-6 dB", 6, Math.max(24, db6Y + 10));
+        if (waveDbMode) {
+          const db12Y = Math.round(mid - halfH * WAVE_DB12_LIN_FRAC);
+          if (db12Y - db6Y >= 13) c.fillText("-12 dB", 6, db12Y + 10);
+        }
         c.restore();
       }
       return;
@@ -367,23 +485,43 @@ function paint(canvas) {
     const pitched = hi > lo && !group;
 
     if (pianoRoll) {
-      const { prTop, exprMode, exprH, prH, rLo, rHi, rowH, keyY } = pianoRollLayout(ch, h, id);
+      const lay = pianoRollLayout(ch, h, id);
+      const { prTop, exprMode, exprH, prH, rLo, rHi, rowH, keyY, isDrum, drumKeys, gutterW } = lay;
 
       const blackKeys = new Set([1, 3, 6, 8, 10]);
       c.save();
-      for (let k = rLo; k <= rHi; k++) {
-        const y = keyY(k);
-        if (blackKeys.has(k % 12)) {
-          c.fillStyle = "rgba(0,0,0,0.22)";
-          c.fillRect(0, y, w, rowH);
+      if (isDrum) {
+        drumKeys.forEach((k, idx) => {
+          const y = keyY(k);
+          if (idx % 2 === 1) {
+            c.fillStyle = "rgba(255,255,255,0.02)";
+            c.fillRect(gutterW, y, w - gutterW, rowH);
+          }
+          c.fillStyle = "rgba(186,197,225,0.08)";
+          c.fillRect(0, Math.floor(y + rowH), w, 1);
+        });
+      } else {
+        for (let k = rLo; k <= rHi; k++) {
+          const y = keyY(k);
+          if (blackKeys.has(k % 12)) {
+            c.fillStyle = "rgba(0,0,0,0.22)";
+            c.fillRect(gutterW, y, w - gutterW, rowH);
+          }
+          c.fillStyle = k % 12 === 0 ? "rgba(186,197,225,0.16)" : "rgba(186,197,225,0.045)";
+          c.fillRect(gutterW, Math.floor(y + rowH), w - gutterW, 1);
         }
-        c.fillStyle = k % 12 === 0 ? "rgba(186,197,225,0.16)" : "rgba(186,197,225,0.045)";
-        c.fillRect(0, Math.floor(y + rowH), w, 1);
       }
       c.restore();
 
       const noteH = Math.max(3, rowH - 1.5);
       const startIdx = lowerBoundNotes(notes, startBeat - (ch._maxDur || 4));
+
+      // Clip notes/bends to the right of the sticky piano/drum gutter
+      c.save();
+      c.beginPath();
+      c.rect(gutterW, prTop, Math.max(0, w - gutterW), Math.max(0, prH - prTop));
+      c.clip();
+
       c.font = '10px "Cascadia Mono", Consolas, monospace';
       for (let k = startIdx; k < notes.length; k++) {
         const v = notes[k];
@@ -392,19 +530,34 @@ function paint(canvas) {
         const sx = beatToX(v.beat);
         const ex = beatToX(v.beat + v.duration_beats);
         const length = Math.max(2, ex - sx - 0.8);
-        const ny = keyY(v.key) + (rowH - noteH) * 0.5;
+        const effKey = isDrum ? v.key : v.key + (v.pitch_offset_cents || 0) / 100;
+        const ny = keyY(effKey) + (rowH - noteH) * 0.5;
 
-        if (v.slide && k > 0) {
-          const prev = notes[k - 1];
-          c.save();
-          c.strokeStyle = "rgba(255,255,255,0.45)";
-          c.lineWidth = 1.4;
-          c.setLineDash([3, 2]);
-          c.beginPath();
-          c.moveTo(beatToX(prev.beat + prev.duration_beats), keyY(prev.key) + rowH * 0.5);
-          c.lineTo(sx, keyY(v.key) + rowH * 0.5);
-          c.stroke();
-          c.restore();
+        if (v.slide && !isDrum && k > 0) {
+          // Find nearest preceding note that isn't a simultaneous chord partner
+          let prev = null;
+          for (let j = k - 1; j >= 0; j--) {
+            const cand = notes[j];
+            if (cand.beat >= v.beat - 1e-4) continue;
+            const gap = v.beat - (cand.beat + cand.duration_beats);
+            if (gap <= 1.0 && gap >= -0.05) {
+              prev = cand;
+              break;
+            }
+            if (v.beat - cand.beat > 4) break;
+          }
+          if (prev) {
+            const pKey = prev.key + (prev.pitch_offset_cents || 0) / 100;
+            c.save();
+            c.strokeStyle = "rgba(255,255,255,0.45)";
+            c.lineWidth = 1.4;
+            c.setLineDash([3, 2]);
+            c.beginPath();
+            c.moveTo(beatToX(prev.beat + prev.duration_beats), keyY(pKey) + rowH * 0.5);
+            c.lineTo(sx, keyY(effKey) + rowH * 0.5);
+            c.stroke();
+            c.restore();
+          }
         }
 
         c.fillStyle = color(id);
@@ -418,7 +571,8 @@ function paint(canvas) {
           c.stroke();
         }
         if (noteH >= 11 && length >= 24) {
-          const txt = pitch(v.key);
+          const padInfo = isDrum ? ch._keyMap?.get(v.key) : null;
+          const txt = padInfo ? padInfo.name : pitch(v.key);
           const tw = c.measureText(txt).width;
           let lx = sx + 3;
           let drawLbl = true;
@@ -436,31 +590,13 @@ function paint(canvas) {
             else if (length >= tw + 26) lx = sx + (length - tw) * 0.5;
             else drawLbl = false;
           }
-          if (drawLbl) {
+          if (drawLbl && tw <= length - 4) {
             c.globalAlpha = 0.9;
             c.fillStyle = "#080d12";
             c.fillText(txt, lx, ny + noteH * 0.5 + 3.5);
           }
         }
       }
-
-      c.save();
-      c.globalAlpha = 1;
-      const stepSemis = rowH >= 14 ? 1 : rowH >= 7 ? 2 : rowH >= 4 ? 4 : 12;
-      c.font = '9.5px "Cascadia Mono", Consolas, monospace';
-      let lastLabelY = prTop - 20;
-      for (let k = rHi; k >= rLo; k--) {
-        const isC = k % 12 === 0;
-        if (stepSemis > 1 && !isC && (k - rLo) % stepSemis !== 0) continue;
-        const ly = keyY(k) + rowH * 0.5;
-        if (ly < prTop + 6 || ly - lastLabelY < 13 || ly > prH - 6) continue;
-        lastLabelY = ly;
-        c.fillStyle = "rgba(10,13,19,0.72)";
-        c.fillRect(2, ly - 6, 26, 12);
-        c.fillStyle = isC ? "#eef1f7" : "#8e98ad";
-        c.fillText(pitch(k), 4, ly + 3.5);
-      }
-      c.restore();
 
       const drawBendPass = (bendFn, strokeColor, isMod, showDots) => {
         c.save();
@@ -495,10 +631,18 @@ function paint(canvas) {
           samples.push(limit);
           samples.sort((a, b) => a - b);
 
-          const coords = samples.map((pos) => [
-            inBeats ? beatToX(v.beat + pos) : ((t0 + pos - viewStart) / viewSpan) * w,
-            Math.max(prTop + 2, Math.min(prH - 2, keyY(v.key + evalNoteBend(bendObj, pos, pos) / 100) + rowH * 0.5)),
-          ]);
+          const baseKey = v.key + (isDrum ? 0 : (v.pitch_offset_cents || 0) / 100);
+          let clippedHi = false,
+            clippedLo = false;
+          const coords = samples.map((pos) => {
+            const rawY = keyY(baseKey + evalNoteBend(bendObj, pos, pos) / 100) + rowH * 0.5;
+            if (rawY < prTop + 2) clippedHi = true;
+            if (rawY > prH - 2) clippedLo = true;
+            return [
+              inBeats ? beatToX(v.beat + pos) : ((t0 + pos - viewStart) / viewSpan) * w,
+              Math.max(prTop + 2, Math.min(prH - 2, rawY)),
+            ];
+          });
           const spanPx = beatToX(v.beat + v.duration_beats) - beatToX(v.beat);
           const denseVib = isMod && pts.length > 10 && spanPx / pts.length < 12;
           if (coords.length >= 2) {
@@ -520,17 +664,32 @@ function paint(canvas) {
             for (const pt of pts) {
               if (pt.time < 0 || pt.time > limit) continue;
               const px = inBeats ? beatToX(v.beat + pt.time) : ((t0 + pt.time - viewStart) / viewSpan) * w;
-              const py = Math.max(prTop + 2, Math.min(prH - 2, keyY(v.key + pt.cents / 100) + rowH * 0.5));
+              const py = Math.max(prTop + 2, Math.min(prH - 2, keyY(baseKey + pt.cents / 100) + rowH * 0.5));
               c.beginPath();
               c.arc(px, py, 2.1, 0, Math.PI * 2);
               c.fill();
             }
           }
+          if (clippedHi || clippedLo) {
+            c.setLineDash([]);
+            c.fillStyle = "#fb7185";
+            c.font = '9px "Cascadia Mono", Consolas, monospace';
+            const mx = (coords[0][0] + coords[coords.length - 1][0]) * 0.5;
+            if (clippedHi) c.fillText("▲", mx - 4, prTop + 9);
+            if (clippedLo) c.fillText("▼", mx - 4, prH - 4);
+          }
         }
         c.restore();
       };
-      if (ch._modPitchBend) {
-        drawBendPass(() => ch._modPitchBend, "#67e8f9", true, false);
+
+      const hasPadBends = !!(isDrum && ch._padCurves?.size);
+      if (ch._modPitchBend || hasPadBends) {
+        drawBendPass(
+          (v) => (isDrum ? ch._keyMap?.get(v.key)?.pitchBend || null : ch._modPitchBend),
+          "#67e8f9",
+          true,
+          false,
+        );
         c.save();
         c.strokeStyle = color(id);
         c.globalAlpha = ch.mute ? 0.35 : 0.72;
@@ -541,7 +700,8 @@ function paint(canvas) {
           if (v.beat + v.duration_beats < startBeat) continue;
           const sx = beatToX(v.beat);
           const length = Math.max(2, beatToX(v.beat + v.duration_beats) - sx - 0.8);
-          const ny = keyY(v.key) + (rowH - noteH) * 0.5;
+          const effKey = isDrum ? v.key : v.key + (v.pitch_offset_cents || 0) / 100;
+          const ny = keyY(effKey) + (rowH - noteH) * 0.5;
           c.beginPath();
           c.roundRect(sx, ny, length, noteH, Math.min(2.5, noteH * 0.35));
           c.stroke();
@@ -549,6 +709,54 @@ function paint(canvas) {
         c.restore();
       }
       if (ch._hasBend) drawBendPass((v) => v.bend, "#ffe599", false, true);
+
+      c.restore(); // end gutter clip
+
+      // Solid sticky left piano/drum gutter
+      c.save();
+      c.globalAlpha = 1;
+      c.fillStyle = "#0d1017";
+      c.fillRect(0, prTop, gutterW, prH - prTop);
+      c.fillStyle = "rgba(255,255,255,0.1)";
+      c.fillRect(gutterW - 1, prTop, 1, prH - prTop);
+      c.font = '9.5px "Cascadia Mono", Consolas, monospace';
+
+      if (isDrum) {
+        for (const k of drumKeys) {
+          const y = keyY(k);
+          const meta = ch._keyMap?.get(k);
+          const lbl = meta ? meta.name : pitch(k);
+          c.fillStyle = "rgba(255,255,255,0.06)";
+          c.fillRect(0, Math.floor(y + rowH), gutterW, 1);
+          const ly = y + rowH * 0.5;
+          if (ly < prTop + 5 || ly > prH - 4) continue;
+          c.fillStyle = meta ? "#dce2ee" : "#8791a6";
+          const maxCh = Math.max(4, Math.floor((gutterW - 8) / 5.8));
+          const shortLbl = lbl.length > maxCh ? lbl.slice(0, maxCh - 1) + "…" : lbl;
+          c.fillText(shortLbl, 5, ly + 3.2);
+          if (meta?.choke && rowH >= 18) {
+            c.fillStyle = "#f4be64";
+            c.fillRect(1, y + 2, 2, rowH - 4);
+          }
+        }
+      } else {
+        const stepSemis = rowH >= 14 ? 1 : rowH >= 7 ? 2 : rowH >= 4 ? 4 : 12;
+        let lastLabelY = prTop - 20;
+        for (let k = rHi; k >= rLo; k--) {
+          const y = keyY(k);
+          const isBlack = blackKeys.has(k % 12);
+          const isC = k % 12 === 0;
+          c.fillStyle = isBlack ? "#111520" : "#1c2230";
+          c.fillRect(0, y, isBlack ? gutterW * 0.62 : gutterW - 1, Math.max(1, rowH - 0.5));
+          if (stepSemis > 1 && !isC && (k - rLo) % stepSemis !== 0) continue;
+          const ly = y + rowH * 0.5;
+          if (ly < prTop + 6 || ly - lastLabelY < 13 || ly > prH - 6) continue;
+          lastLabelY = ly;
+          c.fillStyle = isC ? "#eef1f7" : "#8e98ad";
+          c.fillText(pitch(k), 4, ly + 3.5);
+        }
+      }
+      c.restore();
 
       if (exprH > 0) {
         c.save();
@@ -617,6 +825,7 @@ function paint(canvas) {
               const v = notes[k];
               if (v.beat > endBeat) break;
               if (v.beat + v.duration_beats < startBeat) continue;
+              if (env.padIdx != null && ch._keyMap?.get(v.key)?.padIdx !== env.padIdx) continue;
               const t0 = seconds(v.beat);
               const durSec = Math.max(1e-5, seconds(v.beat + v.duration_beats) - t0);
               const pts = [0];
@@ -645,7 +854,12 @@ function paint(canvas) {
           }
         }
         c.font = '9.5px "Cascadia Mono", Consolas, monospace';
-        const stripLabel = exprMode === "vel" ? "力度" : exprMode === "pan" ? "声像" : exprMode.slice(4);
+        const stripLabel =
+          exprMode === "vel"
+            ? "力度"
+            : exprMode === "pan"
+              ? "声像"
+              : ch._noteEnvs?.find((e) => e.id === exprMode.slice(4))?.label || exprMode.slice(4);
         const slw = c.measureText(stripLabel).width + 8;
         c.fillStyle = "rgba(10,13,19,0.88)";
         c.beginPath();
@@ -689,6 +903,28 @@ function paint(canvas) {
   });
 }
 
+function updateLoopBrace() {
+  const brace = $("#loopBrace");
+  if (!brace) return;
+  const active = hasLoopRegion();
+  brace.hidden = !active;
+  const badge = $("#loopBadge");
+  if (badge) {
+    badge.hidden = !active;
+    if (active) {
+      const b1 = Math.max(1, Math.floor((musical(loopStart).beat * den) / (4 * num)) + 1);
+      const b2 = Math.max(b1, Math.round((musical(loopEnd).beat * den) / (4 * num)));
+      badge.textContent = "B" + b1 + "–B" + b2 + " ×";
+    }
+  }
+  if (!active) return;
+  const l = ((loopStart - viewStart) / viewSpan) * 100;
+  const r = ((loopEnd - viewStart) / viewSpan) * 100;
+  brace.style.left = l + "%";
+  brace.style.width = Math.max(0.4, r - l) + "%";
+  brace.classList.toggle("armed", typeof loop !== "undefined" && !!loop);
+}
+
 function updateMinimapBox() {
   const vp = $("#viewport");
   if (!vp) return;
@@ -709,9 +945,11 @@ function ruler() {
   const visibleSecs = [];
   for (const [name, a, b, isTail] of sectionList) {
     if (b <= viewStart || a >= viewEnd) continue;
-    const left = ((a - viewStart) / viewSpan) * 100;
-    const width = ((b - a) / viewSpan) * 100;
-    const visPx = ((Math.min(b, viewEnd) - Math.max(a, viewStart)) / viewSpan) * rw;
+    const rawLeft = ((a - viewStart) / viewSpan) * 100;
+    const rawRight = ((b - viewStart) / viewSpan) * 100;
+    const visLeft = Math.max(0, rawLeft);
+    const visWidth = Math.max(0, Math.min(100, rawRight) - visLeft);
+    const visPx = (visWidth / 100) * rw;
     visibleSecs.push(
       '<span class="' +
         (isTail ? "tail-sec" : "") +
@@ -721,10 +959,10 @@ function ruler() {
         b +
         '" title="' +
         escapeText(name) +
-        '（双击缩放至此段落）" style="left:' +
-        left +
+        '（双击缩放；Shift+双击循环此段落）" style="left:' +
+        visLeft +
         "%;width:" +
-        width +
+        visWidth +
         '%">' +
         (visPx >= 34 ? escapeText(name) : "") +
         "</span>",
@@ -749,7 +987,12 @@ function ruler() {
     const t0 = seconds(i * barSize);
     const px = ((t0 - viewStart) / viewSpan) * w;
     if (px >= -20 && px <= w + 10 && px - lastX >= 36) {
-      text += '<span style="left:' + (px / w) * 100 + '%">' + (i + 1) + "</span>";
+      const bm = barMetricsFor(i + 1);
+      const lufsTag =
+        pxPerBar >= 68 && bm && Number.isFinite(bm.lufs)
+          ? '<em class="bar-lufs">' + bm.lufs.toFixed(1) + "</em>"
+          : "";
+      text += '<span style="left:' + (px / w) * 100 + '%">' + (i + 1) + lufsTag + "</span>";
       lastX = px;
     }
     if (showBeats) {
@@ -776,7 +1019,23 @@ function ruler() {
       }
     }
   }
+  // Peak hotspot flag on zoomed ruler
+  const pkSec = telemetry?.peakLocation?.seconds;
+  if (Number.isFinite(pkSec) && pkSec >= viewStart && pkSec <= viewEnd) {
+    const px = ((pkSec - viewStart) / viewSpan) * w;
+    const pkDb = telemetry.peakLocation.value_dbtp;
+    const hot = Number.isFinite(pkDb) && pkDb > -1.0;
+    text +=
+      '<span class="peak-flag ' +
+      (hot ? "hot" : "") +
+      '" style="left:' +
+      (px / w) * 100 +
+      '%">PK ' +
+      fixed(pkDb, 1) +
+      "</span>";
+  }
   $(".numbers").innerHTML = text;
+  updateLoopBrace();
 }
 
 function paintVisibleRows() {
@@ -791,13 +1050,29 @@ function paintVisibleRows() {
   }
 }
 
+function paintSingleTrack(id) {
+  const row = $('[data-track="' + CSS.escape(id) + '"]');
+  const cv = row?.querySelector(".lane > canvas");
+  if (cv) paint(cv);
+}
+
 let rafDraw = 0;
-function scheduleDraw() {
-  if (rafDraw) return;
-  rafDraw = requestAnimationFrame(() => {
-    rafDraw = 0;
+let needFullViewport = false;
+function flushDraw() {
+  rafDraw = 0;
+  if (needFullViewport) {
+    needFullViewport = false;
     renderViewport();
-  });
+  } else {
+    paintVisibleRows();
+  }
+}
+function scheduleDraw() {
+  needFullViewport = true;
+  if (!rafDraw) rafDraw = requestAnimationFrame(flushDraw);
+}
+function scheduleVisibleRows() {
+  if (!rafDraw) rafDraw = requestAnimationFrame(flushDraw);
 }
 
 function renderViewport() {

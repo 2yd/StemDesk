@@ -99,6 +99,25 @@ fn test_default_search_paths_includes_extra() {
     assert!(paths.iter().any(|p| p == Path::new("/tmp/custom-clap-dir")));
 }
 
+#[cfg(unix)]
+#[test]
+fn test_scan_plugins_handles_symlink_cycles_without_overflow() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir_a = tmp.path().join("a");
+    let dir_b = dir_a.join("b");
+    std::fs::create_dir_all(&dir_b).unwrap();
+    std::os::unix::fs::symlink(&dir_a, dir_b.join("loop_to_a")).unwrap();
+
+    let scan = scan_plugins(&[dir_a]);
+    assert!(
+        scan.warnings
+            .iter()
+            .any(|w| w.contains("already-visited") || w.contains("cyclic")),
+        "expected cycle warning, got {:?}",
+        scan.warnings
+    );
+}
+
 #[test]
 fn test_real_surge_xt_scan_inspect_and_render() {
     let surge_bundle = Path::new("/usr/lib/clap/Surge XT.clap");

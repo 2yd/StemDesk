@@ -310,23 +310,18 @@ impl TempoMap {
         let total_beats = self.frame_to_beat(frame, sample_rate);
         let bpb = self.beats_per_bar();
         let bar_0 = (total_beats / bpb).floor().max(0.0) as u32;
-        let beat_in_bar = (total_beats - (bar_0 as f64) * bpb).max(0.0);
-        let beat_1 = beat_in_bar + 1.0;
-        let whole_beat = beat_1.floor() as u32;
-        let frac = ((beat_1 - (whole_beat as f64)) * 100.0).round() as u32;
-        let (bar, wb, sub) = if frac >= 100 {
-            let next_wb = whole_beat + 1;
-            if (next_wb as f64) > bpb + 1e-9 {
-                (bar_0 + 2, 1, 0)
-            } else {
-                (bar_0 + 1, next_wb, 0)
-            }
+        let beat_in_bar_0 = (total_beats - (bar_0 as f64) * bpb).max(0.0);
+        let centibeats = (beat_in_bar_0 * 100.0).round();
+        let bpb_cb = bpb * 100.0;
+        let (bar, wb, sub, beat_in_bar) = if centibeats >= bpb_cb - 1e-6 {
+            (bar_0 + 2, 1, 0, 1.0)
         } else {
-            (bar_0 + 1, whole_beat, frac)
+            let cb = centibeats.max(0.0) as u32;
+            (bar_0 + 1, (cb / 100) + 1, cb % 100, beat_in_bar_0 + 1.0)
         };
         BarBeat {
             bar,
-            beat_in_bar: beat_1,
+            beat_in_bar,
             formatted: format!("{bar}.{wb}.{sub:02}"),
         }
     }

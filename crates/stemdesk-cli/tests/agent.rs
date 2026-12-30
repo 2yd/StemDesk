@@ -206,6 +206,60 @@ fn schema_is_disjoint_and_fx_queries_are_scoped() {
     assert_eq!(fx["properties"]["type"]["const"], "duck");
     assert!(fx["$defs"]["Param"].is_object());
     assert!(fx["$defs"].get("ProjectV2").is_none());
+
+    // Modular node and prefixed schema queries also resolve cleanly.
+    let node = run(d, &["schema", "--type", "fm_osc"]);
+    assert_eq!(node["properties"]["type"]["const"], "fm_osc");
+    assert!(node["$defs"]["SignalOrParam"].is_object());
+    let node_w = run(d, &["schema", "--type", "node.width"]);
+    assert_eq!(node_w["properties"]["type"]["const"], "width");
+    assert!(node_w["properties"].get("low_hz").is_some());
+    let fx_w = run(d, &["schema", "--type", "fx.width"]);
+    assert_eq!(fx_w["properties"]["type"]["const"], "width");
+    assert!(fx_w["properties"].get("low_hz").is_none());
+    let inst = run(d, &["schema", "--type", "instrument.drum_rack"]);
+    assert!(inst["properties"].get("pads").is_some());
+
+    // Verify hints match validator for node.width.low_hz and note bend types stay compact.
+    assert_eq!(
+        run(d, &["describe", "node.width", "low_hz"])["limits"],
+        "20..4000 Hz"
+    );
+    for ty in [
+        "RichNoteSpec",
+        "NoteBendInput",
+        "NoteBendDetailedSpec",
+        "FxChainSpec",
+        "FxBranchSpec",
+        "DynamicEqBandSpec",
+        "MacroSpec",
+        "MacroBindingSpec",
+    ] {
+        let info = run(d, &["describe", ty]);
+        assert!(info.to_string().len() < 1200, "{ty} exceeded 1200B");
+        assert!(info.get("use").is_some(), "{ty} missing tip");
+    }
+    for fx_name in [
+        "fx_chain",
+        "parallel",
+        "multiband_split",
+        "mid_side",
+        "dynamic_eq",
+        "eq",
+    ] {
+        let info = run(d, &["describe", &format!("fx.{fx_name}")]);
+        assert!(
+            info.to_string().len() < 1200,
+            "fx.{fx_name} exceeded 1200B: {}",
+            info.to_string().len()
+        );
+        assert!(info.get("use").is_some(), "fx.{fx_name} missing tip");
+    }
+    assert_eq!(run(d, &["describe", "eq", "oversample"])["limits"], "1|2");
+    assert_eq!(
+        run(d, &["describe", "dynamic_eq", "oversample"])["limits"],
+        "1|2"
+    );
 }
 
 #[test]
@@ -510,7 +564,10 @@ fn cache_budget_dry_run_and_non_cache_files() {
     let usage = run(d, &["cache", "stats", "p.json"]);
     let size = usage["total"]["bytes"].as_u64().unwrap();
     assert!(size > 0 && size <= 2 << 20);
-    let dir = d.join(".stemdesk-cache/v1/a/ab");
+    let dir = d.join(format!(
+        ".stemdesk-cache/v{}/a/ab",
+        stemdesk_engine::cache::ENGINE_CACHE_VERSION
+    ));
     fs::create_dir_all(&dir).unwrap();
     let fake = dir.join(format!("ab{}.sdcache", "0".repeat(62)));
     fs::write(&fake, b"this is unrelated").unwrap();
@@ -788,4 +845,385 @@ fn invalid_variant_does_not_publish_partial_batch() {
             .to_string_lossy()
             .starts_with(".batch-")
     }));
+}
+
+#[test]
+fn check_topology_undo_and_edit_dry_run_delete() {
+    let tmp = project();
+    let d = tmp.path();
+    let file = d.join("p.json");
+
+    let check = run(d, &["check", "p.json"]);
+    let get = run(d, &["get", "p.json", "bpm"]);
+    assert_eq!(check["rev"], get["rev"]);
+    assert_eq!(check["track_details"]["Bass"]["source"], "stack");
+    assert_eq!(check["track_details"]["Bass"]["output"], "master");
+    assert_eq!(
+        check["track_details"]["Bass"]["fx"],
+        json!(["hp_0", "trim"])
+    );
+
+    // Dry-run edit validates and diffs without writing or snapshotting.
+    let dry = run(
+        d,
+        &[
+            "edit",
+            "p.json",
+            "--ops",
+            r#"{"tracks.Bass.gain":-6}"#,
+            "--delete",
+            "tracks.Bass.fx.trim",
+            "--dry-run",
+            "--if-rev",
+            check["rev"].as_str().unwrap(),
+        ],
+    );
+    assert_eq!(dry["dry_run"], true);
+    assert_eq!(dry["valid"], true);
+    assert_eq!(dry["operations"], 2);
+    assert!(!dry["changes"].as_array().unwrap().is_empty());
+    assert_eq!(fs::read_to_string(&file).unwrap(), SAMPLE);
+    assert!(!d.join(".history").exists());
+
+    // Real edit with --delete removes named FX slot; desk save does not break desk undo.
+    let applied = run(
+        d,
+        &[
+            "edit",
+            "p.json",
+            "--ops",
+            r#"{"tracks.Bass.gain":-6}"#,
+            "--delete",
+            "tracks.Bass.fx.trim",
+        ],
+    );
+    assert_eq!(applied["deleted"], 1);
+    let after = run(d, &["check", "p.json"]);
+    assert_eq!(after["track_details"]["Bass"]["fx"], json!(["hp_0"]));
+
+    run(d, &["save", "p.json", "checkpoint"]);
+    let undone = run(d, &["undo", "p.json"]);
+    assert!(
+        undone["restored"]
+            .as_str()
+            .unwrap()
+            .ends_with("-before_edit")
+    );
+    assert_eq!(fs::read_to_string(&file).unwrap(), SAMPLE);
+}
+
+#[test]
+fn analyze_bars_slices_audio_and_preserves_native_sample_rate_for_ref_diff_and_ab() {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path();
+
+    // 4-bar 44.1 kHz project: bar 1 quiet (C3), bar 3 loud (C4), bars 2 & 4 silent.
+    let proj = json!({
+        "format": 2,
+        "sample_rate": 44100,
+        "bpm": 120,
+        "bars": 4,
+        "tracks": {
+            "Lead": {
+                "gain": -3,
+                "stack": {"voices": [[0, 0.25, 0]], "harmonics": [1.0]},
+                "notes": [
+                    [0.0, 3.5, 48, 0.25],
+                    [8.0, 3.5, 60, 0.95]
+                ]
+            },
+            "Pad": {
+                "gain": -6,
+                "stack": {"voices": [[0, 0.25, 0]], "harmonics": [1.0]},
+                "notes": [
+                    [0.0, 3.5, 48, 0.25],
+                    [8.0, 3.5, 60, 0.90]
+                ]
+            }
+        }
+    });
+    fs::write(d.join("sr44.json"), proj.to_string()).unwrap();
+    run(d, &["render", "sr44.json", "--mix-only", "-o", "full"]);
+
+    // Compact report sub-queries avoid loading raw report.json.
+    let masking = run(d, &["report", "full", "--masking"]);
+    assert!(masking["masking_clashes"].is_array());
+    let peaks = run(d, &["report", "full", "--peaks"]);
+    assert_eq!(peaks["peak_location"]["bar"], 3);
+    assert!(peaks["channels"]["Lead"].is_object());
+    let bars = run(d, &["report", "full", "--bars"]);
+    assert_eq!(bars["per_bar"].as_array().unwrap().len(), 4);
+    let summary = run(d, &["report", "full", "--tracks-summary"]);
+    assert!(summary["tracks"]["Lead"]["lufs_i"].is_number());
+    assert!(summary["master"]["lufs_i"].is_number());
+
+    // Native 44.1 kHz preserved (4 bars @ 120 BPM = 8.0s = 352,800 frames; NOT 384,000 @ 48 kHz).
+    let whole = run(d, &["analyze", "full/mix.wav", "--bpm", "120", "--full"]);
+    assert_eq!(whole["frames"], 352_800);
+    assert!(whole["bands"]["bass"]["mono_loss_db"].is_number());
+
+    // --bars 3..4 MUST slice ONLY bar 3 (88,200 frames), report bar 3 peak, and be louder than bar 1..2!
+    let bar1 = run(
+        d,
+        &[
+            "analyze",
+            "full/mix.wav",
+            "--bpm",
+            "120",
+            "--bars",
+            "1..2",
+            "--detailed-bars",
+        ],
+    );
+    let bar3 = run(
+        d,
+        &[
+            "analyze",
+            "full/mix.wav",
+            "--bpm",
+            "120",
+            "--bars",
+            "3..4",
+            "--detailed-bars",
+        ],
+    );
+    assert_eq!(bar1["frames"], 88_200);
+    assert_eq!(bar3["frames"], 88_200);
+    assert_eq!(bar3["peak_location"]["bar"], 3);
+    assert_eq!(bar3["per_bar"][0]["bar"], 3);
+    assert!(
+        bar3["lufs_i"].as_f64().unwrap() > bar1["lufs_i"].as_f64().unwrap() + 6.0,
+        "bar 3 must be much louder than bar 1: bar3={bar3} bar1={bar1}"
+    );
+
+    // --start-sec / --duration-sec slicing works natively without FFmpeg.
+    let sec_slice = run(
+        d,
+        &[
+            "analyze",
+            "full/mix.wav",
+            "--start-sec",
+            "4.0",
+            "--duration-sec",
+            "2.0",
+        ],
+    );
+    assert_eq!(sec_slice["frames"], 88_200);
+    assert_eq!(sec_slice["lufs_i"], bar3["lufs_i"]);
+
+    // Render a 2-bar excerpt and compare/AB against the 4-bar file via aligned offsets!
+    run(
+        d,
+        &[
+            "render",
+            "sr44.json",
+            "--preview",
+            "--bars",
+            "3..5",
+            "-o",
+            "drop",
+        ],
+    );
+    let rd = run(
+        d,
+        &[
+            "ref-diff",
+            "drop/mix.wav",
+            "full/mix.wav",
+            "--mix-start",
+            "0",
+            "--ref-start",
+            "4.0",
+            "--seconds",
+            "2.0",
+            "--bpm",
+            "120",
+            "--by-bar",
+        ],
+    );
+    assert!(rd["lufs_delta"].as_f64().unwrap().abs() < 0.2);
+    assert_eq!(rd["windows"].as_array().unwrap().len(), 1);
+    assert!(rd["diagnostics"].as_array().unwrap().is_empty());
+
+    let ab = run(
+        d,
+        &[
+            "ab",
+            "full/mix.wav",
+            "drop/mix.wav",
+            "--a-start",
+            "4.0",
+            "--b-start",
+            "0",
+            "--seconds",
+            "2.0",
+            "-o",
+            "aligned-ab.wav",
+        ],
+    );
+    assert!((ab["b_start"].as_f64().unwrap() - 2.5).abs() < 0.01);
+    // Verify aligned-ab.wav stayed at 44.1 kHz (2.0 + 0.5 + 2.0 = 4.5s = 198,450 frames).
+    let ab_info = run(d, &["analyze", "aligned-ab.wav"]);
+    assert_eq!(ab_info["frames"], 198_450);
+}
+
+#[test]
+fn phase2_containers_macros_ghost_output_check_and_branch_edits() {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path();
+
+    let proj = json!({
+        "format": 2,
+        "bpm": 128,
+        "bars": 2,
+        "fx_chains": {
+            "grit": {
+                "params": { "drive": "sat.drive" },
+                "fx": [
+                    { "id": "hp", "type": "hp", "hz": 140 },
+                    { "id": "sat", "type": "saturate", "drive": 6 }
+                ]
+            }
+        },
+        "macros": {
+            "energy": {
+                "value": 0.4,
+                "bindings": [
+                    { "target": "tracks.Bass.fx.rack.branches.dirt.gain", "min": -18, "max": -6 }
+                ]
+            }
+        },
+        "tracks": {
+            "GhostKey": {
+                "output": "none",
+                "stack": { "voices": [[0, 0.5, 0]], "harmonics": [1] },
+                "notes": [[0, 0.25, 36, 1], [2, 0.25, 36, 1]]
+            },
+            "Bass": {
+                "gain": -3,
+                "stack": { "voices": [[0, 0.35, 0]], "harmonics": [1, 0.5] },
+                "notes": [[0, 4, 38, 0.9]],
+                "macros": {
+                    "tilt": {
+                        "value": 0.5,
+                        "bindings": [
+                            { "target": "tracks.Bass.fx.ms.side.gain", "min": -3, "max": 3 }
+                        ]
+                    }
+                },
+                "fx": [
+                    {
+                        "id": "sc_deq",
+                        "type": "dynamic_eq",
+                        "key": "GhostKey",
+                        "oversample": 2,
+                        "bands": [{ "hz": 90, "q": 1.4, "threshold_db": -28, "range_db": -8 }]
+                    },
+                    {
+                        "id": "rack",
+                        "type": "parallel",
+                        "dry_db": 0,
+                        "branches": [
+                            { "id": "dirt", "gain": -12, "fx": [{ "type": "fx_chain", "name": "grit", "params": { "drive": 8 } }] },
+                            { "gain": -15, "fx": [{ "type": "saturate", "drive": 3 }] }
+                        ]
+                    },
+                    {
+                        "id": "ms",
+                        "type": "mid_side",
+                        "side": { "gain": 0, "fx": [{ "type": "hp", "hz": 160 }] }
+                    }
+                ]
+            }
+        }
+    });
+    // Track-scoped macro target uses relative path "fx.ms.side.gain".
+    let mut proj = proj;
+    proj["tracks"]["Bass"]["macros"]["tilt"]["bindings"][0]["target"] = json!("fx.ms.side.gain");
+    fs::write(
+        d.join("p2.json"),
+        serde_json::to_string_pretty(&proj).unwrap(),
+    )
+    .unwrap();
+
+    let check = run(d, &["check", "p2.json"]);
+    assert_eq!(check["track_details"]["GhostKey"]["output"], "none");
+    assert_eq!(check["track_details"]["Bass"]["output"], "master");
+    assert_eq!(check["track_details"]["Bass"]["macros"], json!(["tilt"]));
+    assert_eq!(check["fx_chains"], json!(["grit"]));
+    assert_eq!(check["macros"], json!(["energy"]));
+
+    // Read & edit named branch, synthesized branch_1 + inner saturate_0, fx_chain, and macros!
+    let got = run(
+        d,
+        &[
+            "get",
+            "p2.json",
+            "macros.energy.value",
+            "tracks.Bass.fx.rack.branches.dirt.gain",
+            "tracks.Bass.fx.rack.branches.branch_1.fx.saturate_0.drive",
+            "fx_chains.grit.fx.sat.drive",
+        ],
+    );
+    assert_eq!(got["values"]["macros.energy.value"], 0.4);
+    assert_eq!(got["values"]["tracks.Bass.fx.rack.branches.dirt.gain"], -12);
+    assert_eq!(
+        got["values"]["tracks.Bass.fx.rack.branches.branch_1.fx.saturate_0.drive"],
+        3
+    );
+    assert_eq!(got["values"]["fx_chains.grit.fx.sat.drive"], 6);
+
+    run(
+        d,
+        &[
+            "edit",
+            "p2.json",
+            "--if-rev",
+            got["rev"].as_str().unwrap(),
+            "--ops",
+            r#"{"macros.energy.value":0.8,"tracks.Bass.fx.rack.branches.branch_1.fx.saturate_0.drive":5,"fx_chains.grit.fx.sat.drive":9}"#,
+        ],
+    );
+    let after = run(
+        d,
+        &[
+            "get",
+            "p2.json",
+            "macros.energy.value",
+            "tracks.Bass.fx.rack.branches.branch_1.id",
+            "tracks.Bass.fx.rack.branches.branch_1.fx.saturate_0.id",
+            "tracks.Bass.fx.rack.branches.branch_1.fx.saturate_0.drive",
+            "fx_chains.grit.fx.sat.drive",
+        ],
+    );
+    assert_eq!(after["values"]["macros.energy.value"], 0.8);
+    assert_eq!(
+        after["values"]["tracks.Bass.fx.rack.branches.branch_1.id"],
+        "branch_1"
+    );
+    assert_eq!(
+        after["values"]["tracks.Bass.fx.rack.branches.branch_1.fx.saturate_0.id"],
+        "saturate_0"
+    );
+    assert_eq!(
+        after["values"]["tracks.Bass.fx.rack.branches.branch_1.fx.saturate_0.drive"],
+        5
+    );
+    assert_eq!(after["values"]["fx_chains.grit.fx.sat.drive"], 9);
+
+    // Render preview end-to-end (ghost output + dynamic_eq + parallel + fx_chain + mid_side + macros)!
+    let rendered = run(
+        d,
+        &[
+            "render",
+            "p2.json",
+            "--preview",
+            "--focus",
+            "Bass",
+            "-o",
+            "out",
+        ],
+    );
+    assert!(rendered["mix"]["lufs_i"].as_f64().is_some());
+    assert!(rendered["fx_telemetry"].is_array());
 }

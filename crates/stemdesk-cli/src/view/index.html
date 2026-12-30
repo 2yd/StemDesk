@@ -3,11 +3,24 @@
   <div class="controls">
     <button id="home" aria-label="回到开头" title="回到开头 (Home)"></button>
     <button id="play" aria-label="播放或暂停" title="播放 / 暂停 (空格)"></button>
-    <button id="loop" aria-label="循环播放" aria-pressed="false" title="循环播放 (L)"></button>
+    <button id="loop" aria-label="循环播放" aria-pressed="false" title="循环播放 (L)；按住 Shift 拖拽标尺或在段落上 Shift+双击可设定循环区间"></button>
+    <button id="loopBadge" class="loop-badge mono" hidden title="当前循环区间（点击清除并恢复全曲循环）"></button>
     <div id="position"><time>00:00.000</time><small class="mono" id="beat"></small></div>
     <div class="tempo mono">
       <span><b id="bpm"></b><small>BPM</small></span><span id="meter"></span>
     </div>
+    <div id="meterStrip" class="live-meters" title="实时电平表 (L/R Peak) 与立体声相位相关性 (-1..+1)">
+      <div class="pk-bars">
+        <div class="pk-bar"><i id="pkL"></i><b id="pkHoldL"></b></div>
+        <div class="pk-bar"><i id="pkR"></i><b id="pkHoldR"></b></div>
+      </div>
+      <span id="pkDb" class="mono pk-db">-∞</span>
+      <div class="corr-wrap" title="立体声相关性 (-1 反相 · 0 宽 · +1 单声道)">
+        <div class="corr-bar"><span class="corr-zero"></span><i id="corrDot"></i></div>
+        <small id="corrVal" class="mono">+1.0</small>
+      </div>
+    </div>
+    <div id="telBadges" class="tel-badges"></div>
   </div>
   <div class="header-right">
     <button id="ear" title="切换总混 / 独听 (Esc)"></button>
@@ -28,6 +41,7 @@
       <div class="tool-right">
         <button id="autoMode" hidden aria-pressed="false" title="展开 / 收起时间轴自动化轨 (A)"></button>
         <div class="seg"><button id="notes">音符</button><button id="waves">波形</button></div>
+        <button id="waveScale" class="mono" aria-pressed="false" title="切换波形刻度：归一化 (Norm) vs 真实 0 dBFS 绝对刻度">Norm</button>
         <div class="zoom" title="横向时间缩放 (Ctrl+滚轮 / - / + / 0)；竖向缩放用 Alt+滚轮 或双击轨名">
           <button id="zout" aria-label="缩小时间轴" title="缩小 (-)">−</button
           ><button id="zfit" class="mono" title="还原全曲 (0)">100%</button
@@ -41,10 +55,11 @@
       <div id="master" class="row"></div>
       <div id="zoomed">
         <div id="scale" class="row">
-          <div class="name"><small>小节</small></div>
+          <div class="name"><small>小节</small><div id="colSplit" class="col-split" title="拖拽调整轨道名栏宽度"></div></div>
           <div class="ruler">
             <div class="marks"></div>
             <div class="numbers"></div>
+            <div id="loopBrace" hidden title="循环区间：拖拽移动，拉边缘按小节缩放，双击清除"><i class="lhandle l"></i><i class="lhandle r"></i></div>
           </div>
         </div>
         <div id="rows"></div>
@@ -57,8 +72,8 @@
     <div class="asideTop flex between">
       <span>轨道详情</span>
       <div class="flex">
-        <button id="prev" aria-label="上一轨" title="上一轨"></button><span id="number" class="mono"></span
-        ><button id="next" aria-label="下一轨" title="下一轨"></button>
+        <button id="prev" aria-label="上一轨" title="上一轨 (↑)"></button><span id="number" class="mono"></span
+        ><button id="next" aria-label="下一轨" title="下一轨 (↓)"></button>
       </div>
     </div>
     <div id="info">

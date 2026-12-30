@@ -44,9 +44,9 @@ desk report pump-a --track Pad --fx pump
 
 For richer automation, inspect `desk describe AutomationCurve`, `desk describe Breakpoint`, and `desk describe LfoSpec`. Replacing a filter `hz` value with `{"lfo":{"shape":"sine","rate":{"beats":2},"center":800,"depth":300}}` sweeps continuously between 500 and 1100 Hz.
 
-## 4. Reusable Subgraphs, Expressive Lead, and Pure-Synthesis DrumRack
+## 4. Reusable Subgraphs, Expressive Lead (`slide`, `bend`, `diffuser`), and Pure-Synthesis DrumRack
 
-Combine top-level `subgraphs` (expanded at compile time), expressive modular nodes (`velocity`, `key_track`, `Osc.sync_in`, per-note `slide` with `slide_only`), and a multi-pad `drum_rack` with cross-pad `choke_group` and named step-grid lanes:
+Combine top-level `subgraphs` (expanded at compile time), expressive modular nodes (`velocity`, `key_track`, `Osc.sync_in`, per-note `slide` with `slide_only`, per-note `bend` curves), mono-safe stereo phase widening (`diffuser`), and a multi-pad `drum_rack` with cross-pad `choke_group` and named step-grid lanes:
 
 ```json
 {
@@ -104,8 +104,11 @@ Combine top-level `subgraphs` (expanded at compile time), expressive modular nod
       },
       "notes": [
         { "beat": 0, "dur": 1, "key": "D4", "vel": 0.7 },
-        { "beat": 1, "dur": 1, "key": "F4", "vel": 0.85 },
+        { "beat": 1, "dur": 1, "key": "F4", "vel": 0.85, "bend": [[0, -120], [0.06, 0]] },
         { "beat": 2, "dur": 2, "key": "A4", "vel": 1.0, "slide": true }
+      ],
+      "fx": [
+        { "id": "spread", "type": "diffuser", "stages": 6, "low_hz": 180, "freq_hz": 1200, "spread": 0.65 }
       ]
     },
     "Kit": {
@@ -168,4 +171,78 @@ Combine top-level `subgraphs` (expanded at compile time), expressive modular nod
 }
 ```
 
-Inspect individual node and pad fields at any time with `desk describe node.velocity`, `desk describe node.key_track`, `desk describe node.subgraph`, and `desk describe DrumRackPadSpec`.
+Inspect individual node, FX, note bend, and pad fields at any time with `desk describe node.velocity`, `desk describe node.key_track`, `desk describe node.subgraph`, `desk describe diffuser`, `desk describe NoteBendInput`, and `desk describe DrumRackPadSpec`.
+
+## 5. Composable Mixing (`fx_chains`, `parallel`, `mid_side`), Native `macros`, Ghost `output: "none"`, and Sidechain `dynamic_eq`
+
+Combine reusable `fx_chains`, inline `parallel` / `mid_side` FX racks (automatic branch PDC), a sends/sidechain-only ghost trigger (`"output": "none"`), sidechained `dynamic_eq` (with 2x Nyquist decramping), and native `macros` swept in one command via `batch-ab`:
+
+```json
+{
+  "format": 2,
+  "bpm": 128,
+  "bars": 2,
+  "fx_chains": {
+    "grit": {
+      "params": { "drive": "sat.drive" },
+      "fx": [
+        { "id": "hp", "type": "hp", "hz": 140 },
+        { "id": "sat", "type": "saturate", "mode": "fold", "drive": 6, "oversample": 4 }
+      ]
+    }
+  },
+  "macros": {
+    "energy": {
+      "value": 0.4,
+      "bindings": [
+        { "target": "tracks.Bass.fx.rack.branches.dirt.gain", "min": -18, "max": -6, "curve": "linear" },
+        { "target": "tracks.Bass.fx.ms.side.gain", "min": -3, "max": 3, "curve": "s_curve" }
+      ]
+    }
+  },
+  "tracks": {
+    "GhostKey": {
+      "output": "none",
+      "stack": { "voices": [[0, 0.5, 0]], "harmonics": [1] },
+      "notes": [[0, 0.25, 36, 1], [1, 0.25, 36, 1], [2, 0.25, 36, 1], [3, 0.25, 36, 1]]
+    },
+    "Bass": {
+      "gain": -3,
+      "stack": { "voices": [[0, 0.35, 0], [-6, 0.25, -0.3], [6, 0.25, 0.3]], "harmonics": [1, 0.7, 0.45, 0.3] },
+      "notes": [[0, 4, 38, 0.9], [4, 4, 41, 0.9]],
+      "fx": [
+        {
+          "id": "sc_deq",
+          "type": "dynamic_eq",
+          "key": "GhostKey",
+          "oversample": 2,
+          "bands": [{ "mode": "bell", "hz": 90, "q": 1.4, "threshold_db": -28, "range_db": -8, "ratio": 4 }]
+        },
+        {
+          "id": "rack",
+          "type": "parallel",
+          "dry_db": 0,
+          "branches": [
+            { "id": "dirt", "gain": -12, "fx": [{ "type": "fx_chain", "name": "grit", "params": { "drive": 8 } }] }
+          ]
+        },
+        {
+          "id": "ms",
+          "type": "mid_side",
+          "side": { "gain": 0, "fx": [{ "id": "side_hp", "type": "hp", "hz": 160 }] }
+        }
+      ]
+    }
+  }
+}
+```
+
+Sweep macros or parallel branch levels cleanly with `batch-ab` and `edit`:
+
+```sh
+desk check mix.json
+desk batch-ab mix.json --variants '[{"macros.energy.value":0.2},{"macros.energy.value":0.85}]' --focus Bass -o takes/energy
+desk edit mix.json --ops '{"tracks.Bass.fx.rack.branches.dirt.gain":-9,"fx_chains.grit.fx.sat.drive":10}'
+```
+
+Inspect definitions with `desk describe dynamic_eq`, `desk describe DynamicEqBandSpec`, `desk describe parallel`, `desk describe multiband_split`, `desk describe mid_side`, `desk describe fx_chain`, and `desk describe MacroSpec`.

@@ -210,7 +210,13 @@ impl Param {
             {
                 Some(c.points[0].value)
             }
-            Self::LfoOnly(l) if l.lfo.depth == 0.0 => Some(l.lfo.center),
+            Self::LfoOnly(l) if l.lfo.depth == 0.0 => {
+                let v = match l.lfo.clamp {
+                    Some([lo, hi]) if lo <= hi => l.lfo.center.clamp(lo, hi),
+                    _ => l.lfo.center,
+                };
+                Some(v)
+            }
             _ => None,
         }
     }
@@ -381,14 +387,24 @@ pub fn interpolate_segment(
                 v0 * (v1 / v0).powf(u)
             } else {
                 let k = tension.unwrap_or(4.0);
-                let shaped = (k * u).exp_m1() / k.exp_m1();
-                v0 + (v1 - v0) * shaped
+                if !k.is_finite() || k.abs() < 1e-6 {
+                    v0 + (v1 - v0) * u
+                } else {
+                    let k = k.clamp(-64.0, 64.0);
+                    let shaped = (k * u).exp_m1() / k.exp_m1();
+                    v0 + (v1 - v0) * shaped
+                }
             }
         }
         CurveKind::Log => {
             let k = tension.unwrap_or(4.0);
-            let shaped = 1.0 - (k * (1.0 - u)).exp_m1() / k.exp_m1();
-            v0 + (v1 - v0) * shaped
+            if !k.is_finite() || k.abs() < 1e-6 {
+                v0 + (v1 - v0) * u
+            } else {
+                let k = k.clamp(-64.0, 64.0);
+                let shaped = 1.0 - (k * (1.0 - u)).exp_m1() / k.exp_m1();
+                v0 + (v1 - v0) * shaped
+            }
         }
     }
 }

@@ -5,7 +5,10 @@ use std::path::{Path, PathBuf};
 use anyhow::{Result, bail};
 use serde::Serialize;
 use serde_json::{Value, json};
-use stemdesk_analyze::{analyze_audio, compare_reference, loudness_integrated, true_peak_linear};
+use stemdesk_analyze::{
+    analyze_audio, compare_reference, compare_reference_by_bar, loudness_integrated, slice_buffer,
+    true_peak_linear,
+};
 use stemdesk_clap::inspect::inspect_plugin;
 use stemdesk_clap::preset::PresetSource;
 use stemdesk_clap::scanner::scan_plugins;
@@ -184,6 +187,8 @@ pub fn run_init(
             sections: None,
             patterns: BTreeMap::new(),
             subgraphs: BTreeMap::new(),
+            fx_chains: BTreeMap::new(),
+            macros: BTreeMap::new(),
             tracks,
             buses: BTreeMap::new(),
             master: MasterSpec::default(),
@@ -199,43 +204,305 @@ pub fn run_init(
     })
 }
 
+fn read_audio_native(path: &Path) -> Result<StereoBuffer> {
+    let meta = probe_audio(path)?;
+    Ok(read_audio(path, meta.sample_rate)?)
+}
+
+fn validate_nonneg_sec(val: f64, flag: &str) -> Result<f64> {
+    if !val.is_finite() || val < 0.0 {
+        bail!("{flag} must be a finite non-negative number of seconds, got {val}");
+    }
+    Ok(val)
+}
+
+fn validate_pos_sec(val: f64, flag: &str) -> Result<f64> {
+    if !val.is_finite() || val <= 0.0 {
+        bail!("{flag} must be a finite positive number of seconds, got {val}");
+    }
+    Ok(val)
+}
+
+fn slice_sec_window(
+    buf: &StereoBuffer,
+    start_sec: f64,
+    duration_sec: Option<f64>,
+    require_full_duration: bool,
+    label: &str,
+) -> Result<StereoBuffer> {
+    let sr = buf.sample_rate as f64;
+    let start_frame = (start_sec * sr).round() as usize;
+    if start_frame >= buf.len() {
+        bail!(
+            "{label}: start offset {start_sec:.3}s (frame {start_frame}) exceeds audio length ({:.3}s, {} frames)",
+            (buf.len() as f64) / sr,
+            buf.len()
+        );
+    }
+    let end_frame = match duration_sec {
+        Some(dur) => {
+            let want_frames = (dur * sr).round() as usize;
+            if want_frames == 0 {
+                bail!("{label}: duration {dur}s is too short (< 1 frame)");
+            }
+            let target_end = start_frame.saturating_add(want_frames);
+            if require_full_duration && target_end > buf.len() {
+                bail!(
+                    "{label}: requested {dur:.3}s from {start_sec:.3}s exceeds audio length ({:.3}s)",
+                    (buf.len() as f64) / sr
+                );
+            }
+            target_end.min(buf.len())
+        }
+        None => buf.len(),
+    };
+    Ok(slice_buffer(buf, start_frame, end_frame)?)
+}
+
 pub fn run_analyze(
     audio_path: &Path,
     bpm: Option<f64>,
     bars_spec: Option<&str>,
+    start_sec: Option<f64>,
+    duration_sec: Option<f64>,
     detailed_bars: bool,
 ) -> Result<Value> {
-    let buf = read_audio(audio_path, DEFAULT_SAMPLE_RATE)?;
+    if bars_spec.is_some() && (start_sec.is_some() || duration_sec.is_some()) {
+        bail!("Specify either --bars or --start-sec/--duration-sec, not both");
+    }
+    if let Some(s) = start_sec {
+        validate_nonneg_sec(s, "--start-sec")?;
+    }
+    if let Some(d) = duration_sec {
+        validate_pos_sec(d, "--duration-sec")?;
+    }
+
+    let full_buf = read_audio_native(audio_path)?;
+    let sr = full_buf.sample_rate;
     let tempo = match bpm {
         Some(b) => Some(TempoMap::constant(b, TimeSig::default())?),
         None => None,
     };
-    let bar_range = match (&tempo, bars_spec) {
-        (Some(_), Some(spec)) => Some(parse_bar_range(spec, 4096)?),
-        (Some(tm), None) => {
-            let secs = (buf.len() as f64) / (buf.sample_rate as f64);
-            let beats = tm.seconds_to_beat(secs);
-            let n_bars = (beats / tm.beats_per_bar()).ceil().max(1.0) as u32;
-            Some(BarRange::full(n_bars))
+
+    let (buf, bar_range) = match (&tempo, bars_spec) {
+        (Some(tm), Some(spec)) => {
+            let br = parse_bar_range(spec, 4096)?;
+            let start_frame = tm.bar_to_frame(br.start_bar, sr) as usize;
+            let raw_end = tm.bar_to_frame(br.end_bar, sr) as usize;
+            if start_frame >= full_buf.len() {
+                bail!(
+                    "--bars {spec} starts at frame {start_frame} ({:.3}s), past end of audio ({} frames / {:.3}s)",
+                    (start_frame as f64) / (sr as f64),
+                    full_buf.len(),
+                    (full_buf.len() as f64) / (sr as f64)
+                );
+            }
+            let end_frame = raw_end.min(full_buf.len());
+            if end_frame <= start_frame {
+                bail!("--bars {spec} produced an empty audio window");
+            }
+            (slice_buffer(&full_buf, start_frame, end_frame)?, Some(br))
         }
         (None, Some(_)) => bail!("--bars requires --bpm when analyzing a standalone audio file"),
-        (None, None) => None,
+        (Some(tm), None) if start_sec.is_none() && duration_sec.is_none() => {
+            let secs = (full_buf.len() as f64) / (sr as f64);
+            let beats = tm.seconds_to_beat(secs);
+            let n_bars = (beats / tm.beats_per_bar()).ceil().max(1.0) as u32;
+            (full_buf, Some(BarRange::full(n_bars)))
+        }
+        (_, None) => {
+            let sliced = if start_sec.is_some() || duration_sec.is_some() {
+                slice_sec_window(
+                    &full_buf,
+                    start_sec.unwrap_or(0.0),
+                    duration_sec,
+                    false,
+                    "analyze",
+                )?
+            } else {
+                full_buf
+            };
+            let br = tempo.as_ref().map(|tm| {
+                let secs = (sliced.len() as f64) / (sr as f64);
+                let beats = tm.seconds_to_beat(secs);
+                let n_bars = (beats / tm.beats_per_bar()).ceil().max(1.0) as u32;
+                BarRange::full(n_bars)
+            });
+            (sliced, br)
+        }
     };
+
     let analysis = analyze_audio(&buf, tempo.as_ref(), bar_range, None, detailed_bars)?;
     Ok(serde_json::to_value(analysis)?)
 }
 
-pub fn run_ref_diff(mix_path: &Path, ref_path: &Path) -> Result<Value> {
-    let mix_buf = read_audio(mix_path, DEFAULT_SAMPLE_RATE)?;
-    let ref_buf = read_audio(ref_path, DEFAULT_SAMPLE_RATE)?;
-    let mix_a = analyze_audio(&mix_buf, None, None, None, false)?;
-    let ref_a = analyze_audio(&ref_buf, None, None, None, false)?;
-    let diff = compare_reference(&mix_a, &ref_a);
+pub struct RefDiffOptions<'a> {
+    pub mix_start: Option<f64>,
+    pub ref_start: Option<f64>,
+    pub seconds: Option<f64>,
+    pub bpm: Option<f64>,
+    pub bars: Option<&'a str>,
+    pub by_bar: bool,
+}
+
+struct PairWindow {
+    a_start: f64,
+    b_start: f64,
+    duration: Option<f64>,
+    tempo_start: Option<(TempoMap, u32)>,
+}
+
+fn resolve_pair_windows(
+    a_start: Option<f64>,
+    b_start: Option<f64>,
+    seconds: Option<f64>,
+    bpm: Option<f64>,
+    bars: Option<&str>,
+    a_flag: &str,
+    b_flag: &str,
+) -> Result<PairWindow> {
+    if bars.is_some() && seconds.is_some() {
+        bail!("Specify either --bars or --seconds, not both");
+    }
+    let a0 = match a_start {
+        Some(v) => validate_nonneg_sec(v, a_flag)?,
+        None => 0.0,
+    };
+    let b0 = match b_start {
+        Some(v) => validate_nonneg_sec(v, b_flag)?,
+        None => 0.0,
+    };
+    let sec_dur = match seconds {
+        Some(v) => Some(validate_pos_sec(v, "--seconds")?),
+        None => None,
+    };
+    let tempo = match bpm {
+        Some(b) => Some(TempoMap::constant(b, TimeSig::default())?),
+        None => None,
+    };
+
+    if let Some(spec) = bars {
+        let tm = tempo
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("--bars requires --bpm"))?;
+        let br = parse_bar_range(spec, 4096)?;
+        let bar_offset_sec = tm.beat_to_seconds((br.start_bar - 1) as f64 * tm.beats_per_bar());
+        let bar_dur_sec =
+            tm.beat_to_seconds((br.end_bar - 1) as f64 * tm.beats_per_bar()) - bar_offset_sec;
+        Ok(PairWindow {
+            a_start: a0 + bar_offset_sec,
+            b_start: b0 + bar_offset_sec,
+            duration: Some(bar_dur_sec),
+            tempo_start: Some((tm.clone(), br.start_bar)),
+        })
+    } else {
+        Ok(PairWindow {
+            a_start: a0,
+            b_start: b0,
+            duration: sec_dur,
+            tempo_start: tempo.map(|tm| (tm, 1)),
+        })
+    }
+}
+
+pub fn run_ref_diff(mix_path: &Path, ref_path: &Path, opts: RefDiffOptions<'_>) -> Result<Value> {
+    if opts.by_bar && opts.bpm.is_none() {
+        bail!("--by-bar requires --bpm");
+    }
+    let window = resolve_pair_windows(
+        opts.mix_start,
+        opts.ref_start,
+        opts.seconds,
+        opts.bpm,
+        opts.bars,
+        "--mix-start",
+        "--ref-start",
+    )?;
+
+    let mix_meta = probe_audio(mix_path)?;
+    let target_sr = mix_meta.sample_rate;
+    let mix_full = read_audio(mix_path, target_sr)?;
+    let ref_full = read_audio(ref_path, target_sr)?;
+
+    let need_slice =
+        opts.mix_start.is_some() || opts.ref_start.is_some() || window.duration.is_some();
+    let mix_buf = if need_slice {
+        slice_sec_window(
+            &mix_full,
+            window.a_start,
+            window.duration,
+            window.duration.is_some(),
+            "mix",
+        )?
+    } else {
+        mix_full
+    };
+    let ref_buf = if need_slice {
+        slice_sec_window(
+            &ref_full,
+            window.b_start,
+            window.duration,
+            window.duration.is_some(),
+            "reference",
+        )?
+    } else {
+        ref_full
+    };
+
+    let diff = if opts.by_bar {
+        let (tm, start_bar) = window.tempo_start.expect("validated --bpm");
+        compare_reference_by_bar(&mix_buf, &ref_buf, &tm, start_bar)?
+    } else {
+        let mix_a = analyze_audio(&mix_buf, None, None, None, false)?;
+        let ref_a = analyze_audio(&ref_buf, None, None, None, false)?;
+        compare_reference(&mix_a, &ref_a)
+    };
     Ok(serde_json::to_value(diff)?)
 }
 
-pub fn run_ab(a_path: &Path, b_path: &Path, dest: &Path) -> Result<AbResult> {
-    AbReference::load(a_path)?.write_pair(b_path, dest)
+pub struct AbOptions<'a> {
+    pub a_start: Option<f64>,
+    pub b_start: Option<f64>,
+    pub seconds: Option<f64>,
+    pub bpm: Option<f64>,
+    pub bars: Option<&'a str>,
+}
+
+pub fn run_ab(a_path: &Path, b_path: &Path, dest: &Path, opts: AbOptions<'_>) -> Result<AbResult> {
+    let has_window = opts.a_start.is_some()
+        || opts.b_start.is_some()
+        || opts.seconds.is_some()
+        || opts.bars.is_some();
+    if !has_window {
+        return AbReference::load(a_path)?.write_pair(b_path, dest);
+    }
+    let window = resolve_pair_windows(
+        opts.a_start,
+        opts.b_start,
+        opts.seconds,
+        opts.bpm,
+        opts.bars,
+        "--a-start",
+        "--b-start",
+    )?;
+    let a_full = read_audio_native(a_path)?;
+    let target_sr = a_full.sample_rate;
+    let b_full = read_audio(b_path, target_sr)?;
+    let a_buf = slice_sec_window(
+        &a_full,
+        window.a_start,
+        window.duration,
+        window.duration.is_some(),
+        "input A",
+    )?;
+    let b_buf = slice_sec_window(
+        &b_full,
+        window.b_start,
+        window.duration,
+        window.duration.is_some(),
+        "input B",
+    )?;
+    AbReference::from_buffer(a_buf)?.write_pair_buffer(b_buf, dest)
 }
 
 pub struct AbReference {
@@ -245,21 +512,30 @@ pub struct AbReference {
 
 impl AbReference {
     pub fn load(a_path: &Path) -> Result<Self> {
-        let audio = read_audio(a_path, DEFAULT_SAMPLE_RATE)?;
+        let audio = read_audio_native(a_path)?;
+        Self::from_buffer(audio)
+    }
+
+    pub fn from_buffer(audio: StereoBuffer) -> Result<Self> {
         let loudness = loudness_integrated(&audio)
             .ok_or_else(|| anyhow::anyhow!("Cannot match silence (input A)"))?;
         Ok(Self { audio, loudness })
     }
 
     pub fn write_pair(&self, b_path: &Path, dest: &Path) -> Result<AbResult> {
+        let b = read_audio(b_path, self.audio.sample_rate)?;
+        self.write_pair_buffer(b, dest)
+    }
+
+    pub fn write_pair_buffer(&self, mut b: StereoBuffer, dest: &Path) -> Result<AbResult> {
         if dest.exists() {
             bail!("A/B output exists: {}", dest.display());
         }
+        let sr = self.audio.sample_rate;
         let mut a = self.audio.clone();
-        let mut b = read_audio(b_path, DEFAULT_SAMPLE_RATE)?;
         if a.len() != b.len() {
             bail!(
-                "A/B requires equal lengths ({} vs {} frames)",
+                "A/B requires equal lengths ({} vs {} frames); pass --seconds or --bars to slice aligned excerpts",
                 a.len(),
                 b.len()
             );
@@ -277,7 +553,7 @@ impl AbReference {
             *s *= gb;
         }
 
-        let pause = (DEFAULT_SAMPLE_RATE / 2) as usize;
+        let pause = (sr / 2) as usize;
         let total = a.len() + pause + b.len();
         let mut left = Vec::with_capacity(total);
         let mut right = Vec::with_capacity(total);
@@ -288,7 +564,7 @@ impl AbReference {
         right.resize(a.len() + pause, 0.0);
         right.extend_from_slice(&b.right);
 
-        let mut both = StereoBuffer::from_vecs(left, right, DEFAULT_SAMPLE_RATE);
+        let mut both = StereoBuffer::from_vecs(left, right, sr);
         let (tp, _) = true_peak_linear(&both);
         let guard = if tp > 0.0 {
             (db_to_amp(-1.0) / tp).min(1.0)
@@ -318,7 +594,7 @@ impl AbReference {
             path: dest.display().to_string(),
             a_lufs: loudness_integrated(&a),
             b_lufs: loudness_integrated(&b),
-            b_start: (a.len() as f64) / (DEFAULT_SAMPLE_RATE as f64) + 0.5,
+            b_start: (a.len() as f64) / (sr as f64) + 0.5,
         })
     }
 }

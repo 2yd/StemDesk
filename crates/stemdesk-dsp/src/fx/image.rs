@@ -49,6 +49,7 @@ pub struct ImageFx {
     sr: f64,
     side_fir: Option<PartitionedConvolver>,
     mid_side_delay: StereoIntDelay,
+    mid_ap: TptSvf,
     lp1: TptSvf,
     lp2: TptSvf,
     hp1: TptSvf,
@@ -77,6 +78,7 @@ impl ImageFx {
             sr: sr as f64,
             side_fir: None,
             mid_side_delay: StereoIntDelay::new(0),
+            mid_ap: TptSvf::new(),
             lp1: TptSvf::new(),
             lp2: TptSvf::new(),
             hp1: TptSvf::new(),
@@ -103,10 +105,13 @@ impl AudioProcessor for ImageFx {
                 self.side_fir = None;
                 self.mid_side_delay = StereoIntDelay::new(0);
                 let q = std::f64::consts::FRAC_1_SQRT_2;
+                self.mid_ap.reset();
                 self.lp1.reset();
                 self.lp2.reset();
                 self.hp1.reset();
                 self.hp2.reset();
+                self.mid_ap
+                    .set_params(SvfMode::Allpass, self.hz, q, 0.0, self.sr);
                 self.lp1.set_params(SvfMode::Lp, self.hz, q, 0.0, self.sr);
                 self.lp2.set_params(SvfMode::Lp, self.hz, q, 0.0, self.sr);
                 self.hp1.set_params(SvfMode::Hp, self.hz, q, 0.0, self.sr);
@@ -127,8 +132,25 @@ impl AudioProcessor for ImageFx {
 
     fn process(&mut self, io: &mut StereoBlockMut<'_>, ctx: &ProcessContext<'_>) {
         let n = ctx.block_len;
-        let low_b = self.ev_low.eval_block(&self.low, ctx, (0.0, 3.0));
-        let high_b = self.ev_high.eval_block(&self.high, ctx, (0.0, 3.0));
+        let param_ctx = if matches!(self.phase, ImagePhase::Linear) {
+            ProcessContext {
+                sample_rate: ctx.sample_rate,
+                musical_start_frame: ctx.musical_start_frame - (LINEAR_FIR_HALF as i64),
+                block_len: n,
+                tempo_map: ctx.tempo_map,
+                sidechain: None,
+            }
+        } else {
+            ProcessContext {
+                sample_rate: ctx.sample_rate,
+                musical_start_frame: ctx.musical_start_frame,
+                block_len: n,
+                tempo_map: ctx.tempo_map,
+                sidechain: None,
+            }
+        };
+        let low_b = self.ev_low.eval_block(&self.low, &param_ctx, (0.0, 3.0));
+        let high_b = self.ev_high.eval_block(&self.high, &param_ctx, (0.0, 3.0));
 
         match self.phase {
             ImagePhase::Linear => {
@@ -160,12 +182,13 @@ impl AudioProcessor for ImageFx {
 
                     let mid = 0.5 * (il + ir);
                     let side = 0.5 * (il - ir);
+                    let mid_ap = self.mid_ap.process(mid);
                     let side_lo = self.lp2.process(self.lp1.process(side));
                     let side_hi = self.hp2.process(self.hp1.process(side));
                     let side_out = side_lo * low_b.at(i) + side_hi * high_b.at(i);
 
-                    let ol = mid + side_out;
-                    let or = mid - side_out;
+                    let ol = mid_ap + side_out;
+                    let or = mid_ap - side_out;
                     io.left[i] = ol;
                     io.right[i] = or;
                     self.stats.record_out(ol, or);

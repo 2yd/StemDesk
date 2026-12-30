@@ -5,9 +5,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::param::{Param, interpolate_segment};
 use crate::spec::{
-    DetectorMode, EqBandSpec, ImagePhase, ModularSpec, NoteBendPoint, NoteBendTimeUnit, PresetRef,
-    RoomMode, SaturateMode, SendTap, SidechainTap, StackFilterSpec, StretchMode, ZoneAdsrSpec,
-    ZoneFilterSpec, ZoneMode, ZonePitchEnvSpec,
+    DetectorMode, DynamicEqBandSpec, EqBandSpec, ImagePhase, MacroBindingSpec, ModularSpec,
+    NoteBendPoint, NoteBendTimeUnit, PresetRef, RoomMode, SaturateMode, SendTap, SidechainTap,
+    StackFilterSpec, StretchMode, ZoneAdsrSpec, ZoneFilterSpec, ZoneMode, ZonePitchEnvSpec,
 };
 use crate::tempo::TempoMap;
 
@@ -302,7 +302,31 @@ impl CanonicalSend {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CanonicalFxBranch {
+    pub id: String,
+    pub gain: Param,
+    pub pan: Param,
+    pub mute: bool,
+    pub phase_invert: bool,
+    pub fx: Vec<CanonicalFx>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CanonicalMidSideChannel {
+    pub gain: Param,
+    pub mute: bool,
+    pub fx: Vec<CanonicalFx>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CanonicalMacro {
+    pub value: Param,
+    pub bindings: Vec<MacroBindingSpec>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
+#[allow(clippy::large_enum_variant)]
 pub enum CanonicalFxKind {
     Hp {
         hz: Param,
@@ -344,6 +368,13 @@ pub enum CanonicalFxKind {
     },
     Eq {
         bands: Vec<EqBandSpec>,
+        oversample: u8,
+    },
+    DynamicEq {
+        bands: Vec<DynamicEqBandSpec>,
+        detector: DetectorMode,
+        lookahead_ms: f64,
+        oversample: u8,
     },
     Sweep {
         hz: Param,
@@ -485,6 +516,22 @@ pub enum CanonicalFxKind {
         width: Param,
         seed: u64,
     },
+    Parallel {
+        dry_db: Option<Param>,
+        branches: Vec<CanonicalFxBranch>,
+    },
+    MultibandSplit {
+        low_hz: f64,
+        high_hz: f64,
+        low: CanonicalFxBranch,
+        mid: CanonicalFxBranch,
+        high: CanonicalFxBranch,
+        wet: Param,
+    },
+    MidSide {
+        mid: CanonicalMidSideChannel,
+        side: CanonicalMidSideChannel,
+    },
     Clap {
         plugin: String,
         plugin_path: Option<PathBuf>,
@@ -511,8 +558,10 @@ pub struct CanonicalTrack {
     pub gain: Param,
     pub pan: Param,
     pub mute: bool,
-    pub output: NodeId,
+    pub output: Option<NodeId>,
     pub sends: BTreeMap<String, CanonicalSend>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub macros: BTreeMap<String, CanonicalMacro>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -522,8 +571,10 @@ pub struct CanonicalBus {
     pub gain: Param,
     pub pan: Param,
     pub mute: bool,
-    pub output: NodeId,
+    pub output: Option<NodeId>,
     pub sends: BTreeMap<String, CanonicalSend>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub macros: BTreeMap<String, CanonicalMacro>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -550,6 +601,8 @@ pub struct CanonicalProject {
     pub tracks: BTreeMap<String, CanonicalTrack>,
     pub buses: BTreeMap<String, CanonicalBus>,
     pub master: CanonicalMaster,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub macros: BTreeMap<String, CanonicalMacro>,
     pub dag: DagTopology,
 }
 

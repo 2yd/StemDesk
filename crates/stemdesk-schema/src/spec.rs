@@ -52,6 +52,27 @@ fn default_max_voices() -> u8 {
 fn default_oversample() -> u8 {
     2
 }
+fn default_one_u8() -> u8 {
+    1
+}
+fn default_dyn_range_neg6() -> Param {
+    Param::Scalar(-6.0)
+}
+fn default_ratio_3() -> Param {
+    Param::Scalar(3.0)
+}
+fn default_knee_6() -> f64 {
+    6.0
+}
+fn default_attack_8() -> Param {
+    Param::Scalar(8.0)
+}
+fn default_release_80() -> Param {
+    Param::Scalar(80.0)
+}
+fn default_detector_rms() -> DetectorMode {
+    DetectorMode::Rms
+}
 fn default_slope_db() -> u8 {
     12
 }
@@ -642,6 +663,10 @@ pub struct ProjectV2 {
     pub patterns: BTreeMap<String, PatternSpec>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub subgraphs: BTreeMap<String, SubgraphSpec>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub fx_chains: BTreeMap<String, FxChainSpec>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub macros: BTreeMap<String, MacroSpec>,
     pub tracks: BTreeMap<String, TrackSpec>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub buses: BTreeMap<String, BusSpec>,
@@ -900,7 +925,7 @@ pub struct TrackSpec {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub patch: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub macros: BTreeMap<String, f64>,
+    pub macros: BTreeMap<String, TrackMacroEntry>,
 
     // Performance inputs
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -926,6 +951,8 @@ pub struct BusSpec {
     pub output: String,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub sends: BTreeMap<String, SendSpec>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub macros: BTreeMap<String, MacroSpec>,
 }
 
 impl Default for BusSpec {
@@ -937,8 +964,147 @@ impl Default for BusSpec {
             mute: false,
             output: default_master_output(),
             sends: BTreeMap::new(),
+            macros: BTreeMap::new(),
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Composable FX Chains, Containers & Native Macros (Phase 2)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(untagged)]
+pub enum ParamTargets {
+    Single(String),
+    Multiple(Vec<String>),
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct FxChainSpec {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub params: BTreeMap<String, ParamTargets>,
+    pub fx: Vec<FxSpec>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct FxBranchSpec {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    #[serde(default = "param_zero")]
+    pub gain: Param,
+    #[serde(default = "param_zero")]
+    pub pan: Param,
+    #[serde(default)]
+    pub mute: bool,
+    #[serde(default)]
+    pub phase_invert: bool,
+    #[serde(default)]
+    pub fx: Vec<FxSpec>,
+}
+
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct MultibandSplitBand {
+    #[serde(default = "param_zero")]
+    pub gain: Param,
+    #[serde(default = "param_zero")]
+    pub pan: Param,
+    #[serde(default)]
+    pub mute: bool,
+    #[serde(default)]
+    pub fx: Vec<FxSpec>,
+}
+
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct MidSideChannelSpec {
+    #[serde(default = "param_zero")]
+    pub gain: Param,
+    #[serde(default)]
+    pub mute: bool,
+    #[serde(default)]
+    pub fx: Vec<FxSpec>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum MacroCurve {
+    #[default]
+    Linear,
+    Exp,
+    Log,
+    SCurve,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct MacroBindingSpec {
+    pub target: String,
+    pub min: f64,
+    pub max: f64,
+    #[serde(default)]
+    pub curve: MacroCurve,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tension: Option<f64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct MacroSpec {
+    #[serde(default = "param_zero")]
+    pub value: Param,
+    pub bindings: Vec<MacroBindingSpec>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(untagged)]
+pub enum TrackMacroEntry {
+    /// Legacy Surge XT `.fxp` scalar override (valid ONLY when `track.patch.is_some()`)
+    SurgeScalar(f64),
+    /// Native StemDesk macro (valid on ANY Format 2 track)
+    Native(MacroSpec),
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum DynamicEqBandMode {
+    #[default]
+    Bell,
+    LowShelf,
+    HighShelf,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DynamicEqBandSpec {
+    #[serde(default)]
+    pub mode: DynamicEqBandMode,
+    pub hz: Param,
+    #[serde(default = "param_one")]
+    pub q: Param,
+    #[serde(default = "param_zero")]
+    pub gain_db: Param,
+    #[serde(default = "default_threshold_neg18")]
+    pub threshold_db: Param,
+    #[serde(default = "default_dyn_range_neg6")]
+    pub range_db: Param,
+    #[serde(default = "default_ratio_3")]
+    pub ratio: Param,
+    #[serde(default = "default_knee_6")]
+    pub knee_db: f64,
+    #[serde(default = "default_attack_8")]
+    pub attack_ms: Param,
+    #[serde(default = "default_release_80")]
+    pub release_ms: Param,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sc_hz: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sc_q: Option<f64>,
+    #[serde(default)]
+    pub bypass: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -1563,6 +1729,7 @@ pub struct ClapFxSpec {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+#[allow(clippy::large_enum_variant)]
 pub enum FxSpec {
     Hp {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1668,6 +1835,27 @@ pub enum FxSpec {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         id: Option<String>,
         bands: Vec<EqBandSpec>,
+        #[serde(default = "default_one_u8")]
+        oversample: u8,
+        #[serde(default)]
+        wet: Option<Param>,
+        #[serde(default)]
+        bypass: bool,
+    },
+    DynamicEq {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        bands: Vec<DynamicEqBandSpec>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        key: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sidechain: Option<SidechainSpec>,
+        #[serde(default = "default_detector_rms")]
+        detector: DetectorMode,
+        #[serde(default)]
+        lookahead_ms: f64,
+        #[serde(default = "default_one_u8")]
+        oversample: u8,
         #[serde(default)]
         wet: Option<Param>,
         #[serde(default)]
@@ -2028,6 +2216,58 @@ pub enum FxSpec {
         width: Param,
         #[serde(default = "default_room_seed")]
         seed: u64,
+        #[serde(default)]
+        wet: Option<Param>,
+        #[serde(default)]
+        bypass: bool,
+    },
+    FxChain {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        name: String,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        params: BTreeMap<String, serde_json::Value>,
+        #[serde(default)]
+        wet: Option<Param>,
+        #[serde(default)]
+        bypass: bool,
+    },
+    Parallel {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        dry_db: Option<Param>,
+        branches: Vec<FxBranchSpec>,
+        #[serde(default)]
+        wet: Option<Param>,
+        #[serde(default)]
+        bypass: bool,
+    },
+    MultibandSplit {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        #[serde(default = "default_mb_low")]
+        low_hz: f64,
+        #[serde(default = "default_mb_high")]
+        high_hz: f64,
+        #[serde(default)]
+        low: MultibandSplitBand,
+        #[serde(default)]
+        mid: MultibandSplitBand,
+        #[serde(default)]
+        high: MultibandSplitBand,
+        #[serde(default)]
+        wet: Option<Param>,
+        #[serde(default)]
+        bypass: bool,
+    },
+    MidSide {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        #[serde(default)]
+        mid: MidSideChannelSpec,
+        #[serde(default)]
+        side: MidSideChannelSpec,
         #[serde(default)]
         wet: Option<Param>,
         #[serde(default)]

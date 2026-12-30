@@ -24,8 +24,11 @@ use stemdesk_schema::{
     RenderOptions, parse_bar_range,
 };
 
-use crate::history::{list_snapshots, load_revision, save_snapshot, unified_diff_docs};
-use crate::mutate::{run_edit, run_patch, run_set, transact};
+use crate::history::{
+    latest_undo_snapshot, list_snapshots, load_revision, lock_project, save_snapshot,
+    unified_diff_docs,
+};
+use crate::mutate::{revision, run_edit, run_patch, run_set, transact};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -161,30 +164,53 @@ enum Command {
     Report {
         file: PathBuf,
         /// Only changes from another take directory or report.json
-        #[arg(long, conflicts_with = "timing")]
+        #[arg(
+            long,
+            conflicts_with_all = ["timing", "masking", "peaks", "bars", "tracks_summary"]
+        )]
         compare: Option<PathBuf>,
         /// Return just stage timings, range and cache counters
-        #[arg(long, conflicts_with = "track")]
+        #[arg(
+            long,
+            conflicts_with_all = ["track", "masking", "peaks", "bars", "tracks_summary"]
+        )]
         timing: bool,
+        /// Return frequency masking clashes (with cross-stem phase correlation)
+        #[arg(
+            long,
+            conflicts_with_all = ["track", "peaks", "bars", "tracks_summary"]
+        )]
+        masking: bool,
+        /// Return true-peak location, top contributors, and per-channel peak summary
+        #[arg(long, conflicts_with_all = ["fx", "bars", "tracks_summary"])]
+        peaks: bool,
+        /// Return per-bar loudness, RMS, peak, correlation and crest metrics
+        #[arg(long, conflicts_with_all = ["fx", "tracks_summary"])]
+        bars: bool,
+        /// Return a compact vitals table for master, tracks, and buses
+        #[arg(long, conflicts_with = "track")]
+        tracks_summary: bool,
         #[arg(long, alias = "bus")]
         track: Option<String>,
         #[arg(long, requires = "track")]
         fx: Option<String>,
     },
 
-    /// Apply a JSON object of dot-path assignments in one validated transaction
+    /// Apply dot-path assignments and/or deletions in one validated transaction
     Edit {
         file: PathBuf,
-        #[arg(
-            long,
-            conflicts_with = "ops_file",
-            required_unless_present = "ops_file"
-        )]
+        #[arg(long, conflicts_with = "ops_file")]
         ops: Option<String>,
         /// Read a JSON object from a file or "-" for stdin
         #[arg(long = "file")]
         ops_file: Option<PathBuf>,
-        /// Require the exact revision from get
+        /// Delete a dot-path key or array/FX entry (repeatable)
+        #[arg(long = "delete")]
+        deletes: Vec<String>,
+        /// Validate and show unified diff without writing or snapshotting
+        #[arg(long)]
+        dry_run: bool,
+        /// Require the exact revision from get/check
         #[arg(long)]
         if_rev: Option<String>,
     },
@@ -292,20 +318,55 @@ enum Command {
     /// Analyze loudness, true peak, 7-band spectrum, stereo width, and warnings
     Analyze {
         file: PathBuf,
+        /// Tempo in BPM for bar/beat peak location and per-bar metrics
         #[arg(long)]
         bpm: Option<f64>,
-        /// One-based bars, e.g. 3..5 selects bars 3 and 4
-        #[arg(long)]
+        /// Slice and analyze one-based bars, e.g. 3..5 selects bars 3 and 4 (requires --bpm)
+        #[arg(long, conflicts_with_all = ["start_sec", "duration_sec"])]
         bars: Option<String>,
+        /// Start offset in seconds for excerpt analysis
+        #[arg(long)]
+        start_sec: Option<f64>,
+        /// Excerpt duration in seconds
+        #[arg(long, alias = "seconds")]
+        duration_sec: Option<f64>,
+        /// Include per-bar loudness, peak, correlation, and crest breakdown (requires --bpm)
         #[arg(long)]
         detailed_bars: bool,
+        /// Include 7-band spectral profile (bands) in stdout output
         #[arg(long)]
         full: bool,
     },
 
     /// Compare a mix against a loudness-matched reference track
     #[command(name = "ref-diff")]
-    RefDiff { mix: PathBuf, reference: PathBuf },
+    RefDiff {
+        mix: PathBuf,
+        reference: PathBuf,
+        /// Start offset in seconds for the mix excerpt
+        #[arg(long)]
+        mix_start: Option<f64>,
+        /// Start offset in seconds for the reference excerpt
+        #[arg(long)]
+        ref_start: Option<f64>,
+        /// Excerpt duration in seconds (aligned from --mix-start / --ref-start)
+        #[arg(
+            long,
+            alias = "duration",
+            alias = "duration-sec",
+            conflicts_with = "bars"
+        )]
+        seconds: Option<f64>,
+        /// Tempo in BPM (required for --bars or --by-bar)
+        #[arg(long)]
+        bpm: Option<f64>,
+        /// One-based bars, e.g. 1..5 (requires --bpm; combines with --mix-start / --ref-start)
+        #[arg(long)]
+        bars: Option<String>,
+        /// Include per-bar loudness-matched comparison windows (requires --bpm)
+        #[arg(long)]
+        by_bar: bool,
+    },
 
     /// Loudness-matched A/B render with a 0.5 second pause
     Ab {
@@ -313,6 +374,26 @@ enum Command {
         b: PathBuf,
         #[arg(short, long)]
         out: PathBuf,
+        /// Start offset in seconds for input A
+        #[arg(long, alias = "ref-start")]
+        a_start: Option<f64>,
+        /// Start offset in seconds for input B
+        #[arg(long, alias = "mix-start")]
+        b_start: Option<f64>,
+        /// Excerpt duration in seconds (slices both inputs to equal length)
+        #[arg(
+            long,
+            alias = "duration",
+            alias = "duration-sec",
+            conflicts_with = "bars"
+        )]
+        seconds: Option<f64>,
+        /// Tempo in BPM (required for --bars)
+        #[arg(long)]
+        bpm: Option<f64>,
+        /// One-based bars, e.g. 1..5 (requires --bpm)
+        #[arg(long)]
+        bars: Option<String>,
     },
 
     /// Bounce selected or all track sources to portable F32 WAVs + frozen.json
@@ -371,6 +452,14 @@ enum Command {
         if_rev: Option<String>,
     },
 
+    /// Shorthand to restore the most recent automatic pre-mutation backup
+    Undo {
+        file: PathBuf,
+        /// Require the exact revision from get/check
+        #[arg(long)]
+        if_rev: Option<String>,
+    },
+
     /// Discover and inspect cross-platform CLAP plugins
     Plugin(PluginArgs),
 
@@ -418,9 +507,11 @@ fn select_range(
         Some(parse_bar_range(b_spec, ir.total_bars)?)
     } else if let Some(sec_name) = section {
         let sec = ir.find_section(sec_name).ok_or_else(|| {
-            anyhow::anyhow!(
-                "Unknown section {sec_name:?}; available: {:?}",
-                ir.sections.iter().map(|s| &s.name).collect::<Vec<_>>()
+            let available: Vec<&str> = ir.sections.iter().map(|s| s.name.as_str()).collect();
+            diagnostic::failure(
+                "UNKNOWN_SECTION",
+                json!({"section": sec_name, "available": available}),
+                format!("Unknown section {sec_name:?}; available: {available:?}"),
             )
         })?;
         Some(BarRange {
@@ -503,6 +594,10 @@ fn dispatch(cli: Cli) -> Result<Value> {
             track,
             fx,
             timing,
+            masking,
+            peaks,
+            bars,
+            tracks_summary,
             compare,
         } => {
             if let Some(base) = compare {
@@ -513,21 +608,43 @@ fn dispatch(cli: Cli) -> Result<Value> {
                     fx.as_deref(),
                 )
             } else {
-                query::report(&file, track.as_deref(), fx.as_deref(), timing)
+                let view = if timing {
+                    query::ReportView::Timing
+                } else if masking {
+                    query::ReportView::Masking
+                } else if peaks {
+                    query::ReportView::Peaks
+                } else if bars {
+                    query::ReportView::Bars
+                } else if tracks_summary {
+                    query::ReportView::TracksSummary
+                } else {
+                    query::ReportView::Default
+                };
+                query::report(&file, track.as_deref(), fx.as_deref(), view)
             }
         }
         Command::Edit {
             file,
             ops,
             ops_file,
+            deletes,
+            dry_run,
             if_rev,
         } => {
             let text = match (ops, ops_file) {
-                (Some(s), None) => s,
-                (None, Some(p)) => read_ops(&p)?,
-                _ => bail!("Specify --ops or --file"),
+                (Some(s), None) => Some(s),
+                (None, Some(p)) => Some(read_ops(&p)?),
+                (None, None) if !deletes.is_empty() => None,
+                _ => bail!("Specify --ops, --file, or --delete"),
             };
-            run_edit(&fs::canonicalize(file)?, &text, if_rev.as_deref())
+            run_edit(
+                &fs::canonicalize(file)?,
+                text.as_deref(),
+                &deletes,
+                if_rev.as_deref(),
+                dry_run,
+            )
         }
         Command::Schema { out, kind } => {
             let val = query::schema(kind.as_deref())?;
@@ -567,6 +684,8 @@ fn dispatch(cli: Cli) -> Result<Value> {
         }),
         Command::Check { file } => {
             let path = fs::canonicalize(&file).unwrap_or(file);
+            let raw = fs::read_to_string(&path)?;
+            let rev = revision(&raw);
             let (doc, ir) = compile_and_validate(&path)?;
             let tracks: Vec<String> = ir.tracks.keys().cloned().collect();
             let buses: Vec<String> = ir.buses.keys().cloned().collect();
@@ -581,8 +700,83 @@ fn dispatch(cli: Cli) -> Result<Value> {
                     })
                 })
                 .collect();
-            Ok(json!({
+
+            let mut track_details = serde_json::Map::new();
+            for (id, t) in &ir.tracks {
+                let source = match &t.source {
+                    stemdesk_schema::CanonicalSource::AudioClips { .. } => "audio_clips",
+                    stemdesk_schema::CanonicalSource::Stack { .. } => "stack",
+                    stemdesk_schema::CanonicalSource::Sampler { .. } => "sampler",
+                    stemdesk_schema::CanonicalSource::Modular { .. } => "modular",
+                    stemdesk_schema::CanonicalSource::DrumRack { .. } => "drum_rack",
+                    stemdesk_schema::CanonicalSource::Clap { .. } => "clap",
+                };
+                let mut info = json!({
+                    "source": source,
+                    "output": t.output.as_ref().map_or("none", |n| n.display_name()),
+                });
+                if t.mute {
+                    info["mute"] = json!(true);
+                }
+                if !t.sends.is_empty() {
+                    let sends: Vec<&str> = t.sends.keys().map(String::as_str).collect();
+                    info["sends"] = json!(sends);
+                }
+                if !t.fx.is_empty() {
+                    let fx: Vec<&str> = t.fx.iter().map(|f| f.id.as_str()).collect();
+                    info["fx"] = json!(fx);
+                }
+                if !t.macros.is_empty() {
+                    let macros: Vec<&str> = t.macros.keys().map(String::as_str).collect();
+                    info["macros"] = json!(macros);
+                }
+                track_details.insert(id.clone(), info);
+            }
+
+            let mut bus_details = serde_json::Map::new();
+            for (id, b) in &ir.buses {
+                let mut info = json!({
+                    "output": b.output.as_ref().map_or("none", |n| n.display_name()),
+                });
+                if b.mute {
+                    info["mute"] = json!(true);
+                }
+                if !b.sends.is_empty() {
+                    let sends: Vec<&str> = b.sends.keys().map(String::as_str).collect();
+                    info["sends"] = json!(sends);
+                }
+                if !b.fx.is_empty() {
+                    let fx: Vec<&str> = b.fx.iter().map(|f| f.id.as_str()).collect();
+                    info["fx"] = json!(fx);
+                }
+                if !b.macros.is_empty() {
+                    let macros: Vec<&str> = b.macros.keys().map(String::as_str).collect();
+                    info["macros"] = json!(macros);
+                }
+                bus_details.insert(id.clone(), info);
+            }
+
+            let master_fx: Vec<&str> = ir.master.fx.iter().map(|f| f.id.as_str()).collect();
+            let (patterns, subgraphs, fx_chains, macros): (
+                Vec<String>,
+                Vec<String>,
+                Vec<String>,
+                Vec<String>,
+            ) = match &doc {
+                stemdesk_schema::ProjectDocument::V2(p) => (
+                    p.patterns.keys().cloned().collect(),
+                    p.subgraphs.keys().cloned().collect(),
+                    p.fx_chains.keys().cloned().collect(),
+                    p.macros.keys().cloned().collect(),
+                ),
+                stemdesk_schema::ProjectDocument::V1(_) => {
+                    (Vec::new(), Vec::new(), Vec::new(), Vec::new())
+                }
+            };
+
+            let mut out = json!({
                 "format": doc.format_version(),
+                "rev": rev,
                 "tracks": tracks,
                 "buses": buses,
                 "sections": sections,
@@ -591,7 +785,27 @@ fn dispatch(cli: Cli) -> Result<Value> {
                 "bar_frames": ir.bar_frames,
                 "bpm": ir.tempo_map.initial_bpm(),
                 "sample_rate": ir.sample_rate,
-            }))
+                "track_details": track_details,
+            });
+            if !bus_details.is_empty() {
+                out["bus_details"] = Value::Object(bus_details);
+            }
+            if !master_fx.is_empty() {
+                out["master_fx"] = json!(master_fx);
+            }
+            if !patterns.is_empty() {
+                out["patterns"] = json!(patterns);
+            }
+            if !subgraphs.is_empty() {
+                out["subgraphs"] = json!(subgraphs);
+            }
+            if !fx_chains.is_empty() {
+                out["fx_chains"] = json!(fx_chains);
+            }
+            if !macros.is_empty() {
+                out["macros"] = json!(macros);
+            }
+            Ok(out)
         }
 
         Command::Show {
@@ -727,19 +941,68 @@ fn dispatch(cli: Cli) -> Result<Value> {
             file,
             bpm,
             bars,
+            start_sec,
+            duration_sec,
             detailed_bars,
             full,
         } => {
-            let mut data = audio_cmd::run_analyze(&file, bpm, bars.as_deref(), detailed_bars)?;
+            let mut data = audio_cmd::run_analyze(
+                &file,
+                bpm,
+                bars.as_deref(),
+                start_sec,
+                duration_sec,
+                detailed_bars,
+            )?;
             if !full {
                 data.as_object_mut().unwrap().remove("bands");
             }
             Ok(data)
         }
 
-        Command::RefDiff { mix, reference } => audio_cmd::run_ref_diff(&mix, &reference),
+        Command::RefDiff {
+            mix,
+            reference,
+            mix_start,
+            ref_start,
+            seconds,
+            bpm,
+            bars,
+            by_bar,
+        } => audio_cmd::run_ref_diff(
+            &mix,
+            &reference,
+            audio_cmd::RefDiffOptions {
+                mix_start,
+                ref_start,
+                seconds,
+                bpm,
+                bars: bars.as_deref(),
+                by_bar,
+            },
+        ),
 
-        Command::Ab { a, b, out } => Ok(serde_json::to_value(audio_cmd::run_ab(&a, &b, &out)?)?),
+        Command::Ab {
+            a,
+            b,
+            out,
+            a_start,
+            b_start,
+            seconds,
+            bpm,
+            bars,
+        } => Ok(serde_json::to_value(audio_cmd::run_ab(
+            &a,
+            &b,
+            &out,
+            audio_cmd::AbOptions {
+                a_start,
+                b_start,
+                seconds,
+                bpm,
+                bars: bars.as_deref(),
+            },
+        )?)?),
 
         Command::Freeze {
             file,
@@ -783,6 +1046,7 @@ fn dispatch(cli: Cli) -> Result<Value> {
 
         Command::Save { file, tag } => {
             let path = fs::canonicalize(&file).unwrap_or(file);
+            let _lock = lock_project(&path)?;
             let text = fs::read_to_string(&path)?;
             stemdesk_schema::parse_project(&text)?;
             let rev = save_snapshot(&path, &text, &tag)?;
@@ -818,6 +1082,14 @@ fn dispatch(cli: Cli) -> Result<Value> {
             let path = fs::canonicalize(file)?;
             transact(&path, if_rev.as_deref(), "before_restore", |_| {
                 let (resolved, target) = load_revision(&path, &revision)?;
+                Ok((target, json!({"restored":resolved})))
+            })
+        }
+
+        Command::Undo { file, if_rev } => {
+            let path = fs::canonicalize(file)?;
+            transact(&path, if_rev.as_deref(), "before_restore", |_| {
+                let (resolved, target) = latest_undo_snapshot(&path)?;
                 Ok((target, json!({"restored":resolved})))
             })
         }

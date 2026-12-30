@@ -234,9 +234,9 @@ impl AudioProcessor for MultibandDriveFx {
                 let k = drvs[b].max(1e-5);
                 let inv_k = 1.0 / k;
                 let sl =
-                    self.os_l[b].process_sample(bands_l[b], |s| waveshape(s * k, mode)) * inv_k;
+                    self.os_l[b].process_sample(bands_l[b], |s| waveshape(s * k, mode) * inv_k);
                 let sr =
-                    self.os_r[b].process_sample(bands_r[b], |s| waveshape(s * k, mode)) * inv_k;
+                    self.os_r[b].process_sample(bands_r[b], |s| waveshape(s * k, mode) * inv_k);
                 ol += gains[b] * sl;
                 or += gains[b] * sr;
             }
@@ -440,6 +440,16 @@ fn soft_knee_clip(x: f64, ceil: f64, knee_ratio: f64) -> f64 {
     }
 }
 
+/// Asymmetric soft-knee clipper with `f(0) = 0`, unity small-signal slope, and strict output
+/// bounds `[-ceil, +ceil]` (zero DC step on silence and ceiling automation).
+#[inline]
+fn soft_knee_clip_asym(x: f64, ceil: f64, knee_ratio: f64, asym: f64) -> f64 {
+    let bias = asym * ceil;
+    let dc_offset = soft_knee_clip(bias, ceil, knee_ratio);
+    let y = soft_knee_clip(x + bias, ceil, knee_ratio) - dc_offset;
+    y.clamp(-ceil, ceil)
+}
+
 impl AudioProcessor for ClipperFx {
     fn reset(&mut self, sample_rate: u32, max_block_size: usize) {
         self.sr = sample_rate as f64;
@@ -479,12 +489,12 @@ impl AudioProcessor for ClipperFx {
             let ir = io.right[i];
             self.stats.record_in(il, ir);
 
-            let mut ol = self.os_l.process_sample(il, |s| {
-                soft_knee_clip(s * drv + asym * ceil, ceil, knee_ratio) - asym * ceil * 0.5
-            });
-            let mut or = self.os_r.process_sample(ir, |s| {
-                soft_knee_clip(s * drv + asym * ceil, ceil, knee_ratio) - asym * ceil * 0.5
-            });
+            let mut ol = self
+                .os_l
+                .process_sample(il, |s| soft_knee_clip_asym(s * drv, ceil, knee_ratio, asym));
+            let mut or = self
+                .os_r
+                .process_sample(ir, |s| soft_knee_clip_asym(s * drv, ceil, knee_ratio, asym));
             if do_dc {
                 ol = self.dc_l.process(ol);
                 or = self.dc_r.process(or);
@@ -493,6 +503,9 @@ impl AudioProcessor for ClipperFx {
                 ol = self.lp_l.process(ol);
                 or = self.lp_r.process(or);
             }
+            // Post-downsample 1x safety ceiling clamp eliminates oversampler Gibbs overshoot
+            ol = ol.clamp(-ceil, ceil);
+            or = or.clamp(-ceil, ceil);
             io.left[i] = ol;
             io.right[i] = or;
             self.stats.record_out(ol, or);

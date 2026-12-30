@@ -13,7 +13,8 @@ use stemdesk_schema::{
 };
 
 use crate::dsp_core::{
-    DcBlocker, FractionalDelayLine, Lr4Crossover3, Oversampler, StereoIntDelay, TptSvf, waveshape,
+    DcBlocker, FractionalDelayLine, Lr4Crossover3, Oversampler, StereoIntDelay, TptSvf,
+    flush_denormal, waveshape,
 };
 use crate::param::ParamEvaluator;
 
@@ -51,6 +52,7 @@ pub enum CompiledInput {
         param: Param,
         bounds: (f64, f64),
         eval: ParamEvaluator,
+        in_lat: usize,
     },
 }
 
@@ -76,7 +78,14 @@ impl CompiledInput {
                 param: p.clone(),
                 bounds,
                 eval: ParamEvaluator::new(max_block_size),
+                in_lat: target_in_lat,
             },
+        }
+    }
+
+    pub fn reset(&mut self) {
+        if let Self::Node { delay, .. } = self {
+            delay.reset();
         }
     }
 
@@ -109,8 +118,16 @@ impl CompiledInput {
                 param,
                 bounds,
                 eval,
+                in_lat,
             } => {
-                let blk = eval.eval_block(param, ctx, *bounds);
+                let p_ctx = ProcessContext {
+                    sample_rate: ctx.sample_rate,
+                    musical_start_frame: ctx.musical_start_frame - (*in_lat as i64),
+                    block_len: n,
+                    tempo_map: ctx.tempo_map,
+                    sidechain: None,
+                };
+                let blk = eval.eval_block(param, &p_ctx, *bounds);
                 for (i, slot) in out.iter_mut().enumerate().take(n) {
                     *slot = blk.at(i);
                 }
@@ -152,8 +169,16 @@ impl CompiledInput {
                 param,
                 bounds,
                 eval,
+                in_lat,
             } => {
-                let blk = eval.eval_block(param, ctx, *bounds);
+                let p_ctx = ProcessContext {
+                    sample_rate: ctx.sample_rate,
+                    musical_start_frame: ctx.musical_start_frame - (*in_lat as i64),
+                    block_len: n,
+                    tempo_map: ctx.tempo_map,
+                    sidechain: None,
+                };
+                let blk = eval.eval_block(param, &p_ctx, *bounds);
                 for i in 0..n {
                     let v = blk.at(i);
                     out_l[i] = v;
@@ -213,6 +238,16 @@ impl StftFormantChannel {
             r2c,
             c2r,
         }
+    }
+
+    pub fn reset(&mut self) {
+        self.in_ring.fill(0.0);
+        self.in_pos = 0;
+        self.hop_fill = 0;
+        self.ola.fill(0.0);
+        self.ola_norm.fill(0.0);
+        self.out_queue.fill(0.0);
+        self.out_read = 0;
     }
 
     #[inline]
@@ -300,11 +335,30 @@ fn poly_blep(t: f64, dt: f64) -> f64 {
     }
 }
 
+/// 2-point cubic PolyBLAMP residual for a unit `+1` slope corner at `t = 0` (`t in [0, 1)`).
+#[inline]
+fn poly_blamp(t: f64, dt: f64) -> f64 {
+    if dt <= 0.0 {
+        return 0.0;
+    }
+    if t < dt {
+        let u = 1.0 - t / dt;
+        (dt / 6.0) * u * u * u
+    } else if t > 1.0 - dt {
+        let u = 1.0 - (1.0 - t) / dt;
+        (dt / 6.0) * u * u * u
+    } else {
+        0.0
+    }
+}
+
 #[inline]
 pub fn node_self_latency(spec: &ModularNodeSpec) -> usize {
     match spec {
-        ModularNodeSpec::FmOsc { oversample, .. }
-        | ModularNodeSpec::SplitDrive { oversample, .. }
+        ModularNodeSpec::FmOsc { oversample, .. } => {
+            Oversampler::new(*oversample).synth_latency_samples()
+        }
+        ModularNodeSpec::SplitDrive { oversample, .. }
         | ModularNodeSpec::Saturate { oversample, .. } => {
             Oversampler::new(*oversample).latency_samples()
         }
@@ -318,7 +372,10 @@ pub fn node_self_latency(spec: &ModularNodeSpec) -> usize {
 }
 
 pub struct VoiceStateInfo<'a> {
-    pub freq_hz: f64,
+    pub target_freq_hz: f64,
+    pub glide_start_log_hz: f64,
+    pub glide_target_log_hz: f64,
+    pub glide_coeff: f64,
     pub key: u8,
     pub gate: bool,
     pub note_age_samples: u64,
@@ -345,9 +402,9 @@ pub enum ModularNodeRuntime {
         phases: Vec<f64>,
         detune_factors: Vec<f64>,
         pans: Vec<f64>,
+        seed: u64,
         rng: ChaCha8Rng,
         pink_b: [f64; 7],
-        tri_int: f64,
     },
     FmOsc {
         freq: CompiledInput,
@@ -355,7 +412,10 @@ pub enum ModularNodeRuntime {
         ratio: CompiledInput,
         warp: CompiledInput,
         drive: f64,
+        init_phase: f64,
+        init_mod_phase: f64,
         phase: f64,
+        mod_phase: f64,
         oversample: u8,
         os: Oversampler,
     },
@@ -367,6 +427,7 @@ pub enum ModularNodeRuntime {
         curve: f64,
         stage: u8,
         level: f64,
+        att_start_level: f64,
         rel_start_level: f64,
         stage_pos: f64,
     },
@@ -417,6 +478,10 @@ pub enum ModularNodeRuntime {
         svf_r: Vec<TptSvf>,
         stft_l: Option<StftFormantChannel>,
         stft_r: Option<StftFormantChannel>,
+        b_hz: Vec<Vec<f64>>,
+        b_w: Vec<Vec<f64>>,
+        b_db: Vec<Vec<f64>>,
+        frame_bands: Vec<(f64, f64, f64)>,
     },
     Comb {
         input: usize,
@@ -452,6 +517,8 @@ pub enum ModularNodeRuntime {
         os_r: [Oversampler; 3],
         dc_l: DcBlocker,
         dc_r: DcBlocker,
+        d_vals: [Vec<f64>; 3],
+        g_vals: [Vec<f64>; 3],
     },
     Saturate {
         input: usize,
@@ -479,6 +546,10 @@ pub enum ModularNodeRuntime {
         in_delay: StereoIntDelay,
         freq: CompiledInput,
         modes: Vec<ModalModeSpec>,
+        mode_rads: Vec<f64>,
+        mode_gains: Vec<f64>,
+        mode_pan_l: Vec<f64>,
+        mode_pan_r: Vec<f64>,
         y1: Vec<f64>,
         y2: Vec<f64>,
         x1: f64,
@@ -574,9 +645,9 @@ impl ModularNodeRuntime {
                     phases,
                     detune_factors,
                     pans,
+                    seed: *seed,
                     rng,
                     pink_b: [0.0; 7],
-                    tri_int: 0.0,
                 }
             }
             ModularNodeSpec::FmOsc {
@@ -587,16 +658,27 @@ impl ModularNodeRuntime {
                 drive,
                 phase,
                 oversample,
-            } => Self::FmOsc {
-                freq: mk_in(freq, (1.0, 0.49 * sr_f)),
-                index: mk_in(index, (0.0, 64.0)),
-                ratio: mk_in(ratio, (0.01, 32.0)),
-                warp: mk_in(warp, (-16.0, 16.0)),
-                drive: *drive,
-                phase: *phase,
-                oversample: *oversample,
-                os: Oversampler::new(*oversample),
-            },
+            } => {
+                let init_phase = phase.rem_euclid(1.0);
+                let init_mod_phase = if let SignalOrParam::Param(Param::Scalar(r)) = ratio {
+                    (init_phase * *r).rem_euclid(1.0)
+                } else {
+                    0.0
+                };
+                Self::FmOsc {
+                    freq: mk_in(freq, (1.0, 0.49 * sr_f)),
+                    index: mk_in(index, (0.0, 64.0)),
+                    ratio: mk_in(ratio, (0.01, 32.0)),
+                    warp: mk_in(warp, (-16.0, 16.0)),
+                    drive: *drive,
+                    init_phase,
+                    init_mod_phase,
+                    phase: init_phase,
+                    mod_phase: init_mod_phase,
+                    oversample: *oversample,
+                    os: Oversampler::new(*oversample),
+                }
+            }
             ModularNodeSpec::Adsr {
                 attack_ms,
                 decay_ms,
@@ -611,6 +693,7 @@ impl ModularNodeRuntime {
                 curve: *curve,
                 stage: 0,
                 level: 0.0,
+                att_start_level: 0.0,
                 rel_start_level: 0.0,
                 stage_pos: 0.0,
             },
@@ -733,6 +816,10 @@ impl ModularNodeRuntime {
                     svf_r: vec![TptSvf::new(); nb],
                     stft_l,
                     stft_r,
+                    b_hz: vec![vec![0.0; mbs]; nb],
+                    b_w: vec![vec![0.0; mbs]; nb],
+                    b_db: vec![vec![0.0; mbs]; nb],
+                    frame_bands: Vec::with_capacity(nb),
                 }
             }
             ModularNodeSpec::Comb {
@@ -845,6 +932,8 @@ impl ModularNodeRuntime {
                     ],
                     dc_l: DcBlocker::new(5.0, sr_f),
                     dc_r: DcBlocker::new(5.0, sr_f),
+                    d_vals: [vec![0.0; mbs], vec![0.0; mbs], vec![0.0; mbs]],
+                    g_vals: [vec![0.0; mbs], vec![0.0; mbs], vec![0.0; mbs]],
                 }
             }
             ModularNodeSpec::Saturate {
@@ -893,11 +982,31 @@ impl ModularNodeRuntime {
             ModularNodeSpec::ModalBank { input, freq, modes } => {
                 let (idx, d) = mk_delay(input);
                 let nm = modes.len();
+                let inv_sr = 1.0 / sr_f;
+                let mut mode_rads = Vec::with_capacity(nm);
+                let mut mode_gains = Vec::with_capacity(nm);
+                let mut mode_pan_l = Vec::with_capacity(nm);
+                let mut mode_pan_r = Vec::with_capacity(nm);
+                for md in modes {
+                    let tau_s = (md.decay_ms * 0.001).max(0.002);
+                    let rad = (-6.907_755_278_982_137 * inv_sr / tau_s)
+                        .exp()
+                        .clamp(0.5, 0.99995);
+                    let p = md.pan.clamp(-1.0_f64, 1.0_f64);
+                    mode_rads.push(rad);
+                    mode_gains.push((1.0 - rad) * md.gain);
+                    mode_pan_l.push((1.0_f64 - p).max(0.0).sqrt());
+                    mode_pan_r.push((1.0_f64 + p).max(0.0).sqrt());
+                }
                 Self::ModalBank {
                     input: idx,
                     in_delay: d,
                     freq: mk_in(freq, (20.0, 12_000.0)),
                     modes: modes.clone(),
+                    mode_rads,
+                    mode_gains,
+                    mode_pan_l,
+                    mode_pan_r,
                     y1: vec![0.0; nm],
                     y2: vec![0.0; nm],
                     x1: 0.0,
@@ -924,23 +1033,273 @@ impl ModularNodeRuntime {
         }
     }
 
+    /// Resets all stateful DSP memory in-place so pooled polyphonic voices can be reused
+    /// with zero heap allocation or FFT planner reconstruction on the audio path.
+    pub fn reset_state(&mut self) {
+        match self {
+            Self::Pitch { mod_in, .. } => {
+                if let Some((_, d)) = mod_in {
+                    d.reset();
+                }
+            }
+            Self::Osc {
+                freq,
+                pulse_width,
+                sync_in,
+                sync_prev,
+                init_phases,
+                phases,
+                seed,
+                rng,
+                pink_b,
+                ..
+            } => {
+                freq.reset();
+                pulse_width.reset();
+                if let Some((_, d)) = sync_in {
+                    d.reset();
+                }
+                *sync_prev = 0.0;
+                phases.copy_from_slice(init_phases);
+                *rng = ChaCha8Rng::seed_from_u64(*seed);
+                pink_b.fill(0.0);
+            }
+            Self::FmOsc {
+                freq,
+                index,
+                ratio,
+                warp,
+                init_phase,
+                init_mod_phase,
+                phase,
+                mod_phase,
+                os,
+                ..
+            } => {
+                freq.reset();
+                index.reset();
+                ratio.reset();
+                warp.reset();
+                *phase = *init_phase;
+                *mod_phase = *init_mod_phase;
+                os.reset();
+            }
+            Self::Adsr {
+                stage,
+                level,
+                att_start_level,
+                rel_start_level,
+                stage_pos,
+                ..
+            } => {
+                *stage = 0;
+                *level = 0.0;
+                *att_start_level = 0.0;
+                *rel_start_level = 0.0;
+                *stage_pos = 0.0;
+            }
+            Self::EnvCurve { .. } | Self::Velocity { .. } | Self::KeyTrack { .. } => {}
+            Self::Lfo {
+                note_phase_beats,
+                note_phase_secs,
+                ..
+            } => {
+                *note_phase_beats = 0.0;
+                *note_phase_secs = 0.0;
+            }
+            Self::Math { a, b, .. } => {
+                a.reset();
+                if let Some(bi) = b {
+                    bi.reset();
+                }
+            }
+            Self::Mix { inputs } => {
+                for (_, d, g) in inputs {
+                    d.reset();
+                    g.reset();
+                }
+            }
+            Self::StereoPair { mid, side, width } => {
+                mid.reset();
+                side.reset();
+                width.reset();
+            }
+            Self::Svf {
+                in_delay,
+                hz,
+                q,
+                db,
+                fl,
+                fr,
+                ..
+            } => {
+                in_delay.reset();
+                hz.reset();
+                q.reset();
+                db.reset();
+                for f in fl.iter_mut().chain(fr.iter_mut()) {
+                    f.reset();
+                }
+            }
+            Self::FormantSweep {
+                in_delay,
+                bands,
+                svf_l,
+                svf_r,
+                stft_l,
+                stft_r,
+                ..
+            } => {
+                in_delay.reset();
+                for (h, w, db) in bands {
+                    h.reset();
+                    w.reset();
+                    db.reset();
+                }
+                for f in svf_l.iter_mut().chain(svf_r.iter_mut()) {
+                    f.reset();
+                }
+                if let Some(s) = stft_l {
+                    s.reset();
+                }
+                if let Some(s) = stft_r {
+                    s.reset();
+                }
+            }
+            Self::Comb {
+                in_delay,
+                delay_ms,
+                depth,
+                feedback,
+                damping_hz,
+                dl,
+                dr,
+                damp_l,
+                damp_r,
+                ..
+            } => {
+                in_delay.reset();
+                delay_ms.reset();
+                depth.reset();
+                feedback.reset();
+                damping_hz.reset();
+                dl.reset();
+                dr.reset();
+                damp_l.reset();
+                damp_r.reset();
+            }
+            Self::Bandshape {
+                in_delay,
+                filters_l,
+                filters_r,
+                rms_env,
+                ..
+            } => {
+                in_delay.reset();
+                for chain in filters_l.iter_mut().chain(filters_r.iter_mut()) {
+                    for f in chain {
+                        f.reset();
+                    }
+                }
+                rms_env.fill(1e-4);
+            }
+            Self::SplitDrive {
+                in_delay,
+                drive,
+                gain,
+                xover_l,
+                xover_r,
+                os_l,
+                os_r,
+                dc_l,
+                dc_r,
+                ..
+            } => {
+                in_delay.reset();
+                for b in 0..3 {
+                    drive[b].reset();
+                    gain[b].reset();
+                    os_l[b].reset();
+                    os_r[b].reset();
+                }
+                xover_l.reset();
+                xover_r.reset();
+                dc_l.reset();
+                dc_r.reset();
+            }
+            Self::Saturate {
+                in_delay,
+                drive_db,
+                trim_db,
+                os_l,
+                os_r,
+                dc_l,
+                dc_r,
+                ..
+            } => {
+                in_delay.reset();
+                drive_db.reset();
+                trim_db.reset();
+                os_l.reset();
+                os_r.reset();
+                dc_l.reset();
+                dc_r.reset();
+            }
+            Self::Width {
+                in_delay,
+                amount,
+                hp_m,
+                hp_s,
+                env_m,
+                env_s,
+                ..
+            } => {
+                in_delay.reset();
+                amount.reset();
+                hp_m.reset();
+                hp_s.reset();
+                *env_m = 1e-6;
+                *env_s = 1e-6;
+            }
+            Self::ModalBank {
+                in_delay,
+                freq,
+                y1,
+                y2,
+                x1,
+                x2,
+                ..
+            } => {
+                in_delay.reset();
+                freq.reset();
+                y1.fill(0.0);
+                y2.fill(0.0);
+                *x1 = 0.0;
+                *x2 = 0.0;
+            }
+        }
+    }
+
     pub fn trigger_note(&mut self) {
         match self {
             Self::Osc {
                 retrigger: true,
                 init_phases,
                 phases,
-                tri_int,
                 sync_prev,
                 ..
             } => {
                 phases.copy_from_slice(init_phases);
-                *tri_int = 0.0;
                 *sync_prev = 0.0;
             }
             Self::Adsr {
-                stage, stage_pos, ..
+                stage,
+                level,
+                att_start_level,
+                stage_pos,
+                ..
             } => {
+                *att_start_level = *level;
                 *stage = 1;
                 *stage_pos = 0.0;
             }
@@ -1013,10 +1372,23 @@ impl ModularNodeRuntime {
                 mod_semitones,
             } => {
                 out.is_stereo = false;
-                let base_hz = voice.freq_hz * 2.0_f64.powf(*semitone_offset / 12.0);
+                let offset_ratio = 2.0_f64.powf(*semitone_offset / 12.0);
+                let gliding = voice.glide_coeff > 0.0
+                    && (voice.glide_start_log_hz - voice.glide_target_log_hz).abs() > 1e-12;
+                let mut cur_log_hz = voice.glide_start_log_hz;
+                let static_base_hz = voice.target_freq_hz * offset_ratio;
+
                 if let Some((idx, delay)) = mod_in {
                     let src = &bufs[*idx];
                     for i in 0..n {
+                        let base_hz = if gliding {
+                            let hz = cur_log_hz.exp() * offset_ratio;
+                            cur_log_hz = voice.glide_target_log_hz
+                                + voice.glide_coeff * (cur_log_hz - voice.glide_target_log_hz);
+                            hz
+                        } else {
+                            static_base_hz
+                        };
                         let m = if src.is_stereo {
                             0.5 * (src.left[i] + src.right[i])
                         } else {
@@ -1043,6 +1415,14 @@ impl ModularNodeRuntime {
                     }
                 } else if let Some(nb) = voice.bend {
                     for (i, slot) in out.left.iter_mut().enumerate().take(n) {
+                        let base_hz = if gliding {
+                            let hz = cur_log_hz.exp() * offset_ratio;
+                            cur_log_hz = voice.glide_target_log_hz
+                                + voice.glide_coeff * (cur_log_hz - voice.glide_target_log_hz);
+                            hz
+                        } else {
+                            static_base_hz
+                        };
                         let age_sec = ((voice.note_age_samples + i as u64) as f64) / sr;
                         let age_beats = if nb.unit == NoteBendTimeUnit::Beats {
                             let f = (ctx.musical_start_frame + i as i64).max(0) as u64;
@@ -1055,8 +1435,15 @@ impl ModularNodeRuntime {
                         let bend_semi = nb.eval_at(age_sec, age_beats) / 100.0;
                         *slot = (base_hz * 2.0_f64.powf(bend_semi / 12.0)).clamp(1.0, 0.49 * sr);
                     }
+                } else if gliding {
+                    for slot in out.left.iter_mut().take(n) {
+                        let hz = cur_log_hz.exp() * offset_ratio;
+                        cur_log_hz = voice.glide_target_log_hz
+                            + voice.glide_coeff * (cur_log_hz - voice.glide_target_log_hz);
+                        *slot = hz.clamp(1.0, 0.49 * sr);
+                    }
                 } else {
-                    out.left[..n].fill(base_hz.clamp(1.0, 0.49 * sr));
+                    out.left[..n].fill(static_base_hz.clamp(1.0, 0.49 * sr));
                 }
             }
             Self::Osc {
@@ -1071,7 +1458,6 @@ impl ModularNodeRuntime {
                 pans,
                 rng,
                 pink_b,
-                tri_int,
                 ..
             } => {
                 freq.eval_mono(bufs, ctx, scratch_a);
@@ -1226,16 +1612,22 @@ impl ModularNodeRuntime {
                                 if *sync_prev <= 0.0 && cur > 0.0 {
                                     let frac = (cur / (cur - *sync_prev)).clamp(0.0, 1.0);
                                     phases[0] = (init_phases[0] + frac * dt).rem_euclid(1.0);
-                                    *tri_int = 0.0;
                                 }
                                 *sync_prev = cur;
                             }
                             let ph = phases[0];
-                            let raw = if ph < 0.5 { 1.0 } else { -1.0 };
-                            let sq =
-                                raw + poly_blep(ph, dt) - poly_blep((ph + 0.5).rem_euclid(1.0), dt);
-                            *tri_int = 0.999 * *tri_int + 4.0 * dt * sq;
-                            out.left[i] = (*tri_int).clamp(-1.0, 1.0);
+                            // PolyBLAMP triangle: exact unity amplitude at all frequencies/SRs,
+                            // zero startup DC transient, C2 band-limited corners at ph=0.25 & 0.75.
+                            let naive = if ph < 0.25 {
+                                4.0 * ph
+                            } else if ph < 0.75 {
+                                2.0 - 4.0 * ph
+                            } else {
+                                4.0 * ph - 4.0
+                            };
+                            let tri = naive - 8.0 * poly_blamp((ph + 0.75).rem_euclid(1.0), dt)
+                                + 8.0 * poly_blamp((ph + 0.25).rem_euclid(1.0), dt);
+                            out.left[i] = tri.clamp(-1.0, 1.0);
                             phases[0] = (ph + dt).rem_euclid(1.0);
                         }
                     }
@@ -1276,8 +1668,10 @@ impl ModularNodeRuntime {
                 warp,
                 drive,
                 phase,
+                mod_phase,
                 oversample,
                 os,
+                ..
             } => {
                 out.is_stereo = false;
                 freq.eval_mono(bufs, ctx, scratch_a);
@@ -1291,12 +1685,14 @@ impl ModularNodeRuntime {
                     let idx = scratch_b[i];
                     let rat = scratch_c[i];
                     let wrp = scratch_d[i];
-                    let y = os.process_sample(0.0, |_| {
+                    let y = os.synthesize_sample(|| {
                         *phase = (*phase + df).rem_euclid(1.0);
+                        *mod_phase = (*mod_phase + df * rat).rem_euclid(1.0);
                         let p = *phase;
+                        let mp = *mod_phase;
                         let z = (TAU
                             * (p + idx
-                                * (TAU * (rat * p + wrp * (TAU * (3.0 * p + 0.14)).sin())).sin()))
+                                * (TAU * (mp + wrp * (TAU * (3.0 * p + 0.14)).sin())).sin()))
                         .sin();
                         (drv * z).tanh()
                     });
@@ -1311,6 +1707,7 @@ impl ModularNodeRuntime {
                 curve,
                 stage,
                 level,
+                att_start_level,
                 rel_start_level,
                 stage_pos,
             } => {
@@ -1324,7 +1721,7 @@ impl ModularNodeRuntime {
                         1 => {
                             *stage_pos += 1.0;
                             let u = (*stage_pos / att_n).clamp(0.0, 1.0);
-                            *level = u.powf(crv);
+                            *level = *att_start_level + (1.0 - *att_start_level) * u.powf(crv);
                             if *stage_pos >= att_n {
                                 *level = 1.0;
                                 *stage = 2;
@@ -1515,14 +1912,20 @@ impl ModularNodeRuntime {
                 svf_r,
                 stft_l,
                 stft_r,
+                b_hz,
+                b_w,
+                b_db,
+                frame_bands,
             } => {
                 let src = &bufs[*input];
                 out.is_stereo = src.is_stereo;
                 let nb = bands.len();
-                let mut b_hz = vec![vec![0.0_f64; n]; nb];
-                let mut b_w = vec![vec![0.0_f64; n]; nb];
-                let mut b_db = vec![vec![0.0_f64; n]; nb];
                 for bi in 0..nb {
+                    if b_hz[bi].len() < n {
+                        b_hz[bi].resize(n, 0.0);
+                        b_w[bi].resize(n, 0.0);
+                        b_db[bi].resize(n, 0.0);
+                    }
                     bands[bi].0.eval_mono(bufs, ctx, &mut b_hz[bi]);
                     bands[bi].1.eval_mono(bufs, ctx, &mut b_w[bi]);
                     bands[bi].2.eval_mono(bufs, ctx, &mut b_db[bi]);
@@ -1566,7 +1969,6 @@ impl ModularNodeRuntime {
                     FormantMode::Stft => {
                         let sl_ch = stft_l.as_mut().expect("stft_l");
                         let sr_ch = stft_r.as_mut().expect("stft_r");
-                        let mut frame_bands = Vec::with_capacity(nb);
                         for i in 0..n {
                             frame_bands.clear();
                             for bi in 0..nb {
@@ -1575,9 +1977,9 @@ impl ModularNodeRuntime {
                             let il = src.left[i];
                             let ir = if src.is_stereo { src.right[i] } else { il };
                             let (l, r) = in_delay.push_pop(il, ir);
-                            out.left[i] = sl_ch.process_sample(l, sr, &frame_bands);
+                            out.left[i] = sl_ch.process_sample(l, sr, frame_bands);
                             if out.is_stereo {
-                                out.right[i] = sr_ch.process_sample(r, sr, &frame_bands);
+                                out.right[i] = sr_ch.process_sample(r, sr, frame_bands);
                             }
                         }
                     }
@@ -1689,12 +2091,16 @@ impl ModularNodeRuntime {
                 os_r,
                 dc_l,
                 dc_r,
+                d_vals,
+                g_vals,
             } => {
                 let src = &bufs[*input];
                 out.is_stereo = src.is_stereo;
-                let mut d_vals = [vec![0.0; n], vec![0.0; n], vec![0.0; n]];
-                let mut g_vals = [vec![0.0; n], vec![0.0; n], vec![0.0; n]];
                 for b in 0..3 {
+                    if d_vals[b].len() < n {
+                        d_vals[b].resize(n, 0.0);
+                        g_vals[b].resize(n, 0.0);
+                    }
                     drive[b].eval_mono(bufs, ctx, &mut d_vals[b]);
                     gain[b].eval_mono(bufs, ctx, &mut g_vals[b]);
                 }
@@ -1709,8 +2115,9 @@ impl ModularNodeRuntime {
                     let mut ol = 0.0;
                     for b in 0..3 {
                         let k = d_vals[b][i].max(1e-5);
-                        ol += g_vals[b][i] * os_l[b].process_sample(bl[b], |s| waveshape(s * k, m))
-                            / k;
+                        let inv_k = 1.0 / k;
+                        ol += g_vals[b][i]
+                            * os_l[b].process_sample(bl[b], |s| waveshape(s * k, m) * inv_k);
                     }
                     if need_dc {
                         ol = dc_l.process(ol);
@@ -1723,9 +2130,9 @@ impl ModularNodeRuntime {
                         let mut or = 0.0;
                         for b in 0..3 {
                             let k = d_vals[b][i].max(1e-5);
+                            let inv_k = 1.0 / k;
                             or += g_vals[b][i]
-                                * os_r[b].process_sample(br[b], |s| waveshape(s * k, m))
-                                / k;
+                                * os_r[b].process_sample(br[b], |s| waveshape(s * k, m) * inv_k);
                         }
                         if need_dc {
                             or = dc_r.process(or);
@@ -1810,6 +2217,10 @@ impl ModularNodeRuntime {
                 in_delay,
                 freq,
                 modes,
+                mode_rads,
+                mode_gains,
+                mode_pan_l,
+                mode_pan_r,
                 y1,
                 y2,
                 x1,
@@ -1829,22 +2240,18 @@ impl ModularNodeRuntime {
                     let mut sl = 0.0;
                     let mut sr_s = 0.0;
                     for m_idx in 0..nm {
-                        let md = &modes[m_idx];
-                        let fm = (f0 * md.ratio).clamp(20.0, 0.45 * sr);
-                        let tau_s = (md.decay_ms * 0.001).max(0.002);
-                        let rad = (-6.907_755_278_982_137 * inv_sr / tau_s)
-                            .exp()
-                            .clamp(0.5, 0.99995);
+                        let fm = (f0 * modes[m_idx].ratio).clamp(20.0, 0.45 * sr);
+                        let rad = mode_rads[m_idx];
                         let w = TAU * fm * inv_sr;
                         let a1 = 2.0 * rad * w.cos();
                         let a2 = rad * rad;
-                        let g = (1.0 - rad) * md.gain;
-                        let y = g * (x - rad * *x2) + a1 * y1[m_idx] - a2 * y2[m_idx];
+                        let g = mode_gains[m_idx];
+                        let y =
+                            flush_denormal(g * (x - rad * *x2) + a1 * y1[m_idx] - a2 * y2[m_idx]);
                         y2[m_idx] = y1[m_idx];
                         y1[m_idx] = y;
-                        let p = md.pan.clamp(-1.0_f64, 1.0_f64);
-                        sl += y * (1.0_f64 - p).max(0.0).sqrt();
-                        sr_s += y * (1.0_f64 + p).max(0.0).sqrt();
+                        sl += y * mode_pan_l[m_idx];
+                        sr_s += y * mode_pan_r[m_idx];
                     }
                     *x2 = *x1;
                     *x1 = x;

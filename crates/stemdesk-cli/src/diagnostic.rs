@@ -1,4 +1,7 @@
 use serde_json::{Value, json};
+use stemdesk_analyze::AnalyzeError;
+use stemdesk_clap::ClapError;
+use stemdesk_dsp::DspError;
 use stemdesk_engine::EngineError;
 use stemdesk_schema::SchemaError;
 
@@ -70,11 +73,35 @@ pub fn describe(err: &anyhow::Error) -> Value {
             SchemaError::UnsupportedFeature(_) => "UNSUPPORTED_FEATURE",
             SchemaError::Validation(_) => "VALIDATION_ERROR",
         }
-    } else if err.is::<serde_json::Error>() {
+    } else if err
+        .chain()
+        .any(|cause| cause.downcast_ref::<serde_json::Error>().is_some())
+    {
         "INVALID_JSON"
-    } else if err.is::<std::io::Error>() {
+    } else if err
+        .chain()
+        .any(|cause| cause.downcast_ref::<AnalyzeError>().is_some())
+    {
+        "ANALYZE_ERROR"
+    } else if err
+        .chain()
+        .any(|cause| cause.downcast_ref::<DspError>().is_some())
+    {
+        "AUDIO_ERROR"
+    } else if err
+        .chain()
+        .any(|cause| cause.downcast_ref::<ClapError>().is_some())
+    {
+        "PLUGIN_ERROR"
+    } else if err
+        .chain()
+        .any(|cause| cause.downcast_ref::<std::io::Error>().is_some())
+    {
         "IO_ERROR"
-    } else if err.is::<EngineError>() {
+    } else if err
+        .chain()
+        .any(|cause| cause.downcast_ref::<EngineError>().is_some())
+    {
         "ENGINE_ERROR"
     } else {
         "COMMAND_ERROR"

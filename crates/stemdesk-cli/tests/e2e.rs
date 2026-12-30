@@ -511,6 +511,33 @@ fn view_embeds_rendered_mix_and_stems_and_preserves_existing_files() {
     ]);
     assert_eq!(mix_res["audio_channels"], 1);
     assert_eq!(mix_res["tracks"], 1);
+
+    // Embedded telemetry & honest wavePeak metadata exist in v2 view output.
+    assert!(data["telemetry"]["peakLocation"]["seconds"].is_number());
+    assert!(data["telemetry"]["perBar"].is_array());
+    assert!(data["telemetry"]["subMonoSafe"].is_boolean());
+    assert!(data["telemetry"]["pdc"]["samples"].is_number());
+    assert!(data["audio"]["master"]["wavePeak"].is_number());
+    assert!(html.contains("base-uri 'none'"));
+
+    // Atomic bundle export: a failing `--only` export on a muted/unknown track must NOT wipe existing audio/.
+    let audio0_before = fs::read(bundle_dir.join("audio/0.js")).unwrap();
+    let fail_out = Command::new(desk_bin())
+        .args([
+            "view",
+            path,
+            "--only",
+            "NoSuchTrack",
+            "-o",
+            bundle_dir.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!fail_out.status.success());
+    assert_eq!(
+        fs::read(bundle_dir.join("audio/0.js")).unwrap(),
+        audio0_before
+    );
 }
 
 #[test]
@@ -568,13 +595,45 @@ fn view_exports_all_automation_and_per_note_bend_types_and_tolerates_future_sche
             {"beat": 0.0, "bpm": 120.0, "curve": "linear"},
             {"beat": 4.0, "bpm": 140.0}
         ],
+        "subgraphs": {
+            "voice_core": {
+                "inputs": ["freq"],
+                "nodes": {
+                    "o": {"type": "osc", "wave": "saw", "freq": "$freq"},
+                    "f": {"type": "svf", "input": "o", "mode": "lp", "hz": 1800.0, "q": 0.8}
+                },
+                "output": "f"
+            }
+        },
+        "fx_chains": {
+            "warm_chain": {
+                "params": {"drive": "sat.drive"},
+                "fx": [
+                    {"id": "sat", "type": "saturate", "drive": 4.0, "trim": -1.5}
+                ]
+            }
+        },
+        "macros": {
+            "energy": {
+                "value": [[0.0, 0.2], [4.0, 0.9]],
+                "bindings": [
+                    {"target": "tracks.Pad.gain", "min": -9.0, "max": -1.0, "curve": "exp"}
+                ]
+            }
+        },
         "buses": {
             "SubBus": {
-                "gain": [[0.0, -6.0], [4.0, 0.0]]
+                "gain": [[0.0, -6.0], [4.0, 0.0]],
+                "fx": [
+                    {"id": "bus_comp", "type": "compress", "threshold": -18.0, "ratio": 3.0}
+                ]
             }
         },
         "master": {
-            "gain": {"points": [{"beat": 0.0, "value": 0.0, "curve": "s_curve"}, {"beat": 8.0, "value": -2.0}]}
+            "gain": {"points": [{"beat": 0.0, "value": 0.0, "curve": "s_curve"}, {"beat": 8.0, "value": -2.0}]},
+            "fx": [
+                {"id": "lim", "type": "limit", "ceiling_dbtp": -1.0, "lookahead_ms": 5.0}
+            ]
         },
         "tracks": {
             "Lead_Main": {
@@ -586,19 +645,39 @@ fn view_exports_all_automation_and_per_note_bend_types_and_tolerates_future_sche
                     "max_voices": 4,
                     "nodes": {
                         "p": {"type": "pitch"},
+                        "vib": {"type": "lfo", "shape": "triangle", "rate": {"beats": 0.5}, "depth": 0.3},
+                        "sg1": {"type": "subgraph", "name": "voice_core", "inputs": {"freq": "p"}},
                         "lfo_idx": {"type": "fm_osc", "freq": "p", "ratio": 2.0, "index": {"lfo": {"shape": "sine", "rate": {"beats": 1.0}, "center": 2.0, "depth": 1.5}}},
                         "env_t": {"type": "env_curve", "mode": "beat_time", "points": [{"beat": 0.0, "value": 0.2}, {"beat": 4.0, "value": 1.0}]},
                         "env_n": {"type": "env_curve", "mode": "note_time", "points": [{"beat": 0.0, "value": 1.0}, {"beat": 0.1, "value": 0.2}]},
-                        "vca": {"type": "math", "op": "mul", "a": "lfo_idx", "b": "env_t"}
+                        "sum": {"type": "mix", "inputs": [{"signal": "sg1", "gain": 0.5}, {"signal": "lfo_idx", "gain": 0.5}]},
+                        "vca": {"type": "math", "op": "mul", "a": "sum", "b": "env_t"}
                     },
                     "output": "vca"
                 },
+                "macros": {
+                    "bite": {
+                        "value": 0.65,
+                        "bindings": [
+                            {"target": "fx.diff.spread", "min": 0.2, "max": 0.9, "curve": "s_curve"}
+                        ]
+                    }
+                },
                 "fx": [
-                    {"id": "filt", "type": "lp", "hz": {"points": [{"beat": 0.0, "value": 600.0}, {"beat": 4.0, "value": 4000.0}], "lfo": {"shape": "triangle", "rate": {"hz": 2.0}, "center": 0.0, "depth": 200.0}}, "wet": [[0.0, 0.4], [4.0, 1.0]]}
+                    {"id": "filt", "type": "lp", "hz": {"points": [{"beat": 0.0, "value": 600.0}, {"beat": 4.0, "value": 4000.0}], "lfo": {"shape": "triangle", "rate": {"hz": 2.0}, "center": 0.0, "depth": 200.0}}, "wet": [[0.0, 0.4], [4.0, 1.0]]},
+                    {"id": "diff", "type": "diffuser", "stages": 4, "low_hz": 200.0, "freq_hz": 1800.0, "spread": 0.7, "haas_ms": 6.0},
+                    {"id": "tone_eq", "type": "eq", "oversample": 2, "bands": [{"mode": "hp", "hz": 80.0}, {"mode": "bell", "hz": 2400.0, "db": 3.0, "q": 1.2}]},
+                    {"id": "dyn_carve", "type": "dynamic_eq", "key": "GhostKey", "lookahead_ms": 3.0, "oversample": 2, "bands": [{"mode": "bell", "hz": 300.0, "q": 1.4, "threshold_db": -24.0, "range_db": -6.0, "ratio": 4.0}]},
+                    {"id": "par_rack", "type": "parallel", "dry_db": -6.0, "branches": [
+                        {"id": "warm", "gain": -3.0, "fx": [{"id": "c1", "type": "fx_chain", "name": "warm_chain", "params": {"drive": 7.5}}]},
+                        {"id": "air", "gain": -9.0, "phase_invert": true, "fx": [{"id": "hp1", "type": "hp", "hz": 2000.0}]}
+                    ]},
+                    {"id": "mb_rack", "type": "multiband_split", "low_hz": 165.0, "high_hz": 2600.0, "low": {"gain": 0.5, "fx": []}, "mid": {"fx": []}, "high": {"gain": 1.0, "fx": []}},
+                    {"id": "ms_rack", "type": "mid_side", "mid": {"gain": 0.0, "fx": []}, "side": {"gain": 1.5, "fx": []}}
                 ],
                 "notes": [
                     {"beat": 0.0, "dur": 1.5, "key": "C4", "vel": 0.9, "bend": [[0.0, -200.0], [0.08, 0.0]]},
-                    {"beat": 2.0, "dur": 1.5, "key": "E4", "vel": 0.8, "slide": true, "bend": {"unit": "beats", "points": [{"time": 0.0, "cents": 0.0, "curve": "log"}, {"time": 1.0, "cents": 300.0}]}}
+                    {"beat": 2.0, "dur": 1.5, "key": "E4", "vel": 0.8, "slide": true, "bend": {"unit": "beats", "points": [{"time": 0.0, "cents": 0.0, "curve": "log"}, {"time": 1.0, "cents": 1200.0}]}}
                 ]
             },
             "Pad": {
@@ -614,6 +693,7 @@ fn view_exports_all_automation_and_per_note_bend_types_and_tolerates_future_sche
                     "pads": [{
                         "name": "Kick",
                         "key": 36,
+                        "choke_group": "kick",
                         "modular": {
                             "nodes": {
                                 "p": {"type": "pitch"},
@@ -625,6 +705,17 @@ fn view_exports_all_automation_and_per_note_bend_types_and_tolerates_future_sche
                     }]
                 },
                 "notes": [[0.0, 0.5, 36, 0.9]]
+            },
+            "GhostKey": {
+                "output": "none",
+                "sends": {"SubBus": -12.0},
+                "stack": {"voices": [[0.0, 0.6, 0.0]], "harmonics": [1.0, 0.5]},
+                "notes": [[0.0, 0.5, 48, 0.9], [2.0, 0.5, 48, 0.9]]
+            },
+            "MutedTrack": {
+                "mute": true,
+                "stack": {"voices": [[0.0, 0.5, 0.0]], "harmonics": [1.0]},
+                "notes": [[0.0, 1.0, 60, 0.8]]
             }
         }
     });
@@ -640,7 +731,7 @@ fn view_exports_all_automation_and_per_note_bend_types_and_tolerates_future_sche
     let html = fs::read_to_string(&out).unwrap();
     let data = view_data(&html);
 
-    // Verify all automation and bend payloads are intact in the embedded IR
+    // Verify all automation, bend, and telemetry payloads are intact in the embedded IR
     assert!(data["tracks"]["Lead_Main"]["source"]["notes"][0]["bend"].is_object());
     assert_eq!(
         data["tracks"]["Lead_Main"]["source"]["notes"][1]["bend"]["unit"],
@@ -652,4 +743,59 @@ fn view_exports_all_automation_and_per_note_bend_types_and_tolerates_future_sche
         data["tracks"]["Kit"]["source"]["spec"]["pads"][0]["modular"]["nodes"]["f"]["hz"]["points"]
             .is_array()
     );
+    assert!(data["telemetry"]["fx"]["master"].is_array());
+    assert!(data["telemetry"]["pdc"]["samples"].as_u64().unwrap() > 0);
+    assert!(data["tracks"]["GhostKey"]["output"].is_null());
+    assert!(data["macros"]["energy"]["bindings"].is_array());
+    assert!(data["tracks"]["Lead_Main"]["macros"]["bite"]["bindings"].is_array());
+
+    // Export a `--only Lead_Main` bundle (pruning parent SubBus) and verify muted `--only` fails cleanly without touching bundle.
+    let only_dir = tmp.path().join("only-lead-view");
+    run_desk(&[
+        "view",
+        file.to_str().unwrap(),
+        "--only",
+        "Lead_Main",
+        "--no-cache",
+        "-o",
+        only_dir.to_str().unwrap(),
+    ]);
+    let only_audio0 = fs::read(only_dir.join("audio/0.js")).unwrap();
+    let muted_only_fail = Command::new(desk_bin())
+        .args([
+            "view",
+            file.to_str().unwrap(),
+            "--only",
+            "MutedTrack",
+            "-o",
+            only_dir.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!muted_only_fail.status.success());
+    assert_eq!(fs::read(only_dir.join("audio/0.js")).unwrap(), only_audio0);
+
+    // Run headless Node.js smoke tests against BOTH full single-file export and `--only` bundle when `node` is installed.
+    let smoke_script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/view_js_smoke.mjs");
+    if let Ok(ver) = Command::new("node").arg("--version").output()
+        && ver.status.success()
+    {
+        for args in [
+            vec![smoke_script.to_str().unwrap(), out.to_str().unwrap()],
+            vec![
+                smoke_script.to_str().unwrap(),
+                only_dir.join("index.html").to_str().unwrap(),
+                "--expect-only-bus=SubBus",
+            ],
+        ] {
+            let res = Command::new("node").args(&args).output().unwrap();
+            assert!(
+                res.status.success(),
+                "view_js_smoke.mjs failed for {:?}\nstdout: {}\nstderr: {}",
+                args,
+                String::from_utf8_lossy(&res.stdout),
+                String::from_utf8_lossy(&res.stderr)
+            );
+        }
+    }
 }

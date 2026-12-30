@@ -44,6 +44,9 @@ pub struct BandMetrics {
     pub width: f64,
     pub side_to_mid_db: f64,
     pub correlation: Option<f64>,
+    /// Energy lost when summing L/R to mono in dB (>= 0.0; 0.0 = mono, 3.01 = uncorrelated/hard-panned).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mono_loss_db: Option<f64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -143,6 +146,9 @@ pub struct MaskingClash {
     pub overlap_ratio: f64,
     pub worst_bar: u32,
     pub energy_diff_db: f64,
+    /// Cross-stem phase correlation over clashing frames in [-1.0, 1.0]; negative indicates phase cancellation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phase_correlation: Option<f64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -152,6 +158,18 @@ pub struct BandDelta {
     pub level_delta_db: f64,
     pub width_delta: f64,
     pub correlation_delta: Option<f64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct WindowRefDiff {
+    pub index: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bar: Option<u32>,
+    pub start_sec: f64,
+    pub end_sec: f64,
+    pub lufs_delta: Option<f64>,
+    pub crest_delta: f64,
+    pub bands: Vec<BandDelta>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -166,6 +184,8 @@ pub struct RefDiffReport {
     pub spectral_centroid_delta_hz: f64,
     pub bands: Vec<BandDelta>,
     pub diagnostics: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub windows: Option<Vec<WindowRefDiff>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]

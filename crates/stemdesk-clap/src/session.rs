@@ -10,7 +10,8 @@ use std::io::Cursor;
 use std::path::Path;
 
 use clack_common::events::event_types::{
-    NoteOffEvent, NoteOnEvent, ParamValueEvent, TransportEvent, TransportFlags,
+    NoteExpressionEvent, NoteExpressionType, NoteOffEvent, NoteOnEvent, ParamValueEvent,
+    TransportEvent, TransportFlags,
 };
 use clack_common::events::{EventFlags, EventHeader, Match, Pckn};
 use clack_common::utils::{BeatTime, Cookie, SecondsTime};
@@ -55,11 +56,25 @@ pub struct ResolvedParam {
     pub max: f64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClapNoteExpression {
+    /// Relative per-note tuning offset in semitones (`-120.0..=120.0`).
+    Tuning,
+    /// Per-note stereo pan (`0.0` = hard left, `0.5` = center, `1.0` = hard right).
+    Pan,
+}
+
 #[derive(Debug, Clone, Copy)]
 pub enum ClapEventKind {
     NoteOff {
         key: i16,
         channel: i16,
+        velocity: f64,
+    },
+    NoteOffId {
+        key: i16,
+        channel: i16,
+        note_id: u32,
         velocity: f64,
     },
     ParamValue {
@@ -70,6 +85,19 @@ pub enum ClapEventKind {
         key: i16,
         channel: i16,
         velocity: f64,
+    },
+    NoteOnId {
+        key: i16,
+        channel: i16,
+        note_id: u32,
+        velocity: f64,
+    },
+    NoteExpression {
+        key: i16,
+        channel: i16,
+        note_id: Option<u32>,
+        expression: ClapNoteExpression,
+        value: f64,
     },
 }
 
@@ -222,20 +250,20 @@ impl ClapSession {
 
             if let Some(ap) = handle.get_extension::<PluginAudioPorts>() {
                 let mut buf = AudioPortInfoBuffer::new();
+                let mut in_meta: Vec<(bool, String)> = Vec::new();
                 for i in 0..ap.count(&handle, true) {
                     if let Some(info) = ap.get(&handle, i, true, &mut buf) {
-                        let port_idx = in_channels.len();
-                        let pname = String::from_utf8_lossy(info.name).to_ascii_lowercase();
                         in_channels.push(info.channel_count as usize);
-                        if info.flags.contains(AudioPortFlags::IS_MAIN) {
-                            if main_in_port.is_none() {
-                                main_in_port = Some(port_idx);
-                            }
-                        } else if sidechain_in_port.is_none() || pname.contains("sidechain") {
-                            sidechain_in_port = Some(port_idx);
-                        }
+                        in_meta.push((
+                            info.flags.contains(AudioPortFlags::IS_MAIN),
+                            String::from_utf8_lossy(info.name).to_ascii_lowercase(),
+                        ));
                     }
                 }
+                let (resolved_main_in, resolved_sc_in) = resolve_input_ports(&in_meta);
+                main_in_port = resolved_main_in;
+                sidechain_in_port = resolved_sc_in;
+
                 for i in 0..ap.count(&handle, false) {
                     if let Some(info) = ap.get(&handle, i, false, &mut buf) {
                         let port_idx = out_channels.len();
@@ -514,6 +542,20 @@ impl ClapAudioProcessor {
         self.block_size
     }
 
+    #[inline]
+    pub fn has_sidechain_input(&self) -> bool {
+        self.ports.sidechain_in_port.is_some()
+    }
+
+    /// Starts processing briefly to query `clap.tail` (which requires the audio/started
+    /// state per CLAP spec), then returns the processor cleanly to the stopped state.
+    pub fn probe_tail_samples(&mut self) -> Result<Option<u32>, ClapError> {
+        self.start()?;
+        let tail = self.tail_samples;
+        self.stop();
+        Ok(tail)
+    }
+
     pub fn start(&mut self) -> Result<(), ClapError> {
         let prev = std::mem::replace(&mut self.state, ProcessorState::Transitioning);
         match prev {
@@ -521,21 +563,27 @@ impl ClapAudioProcessor {
                 stopped.access_shared_handler(|s| {
                     s.set_audio_thread(Some(std::thread::current().id()))
                 });
-                let mut started = stopped.start_processing().map_err(|e| {
-                    ClapError::Message(format!(
-                        "Failed to start processing '{}': {e}",
-                        self.plugin_id
-                    ))
-                })?;
-                let ahandle = started.plugin_handle();
-                self.tail_samples = ahandle.get_extension::<PluginTail>().and_then(|t_ext| {
-                    match t_ext.get(&ahandle) {
-                        TailLength::Finite(n) => Some(n),
-                        TailLength::Infinite => None,
+                match stopped.start_processing() {
+                    Ok(mut started) => {
+                        let ahandle = started.plugin_handle();
+                        self.tail_samples =
+                            ahandle.get_extension::<PluginTail>().and_then(|t_ext| {
+                                match t_ext.get(&ahandle) {
+                                    TailLength::Finite(n) => Some(n),
+                                    TailLength::Infinite => None,
+                                }
+                            });
+                        self.state = ProcessorState::Started(started);
+                        Ok(())
                     }
-                });
-                self.state = ProcessorState::Started(started);
-                Ok(())
+                    Err(e) => {
+                        let msg = format!("Failed to start processing '{}': {e}", self.plugin_id);
+                        let stopped = e.into_stopped_processor();
+                        stopped.access_shared_handler(|s| s.set_audio_thread(None));
+                        self.state = ProcessorState::Stopped(stopped);
+                        Err(ClapError::Message(msg))
+                    }
+                }
             }
             ProcessorState::Started(started) => {
                 self.state = ProcessorState::Started(started);
@@ -646,6 +694,19 @@ impl ClapAudioProcessor {
                     );
                     self.in_ev_buf.push(&clap_ev);
                 }
+                ClapEventKind::NoteOffId {
+                    key,
+                    channel,
+                    note_id,
+                    velocity,
+                } => {
+                    let clap_ev = NoteOffEvent::new(
+                        offset,
+                        Pckn::new(0u16, channel.max(0) as u16, key.max(0) as u16, note_id),
+                        velocity.clamp(0.0, 1.0),
+                    );
+                    self.in_ev_buf.push(&clap_ev);
+                }
                 ClapEventKind::ParamValue { param_id, value } => {
                     if let Some(clap_id) = ClapId::from_raw(param_id) {
                         let (cookie, clamped) =
@@ -674,6 +735,44 @@ impl ClapAudioProcessor {
                         offset,
                         Pckn::new(0u16, channel.max(0) as u16, key.max(0) as u16, Match::All),
                         velocity.clamp(0.0, 1.0),
+                    );
+                    self.in_ev_buf.push(&clap_ev);
+                }
+                ClapEventKind::NoteOnId {
+                    key,
+                    channel,
+                    note_id,
+                    velocity,
+                } => {
+                    let clap_ev = NoteOnEvent::new(
+                        offset,
+                        Pckn::new(0u16, channel.max(0) as u16, key.max(0) as u16, note_id),
+                        velocity.clamp(0.0, 1.0),
+                    );
+                    self.in_ev_buf.push(&clap_ev);
+                }
+                ClapEventKind::NoteExpression {
+                    key,
+                    channel,
+                    note_id,
+                    expression,
+                    value,
+                } => {
+                    let nid = match note_id {
+                        Some(id) => Match::Specific(id),
+                        None => Match::All,
+                    };
+                    let (expr_type, clamped) = match expression {
+                        ClapNoteExpression::Tuning => {
+                            (NoteExpressionType::Tuning, value.clamp(-120.0, 120.0))
+                        }
+                        ClapNoteExpression::Pan => (NoteExpressionType::Pan, value.clamp(0.0, 1.0)),
+                    };
+                    let clap_ev = NoteExpressionEvent::new(
+                        offset,
+                        Pckn::new(0u16, channel.max(0) as u16, key.max(0) as u16, nid),
+                        expr_type,
+                        clamped,
                     );
                     self.in_ev_buf.push(&clap_ev);
                 }
@@ -842,11 +941,97 @@ fn fill_f32_port(port: &mut [Vec<f32>], left: &[f64], right: &[f64], n: usize) {
     }
 }
 
+fn resolve_input_ports(ports: &[(bool, String)]) -> (Option<usize>, Option<usize>) {
+    let mut main_in_port = None;
+    for (idx, (is_main, _)) in ports.iter().enumerate() {
+        if *is_main {
+            main_in_port = Some(idx);
+            break;
+        }
+    }
+    if main_in_port.is_none() && !ports.is_empty() {
+        main_in_port = Some(0);
+    }
+
+    let mut sidechain_in_port = None;
+    for (idx, (_, name)) in ports.iter().enumerate() {
+        if Some(idx) == main_in_port {
+            continue;
+        }
+        if name.contains("sidechain") {
+            sidechain_in_port = Some(idx);
+            break;
+        }
+        if sidechain_in_port.is_none() {
+            sidechain_in_port = Some(idx);
+        }
+    }
+    (main_in_port, sidechain_in_port)
+}
+
 #[inline]
 fn event_sort_priority(kind: ClapEventKind) -> u8 {
     match kind {
-        ClapEventKind::NoteOff { .. } => 0,
+        ClapEventKind::NoteOff { .. } | ClapEventKind::NoteOffId { .. } => 0,
         ClapEventKind::ParamValue { .. } => 1,
-        ClapEventKind::NoteOn { .. } => 2,
+        ClapEventKind::NoteOn { .. } | ClapEventKind::NoteOnId { .. } => 2,
+        ClapEventKind::NoteExpression { .. } => 3,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_resolve_input_ports_fallback_and_sidechain_selection() {
+        // Single port without IS_MAIN falls back to main_in_port = Some(0), no sidechain
+        let single_no_flag = vec![(false, "input".to_string())];
+        assert_eq!(resolve_input_ports(&single_no_flag), (Some(0), None));
+
+        // Two ports without IS_MAIN: port 0 -> main, port 1 -> sidechain
+        let two_no_flag = vec![(false, "in".to_string()), (false, "aux".to_string())];
+        assert_eq!(resolve_input_ports(&two_no_flag), (Some(0), Some(1)));
+
+        // Explicit IS_MAIN on port 1, sidechain on port 2 preferred over generic aux on port 0
+        let explicit = vec![
+            (false, "aux".to_string()),
+            (true, "main".to_string()),
+            (false, "sidechain in".to_string()),
+        ];
+        assert_eq!(resolve_input_ports(&explicit), (Some(1), Some(2)));
+
+        // Empty ports
+        assert_eq!(resolve_input_ports(&[]), (None, None));
+    }
+
+    #[test]
+    fn test_event_sort_priority_places_note_expression_after_note_on() {
+        let off = ClapEventKind::NoteOffId {
+            key: 60,
+            channel: 0,
+            note_id: 1,
+            velocity: 0.0,
+        };
+        let param = ClapEventKind::ParamValue {
+            param_id: 1,
+            value: 0.5,
+        };
+        let on = ClapEventKind::NoteOnId {
+            key: 60,
+            channel: 0,
+            note_id: 1,
+            velocity: 0.8,
+        };
+        let expr = ClapEventKind::NoteExpression {
+            key: 60,
+            channel: 0,
+            note_id: Some(1),
+            expression: ClapNoteExpression::Tuning,
+            value: 2.0,
+        };
+        assert!(event_sort_priority(off) < event_sort_priority(param));
+        assert!(event_sort_priority(param) < event_sort_priority(on));
+        assert!(event_sort_priority(on) < event_sort_priority(expr));
     }
 }

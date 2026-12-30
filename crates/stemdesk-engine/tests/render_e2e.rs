@@ -2,7 +2,7 @@ use std::path::Path;
 
 use stemdesk_dsp::io::read_audio;
 use stemdesk_engine::{compile_and_validate, freeze_project, render_project};
-use stemdesk_schema::{BarRange, FreezeOptions, RenderOptions};
+use stemdesk_schema::{BarRange, FreezeOptions, RenderOptions, StereoBuffer};
 
 #[test]
 fn test_e2e_examples_tone_v1_render_cache_loop_and_settings_roundtrip() {
@@ -328,4 +328,428 @@ fn clip_seeking_respects_reverse_fades_pitch_and_cache_invalidation() {
     assert_eq!(changed.cache.node_hits, 0);
     let new = read_audio(&opts.output_dir.join("mix.wav"), 48000).unwrap();
     assert_ne!(new.left, slice.left);
+}
+
+#[test]
+fn test_e2e_phase2_containers_macros_output_none_dynamic_eq_and_freeze() {
+    let tmp = tempfile::tempdir().unwrap();
+    let project_path = tmp.path().join("phase2.json");
+    let cache_dir = tmp.path().join(".cache");
+
+    let json = r#"{
+        "format": 2,
+        "bpm": 120,
+        "bars": 2,
+        "tail": 0.25,
+        "fx_chains": {
+            "warmth": {
+                "params": {"drive": "sat.drive"},
+                "fx": [
+                    {"id": "sat", "type": "saturate", "drive": 3.0, "oversample": 2}
+                ]
+            }
+        },
+        "macros": {
+            "intensity": {
+                "value": 0.6,
+                "bindings": [
+                    {"target": "tracks.Bass.macros.grit.value", "min": 0.2, "max": 1.0}
+                ]
+            }
+        },
+        "tracks": {
+            "GhostKick": {
+                "stack": {"voices": [[0, 0.95, 0]], "harmonics": [1.0], "release": 30},
+                "notes": [[0, 0.25, 36, 1.0], [1, 0.25, 36, 1.0], [2, 0.25, 36, 1.0], [3, 0.25, 36, 1.0],
+                          [4, 0.25, 36, 1.0], [5, 0.25, 36, 1.0], [6, 0.25, 36, 1.0], [7, 0.25, 36, 1.0]],
+                "output": "none"
+            },
+            "Bass": {
+                "notes": [[0, 7.5, 36, 0.9]],
+                "output": "MixBus",
+                "modular": {
+                    "nodes": {
+                        "p": {"type": "pitch"},
+                        "o": {"type": "osc", "wave": "saw", "freq": "p"},
+                        "f": {"type": "svf", "input": "o", "mode": "lp", "hz": 300}
+                    },
+                    "output": "f"
+                },
+                "fx": [
+                    {"id": "w", "type": "fx_chain", "name": "warmth", "params": {"drive": 4.0}},
+                    {
+                        "id": "deq",
+                        "type": "dynamic_eq",
+                        "key": "GhostKick",
+                        "lookahead_ms": 2.0,
+                        "oversample": 2,
+                        "bands": [
+                            {"mode": "bell", "hz": 65, "q": 1.2, "threshold_db": -30, "range_db": -10, "ratio": 6, "attack_ms": 2, "release_ms": 80}
+                        ]
+                    },
+                    {
+                        "id": "par",
+                        "type": "parallel",
+                        "dry_db": -3.0,
+                        "branches": [
+                            {"id": "drive", "gain": -6.0, "fx": [{"type": "clipper", "oversample": 2}]}
+                        ]
+                    },
+                    {
+                        "id": "mb",
+                        "type": "multiband_split",
+                        "wet": 0.5,
+                        "low": {"fx": [{"type": "duck", "key": "GhostKick", "threshold": -30, "depth": 8}]},
+                        "mid": {"fx": [{"type": "saturate", "drive": 4, "oversample": 2}]},
+                        "high": {"fx": [{"type": "eq", "oversample": 2, "bands": [{"mode": "high_shelf", "hz": 12000, "db": 2}]}]}
+                    },
+                    {
+                        "id": "ms",
+                        "type": "mid_side",
+                        "mid": {"fx": [{"type": "eq", "oversample": 2, "bands": [{"mode": "bell", "hz": 120, "db": 1}]}]},
+                        "side": {"fx": [{"type": "hp", "hz": 180}]}
+                    }
+                ],
+                "macros": {
+                    "grit": {
+                        "value": 0.0,
+                        "bindings": [
+                            {"target": "modular.nodes.f.hz", "min": 200, "max": 2000, "curve": "exp"},
+                            {"target": "fx.w__sat.drive", "min": 2.0, "max": 10.0}
+                        ]
+                    }
+                }
+            }
+        },
+        "buses": {
+            "MixBus": {"output": "master"}
+        }
+    }"#;
+    std::fs::write(&project_path, json).unwrap();
+    let (doc, ir) = compile_and_validate(&project_path).unwrap();
+
+    // 1. Cold render
+    let out1 = tmp.path().join("p2_cold");
+    let mut o1 = RenderOptions::new(out1.clone());
+    o1.cache_dir = Some(cache_dir.clone());
+    let rep1 = render_project(&project_path, &doc, &ir, &o1).unwrap();
+    assert!(out1.join("mix.wav").is_file());
+    assert!(out1.join("tracks/GhostKick.wav").is_file());
+    assert!(out1.join("tracks/Bass.wav").is_file());
+    // Exact Bass PDC: w__sat(15) + deq(96+15=111) + par(15) + mb(15) + ms(15) = 171 samples
+    assert_eq!(rep1.pdc.total_samples, 15 + (96 + 15) + 15 + 15 + 15);
+    let deq_tele = rep1.fx_telemetry["Bass"]
+        .iter()
+        .find(|t| t.fx_id == "deq")
+        .expect("DynamicEq telemetry present");
+    assert!(
+        deq_tele.max_gr_db.unwrap_or(0.0) > 0.5,
+        "expected DynamicEq sidechain attenuation > 0.5 dB, got {deq_tele:?}"
+    );
+
+    // 2. Warm cached render is byte-identical
+    let out2 = tmp.path().join("p2_warm");
+    let mut o2 = RenderOptions::new(out2.clone());
+    o2.cache_dir = Some(cache_dir.clone());
+    let rep2 = render_project(&project_path, &doc, &ir, &o2).unwrap();
+    assert!(rep2.cache.node_hits >= 2);
+    assert_eq!(
+        std::fs::read(out1.join("mix.wav")).unwrap(),
+        std::fs::read(out2.join("mix.wav")).unwrap()
+    );
+
+    // 3. Partial freeze of macro-driven modular Bass track preserves FX macro & validates cleanly
+    let freeze_dir = tmp.path().join("p2_frozen");
+    let mut fopts = FreezeOptions::default_enabled();
+    fopts.tracks = Some(vec!["Bass".into()]);
+    fopts.cache_dir = Some(cache_dir);
+    freeze_project(&project_path, &doc, &ir, &freeze_dir, &fopts).unwrap();
+    assert!(freeze_dir.join("audio/Bass.wav").is_file());
+    let (fdoc, fir) = compile_and_validate(&freeze_dir.join("frozen.json")).unwrap();
+    assert!(
+        fir.tracks["Bass"].macros.contains_key("grit"),
+        "FX-targeting native macro must survive track freeze"
+    );
+    let mut o3 = RenderOptions::new(tmp.path().join("p2_from_frozen"));
+    o3.use_cache = false;
+    render_project(&freeze_dir.join("frozen.json"), &fdoc, &fir, &o3).unwrap();
+}
+
+#[test]
+fn test_e2e_range_matches_full_for_bitcrush_tube_saturate_and_asym_clipper() {
+    let tmp = tempfile::tempdir().unwrap();
+    let sr = 48_000u32;
+    let total_frames = sr as usize * 6; // 3 bars @ 120 BPM 4/4
+    let mut sine = StereoBuffer::zeros(total_frames, sr);
+    for i in 0..total_frames {
+        let s = 0.1 * (std::f64::consts::TAU * 997.0 * (i as f64) / (sr as f64)).sin();
+        sine.left[i] = s;
+        sine.right[i] = s;
+    }
+    stemdesk_dsp::io::write_wav_f32(&tmp.path().join("sine997.wav"), &sine).unwrap();
+
+    let cases = [
+        (
+            "bitcrush",
+            r#"{"type": "bitcrush", "bits": 16, "rate_hz": 11025.25}"#,
+        ),
+        (
+            "tube_2x",
+            r#"{"type": "saturate", "mode": "tube", "drive": 12.0, "oversample": 2}"#,
+        ),
+        (
+            "asym_clipper_2x",
+            r#"{"type": "clipper", "drive_db": 12.0, "ceiling_db": -6.0, "asymmetry": 0.3, "oversample": 2}"#,
+        ),
+    ];
+
+    for (label, fx_json) in cases {
+        let project_path = tmp.path().join(format!("{label}.json"));
+        let json = format!(
+            r#"{{
+                "format": 2,
+                "bpm": 120,
+                "bars": 3,
+                "tail": 0.0,
+                "tracks": {{
+                    "Tone": {{
+                        "file": "sine997.wav",
+                        "fx": [{fx_json}]
+                    }}
+                }}
+            }}"#
+        );
+        std::fs::write(&project_path, json).unwrap();
+        let (doc, ir) = compile_and_validate(&project_path).unwrap();
+
+        let full_dir = tmp.path().join(format!("{label}_full"));
+        let mut o_full = RenderOptions::new(full_dir.clone());
+        o_full.use_cache = false;
+        render_project(&project_path, &doc, &ir, &o_full).unwrap();
+
+        let range_dir = tmp.path().join(format!("{label}_bar2"));
+        let mut o_range = RenderOptions::new(range_dir.clone());
+        o_range.use_cache = false;
+        o_range.bar_range = Some(BarRange {
+            start_bar: 2,
+            end_bar: 3,
+        });
+        render_project(&project_path, &doc, &ir, &o_range).unwrap();
+
+        let full_mix = read_audio(&full_dir.join("mix.wav"), sr).unwrap();
+        let range_mix = read_audio(&range_dir.join("mix.wav"), sr).unwrap();
+        let bar2_start = ir.tempo_map.bar_to_frame(2, sr) as usize;
+        let bar2_end = ir.tempo_map.bar_to_frame(3, sr) as usize;
+        assert_eq!(range_mix.len(), bar2_end - bar2_start);
+
+        let mut max_diff = 0.0_f64;
+        for i in 0..range_mix.len() {
+            max_diff = max_diff
+                .max((full_mix.left[bar2_start + i] - range_mix.left[i]).abs())
+                .max((full_mix.right[bar2_start + i] - range_mix.right[i]).abs());
+        }
+        assert!(
+            max_diff < 1e-6,
+            "{label}: bar 2 range render diverged from full render (max_diff={max_diff})"
+        );
+    }
+}
+
+#[test]
+fn test_e2e_muted_conv_branch_in_containers_cold_render() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut ir_buf = StereoBuffer::zeros(1024, 48_000);
+    ir_buf.left[0] = 1.0;
+    ir_buf.right[0] = 1.0;
+    stemdesk_dsp::io::write_wav_f32(&tmp.path().join("hall.wav"), &ir_buf).unwrap();
+
+    let project_path = tmp.path().join("muted_conv.json");
+    let json = r#"{
+        "format": 2,
+        "bpm": 120,
+        "bars": 1,
+        "tracks": {
+            "Lead": {
+                "stack": {"voices": [[0, 0.5, 0]], "harmonics": [1.0]},
+                "notes": [[0, 2, 60, 0.8]],
+                "fx": [
+                    {
+                        "id": "par",
+                        "type": "parallel",
+                        "branches": [
+                            {"id": "live", "fx": []},
+                            {"id": "muted_hall", "mute": true, "fx": [{"type": "room", "mode": "conv", "ir_file": "hall.wav", "wet": 1.0}]}
+                        ]
+                    },
+                    {
+                        "id": "mb",
+                        "type": "multiband_split",
+                        "low": {"fx": []},
+                        "mid": {"mute": true, "fx": [{"type": "room", "mode": "conv", "ir_file": "hall.wav", "wet": 1.0}]},
+                        "high": {"fx": []}
+                    },
+                    {
+                        "id": "ms",
+                        "type": "mid_side",
+                        "mid": {"fx": []},
+                        "side": {"mute": true, "fx": [{"type": "room", "mode": "conv", "ir_file": "hall.wav", "wet": 1.0}]}
+                    }
+                ]
+            }
+        }
+    }"#;
+    std::fs::write(&project_path, json).unwrap();
+    let (doc, ir) = compile_and_validate(&project_path).unwrap();
+
+    let out_dir = tmp.path().join("cold_take");
+    let mut opts = RenderOptions::new(out_dir.clone());
+    opts.use_cache = false;
+    render_project(&project_path, &doc, &ir, &opts).unwrap();
+    assert!(out_dir.join("mix.wav").is_file());
+}
+
+#[test]
+fn test_e2e_fx_chain_ir_override_settings_and_freeze() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut ir_buf = StereoBuffer::zeros(1024, 48_000);
+    ir_buf.left[0] = 0.8;
+    ir_buf.right[0] = 0.8;
+    stemdesk_dsp::io::write_wav_f32(&tmp.path().join("default_ir.wav"), &ir_buf).unwrap();
+    ir_buf.left[1] = 0.4;
+    ir_buf.right[1] = 0.4;
+    stemdesk_dsp::io::write_wav_f32(&tmp.path().join("hall.wav"), &ir_buf).unwrap();
+
+    let project_path = tmp.path().join("chain_ir.json");
+    let json = r#"{
+        "format": 2,
+        "bpm": 120,
+        "bars": 1,
+        "fx_chains": {
+            "space": {
+                "params": {"ir": "hall.ir_file"},
+                "fx": [
+                    {"id": "hall", "type": "room", "mode": "conv", "ir_file": "default_ir.wav", "wet": 0.5}
+                ]
+            }
+        },
+        "tracks": {
+            "Synth": {
+                "stack": {"voices": [[0, 0.5, 0]], "harmonics": [1.0]},
+                "notes": [[0, 2, 60, 0.8]],
+                "fx": [
+                    {"id": "sp", "type": "fx_chain", "name": "space", "params": {"ir": "hall.wav"}}
+                ]
+            }
+        }
+    }"#;
+    std::fs::write(&project_path, json).unwrap();
+    let (doc, ir) = compile_and_validate(&project_path).unwrap();
+
+    // 1. Exported <take>/settings.json must validate cleanly with DefaultAssetValidator
+    let take_dir = tmp.path().join("take1");
+    let mut opts = RenderOptions::new(take_dir.clone());
+    opts.use_cache = false;
+    render_project(&project_path, &doc, &ir, &opts).unwrap();
+    let settings_path = take_dir.join("settings.json");
+    let (_, settings_ir) = compile_and_validate(&settings_path).unwrap();
+    assert!(!settings_ir.tracks["Synth"].fx.is_empty());
+
+    // 2. Freeze must also rewrite fx_chain params override cleanly and render from frozen.json
+    let freeze_dir = tmp.path().join("frozen1");
+    let mut fopts = FreezeOptions::default_enabled();
+    fopts.use_cache = false;
+    freeze_project(&project_path, &doc, &ir, &freeze_dir, &fopts).unwrap();
+    let frozen_path = freeze_dir.join("frozen.json");
+    let (fdoc, fir) = compile_and_validate(&frozen_path).unwrap();
+    let mut f_render = RenderOptions::new(tmp.path().join("from_frozen"));
+    f_render.use_cache = false;
+    render_project(&frozen_path, &fdoc, &fir, &f_render).unwrap();
+}
+
+#[test]
+fn test_e2e_range_output_none_stem_with_lookahead_matches_full_render() {
+    let tmp = tempfile::tempdir().unwrap();
+    let sr = 48_000u32;
+    let bar_frames = sr as usize * 2; // 120 BPM 4/4 -> 2s/bar = 96,000 samples
+    let total_frames = bar_frames * 3; // 3 bars
+    let bar3_start = bar_frames * 2; // 192,000
+    let spike_len = (0.020 * sr as f64).round() as usize; // 20 ms = 960 samples
+
+    let mut sine = StereoBuffer::zeros(total_frames, sr);
+    for i in 0..total_frames {
+        let amp = if i >= bar3_start && i < bar3_start + spike_len {
+            0.9
+        } else {
+            0.1
+        };
+        let s = amp * (std::f64::consts::TAU * 997.0 * (i as f64) / (sr as f64)).sin();
+        sine.left[i] = s;
+        sine.right[i] = s;
+    }
+    stemdesk_dsp::io::write_wav_f32(&tmp.path().join("sine_spike.wav"), &sine).unwrap();
+
+    let project_path = tmp.path().join("dry_key_stem.json");
+    let json = r#"{
+        "format": 2,
+        "bpm": 120,
+        "bars": 3,
+        "tail": 0.0,
+        "tracks": {
+            "A": {
+                "file": "sine_spike.wav",
+                "output": "none",
+                "fx": [
+                    {"id": "lim", "type": "limit", "ceiling_dbtp": -10.0, "lookahead_ms": 15.0}
+                ]
+            },
+            "B": {
+                "file": "sine_spike.wav",
+                "gain": -12.0,
+                "fx": [
+                    {"id": "duck", "type": "duck", "sidechain": {"source": "A", "tap": "dry"}}
+                ]
+            }
+        }
+    }"#;
+    std::fs::write(&project_path, json).unwrap();
+    let (doc, ir) = compile_and_validate(&project_path).unwrap();
+
+    let full_dir = tmp.path().join("full");
+    let mut o_full = RenderOptions::new(full_dir.clone());
+    o_full.use_cache = false;
+    let rep_full = render_project(&project_path, &doc, &ir, &o_full).unwrap();
+    assert_eq!(rep_full.pdc.total_samples, 0);
+    assert_eq!(rep_full.pdc.node_latencies["A"], 720);
+
+    let range_dir = tmp.path().join("bar2");
+    let mut o_range = RenderOptions::new(range_dir.clone());
+    o_range.use_cache = false;
+    o_range.bar_range = Some(BarRange {
+        start_bar: 2,
+        end_bar: 3,
+    });
+    let rep_range = render_project(&project_path, &doc, &ir, &o_range).unwrap();
+    // Reported master PDC latency stays 0 while Track A stem sees full 720-sample lookahead
+    assert_eq!(rep_range.pdc.total_samples, 0);
+    assert_eq!(rep_range.pdc.node_latencies["A"], 720);
+
+    let bar2_start = ir.tempo_map.bar_to_frame(2, sr) as usize;
+    let bar2_end = ir.tempo_map.bar_to_frame(3, sr) as usize;
+
+    for (rel, tol) in [("tracks/A.wav", 0.0), ("mix.wav", 5e-7)] {
+        let full_buf = read_audio(&full_dir.join(rel), sr).unwrap();
+        let range_buf = read_audio(&range_dir.join(rel), sr).unwrap();
+        assert_eq!(range_buf.len(), bar2_end - bar2_start);
+
+        let mut max_diff = 0.0_f64;
+        for i in 0..range_buf.len() {
+            max_diff = max_diff
+                .max((full_buf.left[bar2_start + i] - range_buf.left[i]).abs())
+                .max((full_buf.right[bar2_start + i] - range_buf.right[i]).abs());
+        }
+        assert!(
+            max_diff <= tol,
+            "{rel}: bar 2 range render diverged from full render (max_diff={max_diff}, tol={tol})"
+        );
+    }
 }

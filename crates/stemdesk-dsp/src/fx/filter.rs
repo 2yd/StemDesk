@@ -3,7 +3,7 @@ use stemdesk_schema::{
     amp_to_db, db_to_amp,
 };
 
-use crate::dsp_core::{DcBlocker, TptSvf};
+use crate::dsp_core::{DcBlocker, Oversampler, TptSvf};
 use crate::param::ParamEvaluator;
 
 #[derive(Default, Clone, Copy)]
@@ -184,34 +184,120 @@ impl AudioProcessor for FilterFx {
     }
 }
 
+struct EqBandRuntime {
+    mode: SvfMode,
+    hz: Param,
+    q: Param,
+    db: Param,
+    stages: usize,
+    svf_l: Vec<TptSvf>,
+    svf_r: Vec<TptSvf>,
+    ev_hz: ParamEvaluator,
+    ev_q: ParamEvaluator,
+    ev_db: ParamEvaluator,
+    hz_buf: Vec<f64>,
+    q_buf: Vec<f64>,
+    db_buf: Vec<f64>,
+    all_const: bool,
+}
+
+impl EqBandRuntime {
+    fn new(spec: EqBandSpec, max_block_size: usize) -> Self {
+        let stages = match spec.mode {
+            SvfMode::Lp | SvfMode::Hp | SvfMode::Bp => ((spec.slope_db / 12) as usize).clamp(1, 4),
+            _ => 1,
+        };
+        let mbs = max_block_size.max(1);
+        Self {
+            mode: spec.mode,
+            hz: spec.hz,
+            q: spec.q,
+            db: spec.db,
+            stages,
+            svf_l: vec![TptSvf::new(); stages],
+            svf_r: vec![TptSvf::new(); stages],
+            ev_hz: ParamEvaluator::new(mbs),
+            ev_q: ParamEvaluator::new(mbs),
+            ev_db: ParamEvaluator::new(mbs),
+            hz_buf: vec![0.0; mbs],
+            q_buf: vec![0.0; mbs],
+            db_buf: vec![0.0; mbs],
+            all_const: false,
+        }
+    }
+
+    fn reset(&mut self, max_block_size: usize) {
+        for f in self.svf_l.iter_mut().chain(self.svf_r.iter_mut()) {
+            f.reset();
+        }
+        let mbs = max_block_size.max(1);
+        self.ev_hz = ParamEvaluator::new(mbs);
+        self.ev_q = ParamEvaluator::new(mbs);
+        self.ev_db = ParamEvaluator::new(mbs);
+        self.hz_buf.resize(mbs, 0.0);
+        self.q_buf.resize(mbs, 0.0);
+        self.db_buf.resize(mbs, 0.0);
+    }
+
+    fn eval_block(&mut self, ctx: &ProcessContext<'_>, max_hz: f64, sr_eff: f64) {
+        let n = ctx.block_len;
+        if self.hz_buf.len() < n {
+            self.hz_buf.resize(n, 0.0);
+            self.q_buf.resize(n, 0.0);
+            self.db_buf.resize(n, 0.0);
+        }
+        let hz_b = self.ev_hz.eval_block(&self.hz, ctx, (5.0, max_hz));
+        let q_b = self.ev_q.eval_block(&self.q, ctx, (0.05, 30.0));
+        let db_b = self.ev_db.eval_block(&self.db, ctx, (-96.0, 36.0));
+        self.all_const = hz_b.is_constant() && q_b.is_constant() && db_b.is_constant();
+        if self.all_const {
+            let hz = hz_b.at(0);
+            let q = q_b.at(0);
+            let db = db_b.at(0);
+            for s in 0..self.stages {
+                self.svf_l[s].set_params(self.mode, hz, q, db, sr_eff);
+                self.svf_r[s].set_params(self.mode, hz, q, db, sr_eff);
+            }
+        } else {
+            for i in 0..n {
+                self.hz_buf[i] = hz_b.at(i);
+                self.q_buf[i] = q_b.at(i);
+                self.db_buf[i] = db_b.at(i);
+            }
+        }
+    }
+}
+
 pub struct EqFx {
     id: String,
-    bands: Vec<FilterFx>,
+    bands: Vec<EqBandRuntime>,
+    oversample: u8,
+    sr: f64,
+    os_l: Oversampler,
+    os_r: Oversampler,
     stats: RmsStats,
 }
 
 impl EqFx {
-    pub fn new(id: String, specs: Vec<EqBandSpec>, sr: u32, max_block_size: usize) -> Self {
+    pub fn new(
+        id: String,
+        specs: Vec<EqBandSpec>,
+        oversample: u8,
+        sr: u32,
+        max_block_size: usize,
+    ) -> Self {
+        let os_fac = if oversample == 2 { 2 } else { 1 };
         let bands = specs
             .into_iter()
-            .enumerate()
-            .map(|(i, b)| {
-                FilterFx::new(
-                    format!("{id}_b{i}"),
-                    "eq_band".into(),
-                    b.mode,
-                    b.hz,
-                    b.q,
-                    b.db,
-                    b.slope_db,
-                    sr,
-                    max_block_size,
-                )
-            })
+            .map(|b| EqBandRuntime::new(b, max_block_size))
             .collect();
         Self {
             id,
             bands,
+            oversample: os_fac,
+            sr: sr as f64,
+            os_l: Oversampler::new(os_fac),
+            os_r: Oversampler::new(os_fac),
             stats: RmsStats::default(),
         }
     }
@@ -219,30 +305,104 @@ impl EqFx {
 
 impl AudioProcessor for EqFx {
     fn reset(&mut self, sample_rate: u32, max_block_size: usize) {
+        self.sr = sample_rate as f64;
+        self.os_l.reset();
+        self.os_r.reset();
         for b in &mut self.bands {
-            b.reset(sample_rate, max_block_size);
+            b.reset(max_block_size);
         }
         self.stats.reset();
     }
 
+    fn latency_samples(&self) -> usize {
+        if self.oversample == 2 {
+            self.os_l.latency_samples()
+        } else {
+            0
+        }
+    }
+
     fn process(&mut self, io: &mut StereoBlockMut<'_>, ctx: &ProcessContext<'_>) {
         let n = ctx.block_len;
-        for i in 0..n {
-            self.stats.record_in(io.left[i], io.right[i]);
+        if n == 0 {
+            return;
         }
+        let max_hz = 0.49 * self.sr;
+        let sr_eff = if self.oversample == 2 {
+            2.0 * self.sr
+        } else {
+            self.sr
+        };
         for b in &mut self.bands {
-            b.process(io, ctx);
+            b.eval_block(ctx, max_hz, sr_eff);
         }
-        for i in 0..n {
-            self.stats.record_out(io.left[i], io.right[i]);
+
+        if self.oversample == 2 {
+            for i in 0..n {
+                let il = io.left[i];
+                let ir = io.right[i];
+                self.stats.record_in(il, ir);
+                for b in &mut self.bands {
+                    if !b.all_const {
+                        let hz = b.hz_buf[i];
+                        let q = b.q_buf[i];
+                        let db = b.db_buf[i];
+                        for s in 0..b.stages {
+                            b.svf_l[s].set_params(b.mode, hz, q, db, sr_eff);
+                            b.svf_r[s].set_params(b.mode, hz, q, db, sr_eff);
+                        }
+                    }
+                }
+                let bands = &mut self.bands;
+                let ol = self.os_l.process_sample(il, |mut s| {
+                    for b in bands.iter_mut() {
+                        for st in &mut b.svf_l {
+                            s = st.process(s);
+                        }
+                    }
+                    s
+                });
+                let or = self.os_r.process_sample(ir, |mut s| {
+                    for b in bands.iter_mut() {
+                        for st in &mut b.svf_r {
+                            s = st.process(s);
+                        }
+                    }
+                    s
+                });
+                io.left[i] = ol;
+                io.right[i] = or;
+                self.stats.record_out(ol, or);
+            }
+        } else {
+            for i in 0..n {
+                let mut l = io.left[i];
+                let mut r = io.right[i];
+                self.stats.record_in(l, r);
+                for b in &mut self.bands {
+                    if !b.all_const {
+                        let hz = b.hz_buf[i];
+                        let q = b.q_buf[i];
+                        let db = b.db_buf[i];
+                        for s in 0..b.stages {
+                            b.svf_l[s].set_params(b.mode, hz, q, db, sr_eff);
+                            b.svf_r[s].set_params(b.mode, hz, q, db, sr_eff);
+                        }
+                    }
+                    for s in 0..b.stages {
+                        l = b.svf_l[s].process(l);
+                        r = b.svf_r[s].process(r);
+                    }
+                }
+                io.left[i] = l;
+                io.right[i] = r;
+                self.stats.record_out(l, r);
+            }
         }
     }
 
     fn reset_telemetry(&mut self) {
         self.stats.reset();
-        for b in &mut self.bands {
-            b.reset_telemetry();
-        }
     }
 
     fn telemetry(&self) -> ProcessorTelemetry {
@@ -250,7 +410,7 @@ impl AudioProcessor for EqFx {
         ProcessorTelemetry {
             fx_id: self.id.clone(),
             fx_type: "eq".into(),
-            latency_samples: 0,
+            latency_samples: self.latency_samples(),
             input_rms_dbfs: in_rms,
             output_rms_dbfs: out_rms,
             ..Default::default()

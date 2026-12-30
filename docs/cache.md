@@ -20,7 +20,7 @@ Each stereo frame stores two `f64` samples (16 bytes). At 48 kHz, one buffer use
 
 ## Budget and Eviction
 
-Sibling projects in the same directory share `.stemdesk-cache` (override with `--cache-dir DIR` in `render`, `view`, `freeze`, `iterate`, `batch-ab`, and `cache` commands). `cache stats` counts valid versioned cache entries by file bytes, excluding temporary files, unrelated files, and filesystem overhead.
+Sibling projects in the same directory share `.stemdesk-cache` (override with `--cache-dir DIR` in `render`, `freeze`, `iterate`, `batch-ab`, and `cache` commands; `view` uses the sibling cache and supports `--no-cache` and `--cache-mib`). `cache stats` counts valid versioned cache entries by file bytes, excluding temporary files, unrelated files, and filesystem overhead.
 
 `render`, `view`, and `freeze` enforce a default 1024 MiB post-render budget (`--cache-mib 512` overrides a single run). New writes stay within the budget and LRU eviction runs at the end using file mtimes (cache read hits refresh mtimes). Concurrent writers, eviction failures, or in-flight files can temporarily exceed the target, and coarse filesystem mtime granularity affects eviction order. Very large projects may only fit a subset of nodes in cache.
 

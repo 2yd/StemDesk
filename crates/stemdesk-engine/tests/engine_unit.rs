@@ -2,14 +2,19 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use stemdesk_engine::cache::{
-    CacheStore, ClapLatencyMeta, HashWriter, LayerBEntry, compute_source_key, hash_file_bytes,
+    CacheStore, ClapLatencyMeta, ENGINE_CACHE_VERSION, HashWriter, LayerBEntry,
+    compute_clap_latency_key, compute_source_key, hash_file_bytes,
 };
 use stemdesk_engine::clap_bridge::{
     open_and_activate_clap, process_clap_fx, render_clap_instrument,
 };
 use stemdesk_engine::dag::compile_dag;
-use stemdesk_engine::pdc::{NodeLatencies, solve_pdc_with_sr};
+use stemdesk_engine::executor::BatchReuse;
+use stemdesk_engine::pdc::{
+    NodeLatencies, fx_spec_latency_samples, solve_pdc_with_sr, source_spec_latency_samples,
+};
 use stemdesk_engine::range::compute_render_window;
+use stemdesk_engine::render::{render_project, render_with_reuse};
 use stemdesk_schema::{
     BarRange, CanonicalNoteEvent, CanonicalPreset, CanonicalSource, NodeId, Param,
     ProcessorTelemetry, RenderOptions, StereoBuffer, TempoMap, TimeSig, compile_project,
@@ -399,7 +404,7 @@ fn budget_limits_writes_and_retains_recent_hits() {
     assert_eq!(stats(root).unwrap().total.files, 3);
     let hex = keys[0].to_hex();
     let path = root
-        .join("v1/a")
+        .join(format!("v{ENGINE_CACHE_VERSION}/a"))
         .join(&hex[..2])
         .join(format!("{hex}.sdcache"));
     std::fs::File::open(path)
@@ -425,9 +430,645 @@ fn pruning_ignores_links_to_another_cache() {
         0,
     );
     let root = tempfile::tempdir().unwrap();
-    std::os::unix::fs::symlink(outside.path().join("v1"), root.path().join("v1")).unwrap();
+    let vdir = format!("v{ENGINE_CACHE_VERSION}");
+    std::os::unix::fs::symlink(outside.path().join(&vdir), root.path().join(&vdir)).unwrap();
     assert_eq!(prune(root.path(), 0, true).unwrap().selected.files, 0);
     assert_eq!(stats(outside.path()).unwrap().total.files, 1);
+}
+
+#[test]
+fn test_clap_latency_key_changes_when_params_change() {
+    let tmp = tempfile::tempdir().unwrap();
+    let fake_bin = tmp.path().join("fake.clap");
+    std::fs::write(&fake_bin, b"fake-clap-binary").unwrap();
+
+    let mut p1 = BTreeMap::new();
+    p1.insert("Oversampling".to_owned(), Param::scalar(0.0));
+    let mut p2 = BTreeMap::new();
+    p2.insert("Oversampling".to_owned(), Param::scalar(1.0));
+
+    let k1 = compute_clap_latency_key(
+        &fake_bin,
+        "org.example.fx",
+        &CanonicalPreset::Default,
+        &p1,
+        48_000,
+        128,
+    )
+    .unwrap();
+    let k2 = compute_clap_latency_key(
+        &fake_bin,
+        "org.example.fx",
+        &CanonicalPreset::Default,
+        &p2,
+        48_000,
+        128,
+    )
+    .unwrap();
+    assert_ne!(k1, k2, "CLAP latency cache key must include params");
+}
+
+#[test]
+fn test_cache_rejects_oversize_tele_len_and_non_finite_pcm() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join(".cache");
+    let store = CacheStore::new(root.clone(), true);
+
+    // 1. Non-finite Layer A PCM rejected on load
+    let key_a = blake3::hash(b"nan_layer_a");
+    let nan_buf = StereoBuffer::from_vecs(vec![0.5, f64::NAN], vec![0.1, 0.2], 48_000);
+    store.store_layer_a(&key_a, &nan_buf, 0);
+    assert!(
+        store.load_layer_a(&key_a, 2, 48_000).is_none(),
+        "load_layer_a must reject non-finite cached audio"
+    );
+
+    // 2. Non-finite Layer B PCM rejected on load
+    let key_b = blake3::hash(b"nan_layer_b");
+    let entry = LayerBEntry {
+        post_fader: StereoBuffer::from_vecs(vec![f64::INFINITY, 0.0], vec![0.0, 0.0], 48_000),
+        pre_fader: None,
+        telemetry: Vec::new(),
+    };
+    store.store_layer_b(&key_b, &entry);
+    assert!(
+        store.load_layer_b(&key_b, 2, 48_000, false).is_none(),
+        "load_layer_b must reject non-finite cached audio"
+    );
+
+    // 3. Corrupted Layer B header with tele_len = u32::MAX cleanly returns None (no OOM)
+    let key_corrupt = blake3::hash(b"corrupt_tele_len");
+    let hex = key_corrupt.to_hex();
+    let path = root
+        .join(format!("v{ENGINE_CACHE_VERSION}/b"))
+        .join(&hex[..2])
+        .join(format!("{hex}.sdcache"));
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let mut raw = Vec::new();
+    raw.extend_from_slice(b"SDCB");
+    raw.extend_from_slice(&ENGINE_CACHE_VERSION.to_le_bytes());
+    raw.extend_from_slice(&48_000u32.to_le_bytes());
+    raw.extend_from_slice(&[0u8; 4]); // flags
+    raw.extend_from_slice(&2u64.to_le_bytes()); // frames
+    raw.extend_from_slice(&u32::MAX.to_le_bytes()); // absurd tele_len
+    std::fs::write(&path, &raw).unwrap();
+    assert!(store.load_layer_b(&key_corrupt, 2, 48_000, false).is_none());
+}
+
+#[test]
+fn test_solo_prunes_unrelated_buses_and_preserves_bus_sidechain() {
+    let json = r#"{
+        "format": 2,
+        "bpm": 120,
+        "bars": 2,
+        "tracks": {
+            "Kick": {
+                "stack": {"voices": [[0, 0.8, 0]], "harmonics": [1]},
+                "notes": [[0, 0.25, 36, 1.0], [1, 0.25, 36, 1.0]],
+                "output": "DrumBus"
+            },
+            "Pad": {
+                "stack": {"voices": [[0, 0.4, 0]], "harmonics": [1]},
+                "notes": [[0, 4.0, 60, 0.8]],
+                "output": "VerbBus"
+            },
+            "Bass": {
+                "stack": {"voices": [[0, 0.5, 0]], "harmonics": [1]},
+                "notes": [[0, 4.0, 36, 0.9]],
+                "output": "master",
+                "fx": [
+                    {"id": "duck_drums", "type": "duck", "sidechain": {"source": "DrumBus", "tap": "post_fader"}}
+                ]
+            }
+        },
+        "buses": {
+            "DrumBus": {"output": "master"},
+            "VerbBus": {"output": "master"}
+        }
+    }"#;
+
+    let doc = parse_project(json).unwrap();
+    let ir = compile_project(&doc, Path::new("."), None).unwrap();
+    let dag = compile_dag(&ir, Some(&["Bass".to_owned()])).unwrap();
+
+    // Unrelated VerbBus must be completely pruned under --solo Bass
+    assert!(!dag.audible_nodes.contains(&NodeId::Bus("VerbBus".into())));
+    assert!(!dag.active_buses.contains(&"VerbBus".to_owned()));
+    assert!(!dag.topo_order.contains(&NodeId::Bus("VerbBus".into())));
+
+    // DrumBus is NOT audible (not routed to master), yet pulled in with Kick -> DrumBus for sidechain!
+    assert!(!dag.audible_nodes.contains(&NodeId::Bus("DrumBus".into())));
+    assert!(dag.needs_postfader(&NodeId::Bus("DrumBus".into())));
+    assert!(dag.needs_postfader(&NodeId::Track("Kick".into())));
+    assert!(
+        dag.audio_edges.iter().any(
+            |e| e.from == NodeId::Track("Kick".into()) && e.to == NodeId::Bus("DrumBus".into())
+        )
+    );
+    assert!(
+        !dag.audio_edges
+            .iter()
+            .any(|e| e.from == NodeId::Bus("DrumBus".into()) && e.to == NodeId::Master)
+    );
+}
+
+#[test]
+fn test_muted_bus_dry_sidechain_invalidates_cache_on_upstream_edit() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cache_dir = tmp.path().join(".cache");
+    let proj_path = tmp.path().join("sc_bus.json");
+
+    let make_json = |kick_gain: f64| {
+        format!(
+            r#"{{
+                "format": 2,
+                "bpm": 120,
+                "bars": 1,
+                "tracks": {{
+                    "Kick": {{
+                        "gain": {kick_gain},
+                        "stack": {{"voices": [[0, 0.9, 0]], "harmonics": [1], "release": 30}},
+                        "notes": [[0, 0.5, 36, 1.0], [1, 0.5, 36, 1.0], [2, 0.5, 36, 1.0], [3, 0.5, 36, 1.0]],
+                        "output": "ScBus"
+                    }},
+                    "Bass": {{
+                        "stack": {{"voices": [[0, 0.5, 0]], "harmonics": [1]}},
+                        "notes": [[0, 4.0, 48, 0.9]],
+                        "output": "master",
+                        "fx": [
+                            {{"id": "duck_sc", "type": "duck", "sidechain": {{"source": "ScBus", "tap": "dry"}}, "threshold": -30, "ratio": 10, "depth": 24}}
+                        ]
+                    }}
+                }},
+                "buses": {{
+                    "ScBus": {{"mute": true, "output": "master"}}
+                }}
+            }}"#
+        )
+    };
+
+    // 1. Cold render with loud Kick (-0 dB) feeding muted ScBus tapped Dry
+    let j1 = make_json(0.0);
+    std::fs::write(&proj_path, &j1).unwrap();
+    let d1 = parse_project(&j1).unwrap();
+    let ir1 = compile_project(&d1, tmp.path(), None).unwrap();
+    let mut o1 = RenderOptions::new(tmp.path().join("t1"));
+    o1.cache_dir = Some(cache_dir.clone());
+    let r1 = render_project(&proj_path, &d1, &ir1, &o1).unwrap();
+    let gr1 = r1.fx_telemetry["Bass"][0].max_gr_db.unwrap_or(0.0);
+    assert!(
+        gr1 > 6.0,
+        "expected strong ducking from ScBus dry tap, got {gr1}"
+    );
+
+    // 2. Drop Kick gain to -60 dB: muted ScBus dry_key MUST change and invalidate Bass cache!
+    let j2 = make_json(-60.0);
+    std::fs::write(&proj_path, &j2).unwrap();
+    let d2 = parse_project(&j2).unwrap();
+    let ir2 = compile_project(&d2, tmp.path(), None).unwrap();
+    let mut o2 = RenderOptions::new(tmp.path().join("t2"));
+    o2.cache_dir = Some(cache_dir);
+    let r2 = render_project(&proj_path, &d2, &ir2, &o2).unwrap();
+    let gr2 = r2.fx_telemetry["Bass"][0].max_gr_db.unwrap_or(0.0);
+    assert!(
+        gr2 < 0.5,
+        "Bass cache must invalidate when upstream Kick feeding muted ScBus changes (got gr={gr2}, cache={:?})",
+        r2.cache
+    );
+}
+
+#[test]
+fn test_range_preroll_stateless_fx_and_long_modular_release() {
+    let tmp = tempfile::tempdir().unwrap();
+    let wav = tmp.path().join("stem.wav");
+    stemdesk_dsp::io::write_wav_f32(&wav, &StereoBuffer::zeros(96_000, 48_000)).unwrap();
+
+    // 1. AudioClips with only stateless FX (gain + width) -> zero preroll on --bars 2..3
+    let json_stateless = r#"{
+        "format": 2, "bpm": 120, "bars": 4,
+        "tracks": {
+            "Stem": {
+                "file": "stem.wav",
+                "fx": [{"type": "gain", "db": -3}]
+            }
+        },
+        "master": {"fx": [{"type": "width", "amount": 1.1}]}
+    }"#;
+    let ir_s = compile_project(&parse_project(json_stateless).unwrap(), tmp.path(), None).unwrap();
+    let dag_s = compile_dag(&ir_s, None).unwrap();
+    let mut opts = RenderOptions::new(tmp.path().join("unused"));
+    opts.bar_range = Some(BarRange {
+        start_bar: 2,
+        end_bar: 3,
+    });
+    let win_s = compute_render_window(&ir_s, &dag_s, &opts, &BTreeMap::new()).unwrap();
+    assert_eq!(
+        win_s.preroll_frames, 0,
+        "stateless FX must not rewind seekable AudioClips"
+    );
+
+    // 2. Modular track with 3000ms ADSR release triggered at beat 1.0 (1.5s before bar 2 at 120 BPM)
+    let json_long_rel = r#"{
+        "format": 2, "bpm": 120, "bars": 4,
+        "tracks": {
+            "Pad": {
+                "notes": [[1.0, 0.25, 60, 0.9]],
+                "modular": {
+                    "nodes": {
+                        "p": {"type": "pitch"},
+                        "osc": {"type": "osc", "wave": "sine", "freq": "p"},
+                        "env": {"type": "adsr", "attack_ms": 5, "decay_ms": 50, "sustain": 0.8, "release_ms": 3000},
+                        "out": {"type": "math", "op": "mul", "a": "osc", "b": "env"}
+                    },
+                    "output": "out"
+                }
+            }
+        }
+    }"#;
+    let ir_m = compile_project(&parse_project(json_long_rel).unwrap(), tmp.path(), None).unwrap();
+    let dag_m = compile_dag(&ir_m, None).unwrap();
+    let win_m = compute_render_window(&ir_m, &dag_m, &opts, &BTreeMap::new()).unwrap();
+    assert!(
+        win_m.sim_start <= ir_m.tempo_map.beat_to_frame(1.0, 48_000),
+        "long Modular ADSR release tail must be honored in preroll (sim_start={})",
+        win_m.sim_start
+    );
+}
+
+#[test]
+fn test_spec_latency_samples_matches_builtin_dsp_processors_and_sources() {
+    let json = r#"{
+        "format": 2, "bpm": 120, "bars": 1,
+        "tracks": {
+            "Mod": {
+                "notes": [[0, 1, 60, 0.8]],
+                "modular": {
+                    "nodes": {
+                        "p": {"type": "pitch"},
+                        "o": {"type": "osc", "wave": "saw", "freq": "p"},
+                        "sat": {"type": "saturate", "input": "o", "oversample": 4},
+                        "sd": {"type": "split_drive", "input": "sat", "drive": [1, 1, 1], "oversample": 2},
+                        "fs": {"type": "formant_sweep", "input": "sd", "mode": "stft", "fft_size": 512, "hop_size": 128, "bands": [{"hz": 600}]}
+                    },
+                    "output": "fs"
+                },
+                "fx": [
+                    {"type": "image", "hz": 200, "phase": "linear"},
+                    {"type": "image", "hz": 200, "phase": "zero_latency"},
+                    {"type": "saturate", "oversample": 1},
+                    {"type": "saturate", "oversample": 2},
+                    {"type": "saturate", "oversample": 4},
+                    {"type": "multiband_drive", "oversample": 2},
+                    {"type": "clipper", "oversample": 4},
+                    {"type": "compress", "lookahead_ms": 3.5},
+                    {"type": "limit", "lookahead_ms": 5.0, "true_peak": true},
+                    {"type": "limit", "lookahead_ms": 0.5, "true_peak": false},
+                    {"type": "room", "mode": "fdn"},
+                    {"type": "ott"},
+                    {"type": "diffuser"}
+                ]
+            },
+            "Fm2x": {
+                "notes": [[0, 1, 60, 0.8]],
+                "modular": {
+                    "nodes": {
+                        "p": {"type": "pitch"},
+                        "fm": {"type": "fm_osc", "freq": "p", "index": 2.0, "oversample": 2}
+                    },
+                    "output": "fm"
+                }
+            },
+            "Fm4x": {
+                "notes": [[0, 1, 60, 0.8]],
+                "modular": {
+                    "nodes": {
+                        "p": {"type": "pitch"},
+                        "fm": {"type": "fm_osc", "freq": "p", "index": 2.0, "oversample": 4}
+                    },
+                    "output": "fm"
+                }
+            },
+            "Drums": {
+                "notes": [[0, 0.5, 36, 1.0]],
+                "drum_rack": {
+                    "pads": [
+                        {
+                            "name": "kick",
+                            "key": 36,
+                            "modular": {
+                                "nodes": {
+                                    "p": {"type": "pitch"},
+                                    "o": {"type": "osc", "wave": "sine", "freq": "p"},
+                                    "sat": {"type": "saturate", "input": "o", "oversample": 2}
+                                },
+                                "output": "sat"
+                            }
+                        }
+                    ]
+                }
+            }
+        }
+    }"#;
+    let ir = compile_project(&parse_project(json).unwrap(), Path::new("."), None).unwrap();
+    let assets = stemdesk_dsp::inst::AssetBank::new();
+    let sr = ir.sample_rate;
+
+    for track in ir.tracks.values() {
+        let built = stemdesk_dsp::inst::build_source(&track.source, sr, 128, &assets).unwrap();
+        assert_eq!(
+            source_spec_latency_samples(&track.source),
+            built.latency_samples(),
+            "source_spec_latency_samples mismatch on track {}",
+            track.id
+        );
+        for fx in &track.fx {
+            let proc = stemdesk_dsp::fx::build_processor(fx, sr, 128, &assets).unwrap();
+            assert_eq!(
+                fx_spec_latency_samples(fx, sr),
+                proc.latency_samples(),
+                "fx_spec_latency_samples mismatch on fx {} ({})",
+                fx.id,
+                fx.fx_type
+            );
+        }
+    }
+    // Verify FmOsc downsample-only latency constants (coordinated with stemdesk-dsp Phase 1)
+    assert_eq!(stemdesk_engine::pdc::fm_osc_latency_samples(1), 0);
+    assert_eq!(stemdesk_engine::pdc::fm_osc_latency_samples(2), 7);
+    assert_eq!(stemdesk_engine::pdc::fm_osc_latency_samples(4), 11);
+}
+
+#[test]
+fn test_batch_reuse_retains_layer_a_across_fx_sweeps() {
+    let tmp = tempfile::tempdir().unwrap();
+    let proj_path = tmp.path().join("sweep.json");
+    let cache_dir = tmp.path().join(".cache");
+    let make_json = |fx_db: f64| {
+        format!(
+            r#"{{
+                "format": 2, "bpm": 120, "bars": 1,
+                "tracks": {{
+                    "Lead": {{
+                        "stack": {{"voices": [[0, 0.4, 0]], "harmonics": [1, 0.5]}},
+                        "notes": [[0, 2, 60, 0.9]],
+                        "fx": [{{"id": "trim", "type": "gain", "db": {fx_db}}}]
+                    }}
+                }}
+            }}"#
+        )
+    };
+
+    let mut reuse = BatchReuse::new(64 << 20);
+
+    let j1 = make_json(0.0);
+    std::fs::write(&proj_path, &j1).unwrap();
+    let d1 = parse_project(&j1).unwrap();
+    let ir1 = compile_project(&d1, tmp.path(), None).unwrap();
+    let mut o1 = RenderOptions::new(tmp.path().join("v1"));
+    o1.cache_dir = Some(cache_dir.clone());
+    let r1 = render_with_reuse(&proj_path, &d1, &ir1, &o1, &mut reuse).unwrap();
+    assert_eq!(r1.cache.source_misses, 1);
+
+    // Wipe disk Layer A directory completely; BatchReuse must still serve Layer A from RAM!
+    let layer_a_dir = cache_dir.join(format!("v{ENGINE_CACHE_VERSION}/a"));
+    if layer_a_dir.exists() {
+        std::fs::remove_dir_all(&layer_a_dir).unwrap();
+    }
+
+    let j2 = make_json(-3.0);
+    std::fs::write(&proj_path, &j2).unwrap();
+    let d2 = parse_project(&j2).unwrap();
+    let ir2 = compile_project(&d2, tmp.path(), None).unwrap();
+    let mut o2 = RenderOptions::new(tmp.path().join("v2"));
+    o2.cache_dir = Some(cache_dir);
+    let r2 = render_with_reuse(&proj_path, &d2, &ir2, &o2, &mut reuse).unwrap();
+    assert_eq!(
+        r2.cache.source_hits, 1,
+        "expected Layer A hit from in-memory BatchReuse after FX-only change, got {:?}",
+        r2.cache
+    );
+    assert_eq!(r2.cache.source_misses, 0);
+}
+
+#[test]
+fn test_phase2_container_and_dynamic_eq_spec_latency_and_preroll() {
+    let json = r#"{
+        "format": 2, "bpm": 120, "bars": 4,
+        "tracks": {
+            "Kick": {
+                "stack": {"voices": [[0, 0.8, 0]], "harmonics": [1]},
+                "notes": [[0, 0.25, 36, 1.0]],
+                "output": "none"
+            },
+            "Lead": {
+                "stack": {"voices": [[0, 0.4, 0]], "harmonics": [1]},
+                "notes": [[0, 8, 60, 0.9]],
+                "fx": [
+                    {"id": "eq1", "type": "eq", "oversample": 1, "bands": [{"mode": "bell", "hz": 1000, "db": 2}]},
+                    {"id": "eq2", "type": "eq", "oversample": 2, "bands": [{"mode": "high_shelf", "hz": 14000, "db": 3}]},
+                    {"id": "deq1", "type": "dynamic_eq", "bands": [{"hz": 200}]},
+                    {"id": "deq2", "type": "dynamic_eq", "key": "Kick", "lookahead_ms": 2.0, "oversample": 2, "bands": [{"hz": 80, "release_ms": 400}]},
+                    {
+                        "id": "par",
+                        "type": "parallel",
+                        "dry_db": 0,
+                        "branches": [
+                            {"id": "a", "fx": [{"type": "saturate", "oversample": 2}, {"type": "saturate", "oversample": 4}]},
+                            {"id": "b", "fx": [{"type": "image", "hz": 200, "phase": "linear"}]},
+                            {"id": "muted_big", "mute": true, "fx": [{"type": "limit", "lookahead_ms": 20.0}]}
+                        ]
+                    },
+                    {
+                        "id": "mb",
+                        "type": "multiband_split",
+                        "wet": 0.5,
+                        "low": {"fx": [{"type": "limit", "lookahead_ms": 5.0, "true_peak": true}]},
+                        "mid": {"fx": [{"type": "saturate", "oversample": 2}]},
+                        "high": {"fx": [{"type": "eq", "oversample": 2, "bands": [{"mode": "high_shelf", "hz": 12000, "db": 2}]}]}
+                    },
+                    {
+                        "id": "ms",
+                        "type": "mid_side",
+                        "mid": {"fx": [{"type": "dynamic_eq", "lookahead_ms": 2.0, "oversample": 2, "bands": [{"hz": 250}]}]},
+                        "side": {"fx": [{"type": "room", "seconds": 1.5}]}
+                    }
+                ]
+            }
+        }
+    }"#;
+    let ir = compile_project(&parse_project(json).unwrap(), Path::new("."), None).unwrap();
+    let sr = ir.sample_rate;
+    let fx = &ir.tracks["Lead"].fx;
+    let assets = stemdesk_dsp::inst::AssetBank::new();
+
+    assert_eq!(fx_spec_latency_samples(&fx[0], sr), 0);
+    assert_eq!(fx_spec_latency_samples(&fx[1], sr), 15);
+    assert_eq!(fx_spec_latency_samples(&fx[2], sr), 0);
+    assert_eq!(fx_spec_latency_samples(&fx[3], sr), 96 + 15);
+    assert_eq!(fx_spec_latency_samples(&fx[4], sr), 512);
+    assert_eq!(fx_spec_latency_samples(&fx[5], sr), 240);
+    assert_eq!(fx_spec_latency_samples(&fx[6], sr), 96 + 15);
+
+    // Exact parity against live stemdesk-dsp processors
+    for slot in fx {
+        let proc = stemdesk_dsp::fx::build_processor(slot, sr, 128, &assets).unwrap();
+        assert_eq!(
+            fx_spec_latency_samples(slot, sr),
+            proc.latency_samples(),
+            "latency mismatch on slot {} ({})",
+            slot.id,
+            slot.fx_type
+        );
+    }
+
+    // Recursive preroll picks up Room inside MidSide & DynamicEq release
+    let dag = compile_dag(&ir, None).unwrap();
+    let mut opts = RenderOptions::new("/tmp/unused".into());
+    opts.bar_range = Some(BarRange {
+        start_bar: 3,
+        end_bar: 4,
+    });
+    opts.fast_range = true;
+    let win = compute_render_window(&ir, &dag, &opts, &BTreeMap::new()).unwrap();
+    assert!(
+        win.preroll_frames >= (1.5 * sr as f64).round() as u64,
+        "expected recursive Room(1.5s) preroll inside MidSide, got {}",
+        win.preroll_frames
+    );
+}
+
+#[test]
+fn test_phase2_output_none_dag_and_solo_sends() {
+    let json = r#"{
+        "format": 2, "bpm": 120, "bars": 2,
+        "tracks": {
+            "GhostKick": {
+                "stack": {"voices": [[0, 0.8, 0]], "harmonics": [1]},
+                "notes": [[0, 0.25, 36, 1.0]],
+                "output": "none"
+            },
+            "SendOnly": {
+                "stack": {"voices": [[0, 0.5, 0]], "harmonics": [1]},
+                "notes": [[0, 2, 60, 0.9]],
+                "output": "none",
+                "sends": {"Verb": 0.0}
+            },
+            "Pad": {
+                "stack": {"voices": [[0, 0.4, 0]], "harmonics": [1]},
+                "notes": [[0, 2, 64, 0.8]],
+                "output": "OtherBus"
+            }
+        },
+        "buses": {
+            "Verb": {"output": "master"},
+            "OtherBus": {"output": "master"}
+        }
+    }"#;
+    let ir = compile_project(&parse_project(json).unwrap(), Path::new("."), None).unwrap();
+
+    // Full DAG: GhostKick & SendOnly are audible (stems exported), neither has MainRoute to master
+    let dag_full = compile_dag(&ir, None).unwrap();
+    assert!(
+        dag_full
+            .audible_nodes
+            .contains(&NodeId::Track("GhostKick".into()))
+    );
+    assert!(
+        dag_full
+            .audible_nodes
+            .contains(&NodeId::Track("SendOnly".into()))
+    );
+    assert!(
+        !dag_full
+            .audio_edges
+            .iter()
+            .any(|e| e.from == NodeId::Track("GhostKick".into()))
+    );
+
+    // Solo SendOnly: Verb is reachable via Send edge and stays active; OtherBus is pruned
+    let dag_solo = compile_dag(&ir, Some(&["SendOnly".to_owned()])).unwrap();
+    assert!(dag_solo.audible_nodes.contains(&NodeId::Bus("Verb".into())));
+    assert!(
+        !dag_solo
+            .audible_nodes
+            .contains(&NodeId::Bus("OtherBus".into()))
+    );
+}
+
+#[test]
+fn test_phase2_container_ir_asset_hash_invalidates_cache() {
+    use stemdesk_engine::cache::compute_node_key;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let ir_path = tmp.path().join("hall.wav");
+    stemdesk_dsp::io::write_wav_f32(&ir_path, &StereoBuffer::zeros(1024, 48_000)).unwrap();
+
+    let json = r#"{
+        "format": 2, "bpm": 120, "bars": 1,
+        "tracks": {
+            "T": {
+                "stack": {"voices": [[0, 0.4, 0]], "harmonics": [1]},
+                "notes": [[0, 1, 60, 0.8]],
+                "fx": [{
+                    "id": "par",
+                    "type": "parallel",
+                    "branches": [{
+                        "id": "wet",
+                        "fx": [{"type": "room", "mode": "conv", "ir_file": "hall.wav", "wet": 1.0}]
+                    }]
+                }]
+            }
+        }
+    }"#;
+    let ir = compile_project(&parse_project(json).unwrap(), tmp.path(), None).unwrap();
+    let node = NodeId::Track("T".into());
+    let pdc_plan = stemdesk_engine::pdc::NodePdcPlan::default();
+    let t = &ir.tracks["T"];
+
+    let k1 = compute_node_key(
+        &ir,
+        128,
+        0,
+        0,
+        ir.total_frames,
+        &node,
+        &pdc_plan,
+        None,
+        &[],
+        &[],
+        &t.fx,
+        &t.gain,
+        &t.pan,
+        &[],
+    )
+    .unwrap();
+
+    // Mutate hall.wav bytes on disk -> container recursive asset hash MUST change node key
+    let mut changed = StereoBuffer::zeros(1024, 48_000);
+    changed.left[0] = 0.75;
+    stemdesk_dsp::io::write_wav_f32(&ir_path, &changed).unwrap();
+
+    let k2 = compute_node_key(
+        &ir,
+        128,
+        0,
+        0,
+        ir.total_frames,
+        &node,
+        &pdc_plan,
+        None,
+        &[],
+        &[],
+        &t.fx,
+        &t.gain,
+        &t.pan,
+        &[],
+    )
+    .unwrap();
+    assert_ne!(
+        k1, k2,
+        "editing IR inside parallel container must invalidate Layer B cache key"
+    );
 }
 
 #[test]

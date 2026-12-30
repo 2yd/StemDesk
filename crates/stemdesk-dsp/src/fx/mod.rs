@@ -1,4 +1,6 @@
+pub mod containers;
 pub mod delay;
+pub mod dynamic_eq;
 pub mod dynamics;
 pub mod filter;
 pub mod image;
@@ -13,7 +15,9 @@ use stemdesk_schema::{
 
 use crate::DspError;
 use crate::dsp_core::StereoIntDelay;
+use crate::fx::containers::{MidSideFx, MultibandSplitFx, ParallelFx};
 use crate::fx::delay::DelayFx;
+use crate::fx::dynamic_eq::DynamicEqFx;
 use crate::fx::dynamics::{DynamicsFx, LimiterFx, OttFx, TransientFx};
 use crate::fx::filter::{DcBlockFx, EqFx, FilterFx, GainFx, SweepFx, WidthFx};
 use crate::fx::image::ImageFx;
@@ -217,7 +221,23 @@ pub fn build_processor(
             sr,
             mbs,
         )),
-        CanonicalFxKind::Eq { bands } => Box::new(EqFx::new(id, bands.clone(), sr, mbs)),
+        CanonicalFxKind::Eq { bands, oversample } => {
+            Box::new(EqFx::new(id, bands.clone(), *oversample, sr, mbs))
+        }
+        CanonicalFxKind::DynamicEq {
+            bands,
+            detector,
+            lookahead_ms,
+            oversample,
+        } => Box::new(DynamicEqFx::new(
+            id,
+            bands.clone(),
+            *detector,
+            *lookahead_ms,
+            *oversample,
+            sr,
+            mbs,
+        )),
         CanonicalFxKind::Sweep { hz, q } => {
             Box::new(SweepFx::new(id, hz.clone(), q.clone(), sr, mbs))
         }
@@ -526,6 +546,36 @@ pub fn build_processor(
                 ))
             }
         },
+        CanonicalFxKind::Parallel { dry_db, branches } => Box::new(ParallelFx::new(
+            id,
+            dry_db.clone(),
+            branches,
+            sr,
+            mbs,
+            assets,
+        )?),
+        CanonicalFxKind::MultibandSplit {
+            low_hz,
+            high_hz,
+            low,
+            mid,
+            high,
+            wet,
+        } => Box::new(MultibandSplitFx::new(
+            id,
+            *low_hz,
+            *high_hz,
+            low,
+            mid,
+            high,
+            wet.clone(),
+            sr,
+            mbs,
+            assets,
+        )?),
+        CanonicalFxKind::MidSide { mid, side } => {
+            Box::new(MidSideFx::new(id, mid, side, sr, mbs, assets)?)
+        }
         CanonicalFxKind::Clap { plugin, .. } => {
             return Err(DspError::Message(format!(
                 "CLAP FX `{plugin}` must be built by stemdesk-clap/stemdesk-engine"

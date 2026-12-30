@@ -81,6 +81,16 @@ pub fn bounds(kind: &str, name: &str, k: &str) -> &'static str {
         (_, "DrumRackPadSpec", "choke_fade_ms") => "0.2..200 ms",
         (_, "DrumRackPadSpec", "gain_db") => "-120..36 dB",
         (_, "DrumRackPadSpec", "pan") => "-1..1",
+        (_, "NoteBendPoint", "time") => "0..1e6 (strictly increasing)",
+        (_, "NoteBendPoint", "cents") => "-4800..4800 ct",
+        (_, "NoteBendPoint", "tension") => "0.25..16",
+        (_, "RichNoteSpec", "beat") => "0..1e6",
+        (_, "RichNoteSpec", "dur") => "1e-5..1e6",
+        (_, "RichNoteSpec", "vel") => "1e-5..1",
+        (_, "RichNoteSpec", "pitch_cents") => "-1200..1200 ct",
+        (_, "RichNoteSpec", "pan") => "-1..1",
+        (_, "RichNoteSpec", "probability") => "0..1",
+        (_, "RichNoteSpec", "channel") => "0..15",
         ("node", "fm_osc", "index") => "0..64",
         ("node", "fm_osc", "ratio") => "0.01..32",
         ("node", "fm_osc", "warp") => "-16..16",
@@ -101,10 +111,30 @@ pub fn bounds(kind: &str, name: &str, k: &str) -> &'static str {
         (_, "stack" | "StackSpec", "spread") => "0..3",
         (_, "modular" | "ModularSpec", "max_voices") => "1..32",
         (_, "modular" | "ModularSpec", "glide_ms") => "0..2000 ms",
+        ("fx", "eq" | "dynamic_eq", "oversample") => "1|2",
+        ("fx", "parallel", "dry_db") => "-120..24 dB",
+        ("fx", "parallel", "branches") => "1..16",
+        ("fx", "multiband_split", "low_hz") => "20..10000 Hz",
+        ("fx", "multiband_split", "high_hz") => "low_hz+20..20000 Hz",
+        (_, "FxBranchSpec" | "MultibandSplitBand" | "MidSideChannelSpec", "gain") => "-120..24 dB",
+        (_, "FxBranchSpec" | "MultibandSplitBand", "pan") => "-1..1",
+        (_, "DynamicEqBandSpec", "hz" | "sc_hz") => "10..22000 Hz",
+        (_, "DynamicEqBandSpec", "q") => "0.1..20",
+        (_, "DynamicEqBandSpec", "sc_q") => "0.3..12",
+        (_, "DynamicEqBandSpec", "gain_db" | "range_db") => "-24..24 dB",
+        (_, "DynamicEqBandSpec", "threshold_db") => "-80..12 dB",
+        (_, "DynamicEqBandSpec", "ratio") => "1..20",
+        (_, "DynamicEqBandSpec", "knee_db") => "0..24 dB",
+        (_, "DynamicEqBandSpec", "attack_ms") => "0.5..500 ms",
+        (_, "DynamicEqBandSpec", "release_ms") => "5..2000 ms",
+        (_, "MacroSpec", "value") => "0..1",
+        (_, "MacroSpec", "bindings") => "1..32",
+        (_, "MacroBindingSpec", "tension") => "0.25..16",
         (_, "multiband_drive" | "split_drive", "drive") => "0.05..32 linear",
         (_, "multiband_drive" | "split_drive", "gain") => "0..8 linear",
         (_, "multiband_drive" | "split_drive", "high_hz") => "low_hz+10..20000 Hz",
-        (_, "multiband_drive" | "split_drive" | "width", "low_hz") => "20..10000 Hz",
+        (_, "multiband_drive" | "split_drive", "low_hz") => "20..10000 Hz",
+        ("node", "width", "low_hz") => "20..4000 Hz",
         (_, "saturate", "drive" | "drive_db") | ("fx", _, "makeup_db" | "drive_db") => "-24..36 dB",
         (_, "saturate", "trim" | "trim_db") => "-96..24 dB",
         (_, _, "oversample") => "1|2|4",
@@ -127,12 +157,23 @@ pub fn tip(kind: &str, name: &str) -> &'static str {
             "Connect nodes by ID. Supports slide_only per-note glide, per-note MPE bend curves (note.bend), and reusable project subgraphs. See examples neuro-bass."
         }
         (_, "drum_rack") => {
-            "Multi-pad pure-synthesis drum kit with per-pad modular graphs, choke_group, and step-grid pad lane names. See describe DrumRackPadSpec."
+            "Multi-pad pure-synthesis drum kit with per-pad modular graphs, choke_group, per-note bend curves, and step-grid pad lanes. See describe DrumRackPadSpec."
         }
         (_, "file") => {
             "Use tracks.ID.file for a single file. These fields describe placed audio in tracks.ID.clips[]."
         }
-        (_, "sampler") => "Map local files to note keys. See describe SamplerZoneSpec.",
+        (_, "sampler") => {
+            "Map local files to note keys with per-note bend curves. See describe SamplerZoneSpec."
+        }
+        (_, "RichNoteSpec") => {
+            "Expressive note event supporting key names, pitch_cents, pan, probability, slide (with modular slide_only), and per-note bend curves."
+        }
+        (_, "NoteBendInput") => {
+            "Compact [[seconds,cents],...] or {unit:'seconds'|'beats',points:[{time,cents,curve?,tension?}]} (1..=256 pts, cents -4800..4800)."
+        }
+        (_, "NoteBendDetailedSpec") => {
+            "Per-note pitch bend curve relative to note onset (unit: seconds or beats, 1..=256 strictly increasing points)."
+        }
         (_, "compress") => {
             "Above threshold, ratio sets compression and depth caps reduction. Start at 2:1 for a bus. Use makeup_db to match loudness."
         }
@@ -164,6 +205,39 @@ pub fn tip(kind: &str, name: &str) -> &'static str {
         (_, "chorus") => "Stereo modulated delay ensemble with feedback and wet band-limiting.",
         (_, "phaser") => {
             "Multi-stage swept allpass notch filter with feedback and stereo LFO phase offset."
+        }
+        (_, "eq") => {
+            "Multi-band parametric EQ. Set oversample=2 for Nyquist-decramped high frequencies (15-sample PDC)."
+        }
+        (_, "dynamic_eq") => {
+            "1..8 band internal or sidechained dynamic EQ (cut when range_db<0, boost when >0). oversample=2 decramps highs. See describe DynamicEqBandSpec."
+        }
+        (_, "DynamicEqBandSpec") => {
+            "One dynamic EQ band (bell|low_shelf|high_shelf). range_db<0 ducks above threshold_db; sc_hz/sc_q tune detector independently."
+        }
+        (_, "fx_chain") => {
+            "Instantiates a reusable top-level fx_chains entry with param alias overrides. Splices flat at wet=1; PDC-aligned parallel wet when <1."
+        }
+        (_, "FxChainSpec") => {
+            "Reusable FX chain definition under top-level fx_chains. Map param aliases to inner paths like 'sat.drive' or ['hp.hz','lp.hz']."
+        }
+        (_, "parallel") => {
+            "Inline parallel FX rack (1..16 branches + optional dry_db) with automatic internal branch PDC alignment. Address branches by id or branch_N."
+        }
+        (_, "FxBranchSpec") => {
+            "One branch inside a parallel FX container (gain, pan, mute, phase_invert, and serial fx list)."
+        }
+        (_, "multiband_split") => {
+            "3-band LR4 crossover FX rack (low/mid/high) with internal branch PDC and phase-matched dry/wet blend."
+        }
+        (_, "mid_side") => {
+            "Mid/Side FX container (M=0.5*(L+R), S=0.5*(L-R)) with independent mid/side chains and internal PDC alignment."
+        }
+        (_, "MacroSpec") => {
+            "0..1 macro control on project, track, or bus mapped onto 1..32 modular/FX targets via linear|exp|log|s_curve. Edit macros.NAME.value."
+        }
+        (_, "MacroBindingSpec") => {
+            "Binds a 0..1 macro to a target dot-path across [min, max] (min>max inverts)."
         }
         (_, "diffuser") => {
             "Static stereo allpass phase diffuser with LR4 low-band mono protection and optional Haas micro-delay."
@@ -234,12 +308,42 @@ pub fn example(kind: &str, name: &str) -> Option<Value> {
         ("fx", "diffuser") => {
             json!({"type":name,"stages":6,"low_hz":180,"freq_hz":1200,"spread":0.65})
         }
+        ("fx", "dynamic_eq") => {
+            json!({"type":name,"bands":[{"hz":250,"q":1.8,"threshold_db":-20,"range_db":-6}]})
+        }
+        ("fx", "parallel") => {
+            json!({"type":name,"dry_db":0,"branches":[{"id":"grit","gain":-9,"fx":[{"type":"saturate","drive":6}]}]})
+        }
+        ("fx", "multiband_split") => {
+            json!({"type":name,"low_hz":165,"high_hz":2600,"mid":{"fx":[{"type":"saturate","drive":3}]}})
+        }
+        ("fx", "mid_side") => {
+            json!({"type":name,"side":{"gain":2,"fx":[{"type":"hp","hz":180}]}})
+        }
         (
             "fx",
             "hp" | "lp" | "bp" | "sweep" | "bell" | "low_shelf" | "high_shelf" | "notch"
             | "allpass" | "image",
         ) => json!({"type":name,"hz":320}),
-        ("fx", "eq" | "clap") => return None,
+        ("fx", "eq" | "clap" | "fx_chain") => return None,
+        ("type", "FxChainSpec") => {
+            json!({"params":{"drive":"sat.drive"},"fx":[{"id":"sat","type":"saturate","drive":4}]})
+        }
+        ("type", "DynamicEqBandSpec") => {
+            json!({"mode":"bell","hz":250,"q":1.8,"threshold_db":-20,"range_db":-6,"ratio":3})
+        }
+        ("type", "MacroSpec") => {
+            json!({"value":0.5,"bindings":[{"target":"fx.sat.drive","min":0,"max":12}]})
+        }
+        ("type", "RichNoteSpec") => {
+            json!({"beat":0,"dur":1,"key":"A3","vel":0.9,"bend":[[0,0],[0.08,150],[0.25,0]]})
+        }
+        ("type", "NoteBendInput") => {
+            json!({"unit":"beats","points":[{"time":0,"cents":0},{"time":0.5,"cents":-200,"curve":"exp"}]})
+        }
+        ("type", "NoteBendDetailedSpec") => {
+            json!({"unit":"seconds","points":[{"time":0,"cents":0},{"time":0.1,"cents":100}]})
+        }
         ("fx", _) => json!({"type":name}),
         _ => return None,
     })

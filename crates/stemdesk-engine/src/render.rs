@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use rayon::prelude::*;
 use stemdesk_schema::{
     AudioAnalysis, CanonicalProject, NodeId, OutputFormat, ProjectDocument, RenderOptions,
     RenderReport, StereoBuffer, amp_to_db, db_to_amp, rewrite_project_paths,
@@ -205,15 +206,22 @@ pub fn render_with_reuse(
     }
 
     let master_delay = exec.pdc.node_plan(&NodeId::Master).postfader_delay;
-    let mut mix = trim_and_loop(
-        &exec.master_raw,
-        preroll,
-        master_delay,
-        out_len,
-        opts.loop_render,
-        bar_frames,
-    );
-    drop(exec.master_raw);
+    let mut mix = if preroll == 0
+        && master_delay == 0
+        && exec.master_raw.len() == out_len
+        && (!opts.loop_render || bar_frames == 0 || out_len <= bar_frames)
+    {
+        exec.master_raw
+    } else {
+        trim_and_loop(
+            &exec.master_raw,
+            preroll,
+            master_delay,
+            out_len,
+            opts.loop_render,
+            bar_frames,
+        )
+    };
 
     // Linear anti-click tail fade on full non-loop render with tail > 0 (matches engine.py)
     if !opts.loop_render && exec.window.is_full_render && ir.tail_secs > 0.0 {
@@ -287,12 +295,18 @@ pub fn render_with_reuse(
         let buses_dir = stage.path().join("buses");
         fs::create_dir(&tracks_dir)?;
         fs::create_dir(&buses_dir)?;
-        for (id, stem) in &track_stems {
-            stemdesk_dsp::io::write_wav_f32(&tracks_dir.join(format!("{id}.wav")), stem)?;
-        }
-        for (id, stem) in &bus_stems {
-            stemdesk_dsp::io::write_wav_f32(&buses_dir.join(format!("{id}.wav")), stem)?;
-        }
+        let stem_writes: Vec<(PathBuf, &StereoBuffer)> = track_stems
+            .iter()
+            .map(|(id, stem)| (tracks_dir.join(format!("{id}.wav")), stem))
+            .chain(
+                bus_stems
+                    .iter()
+                    .map(|(id, stem)| (buses_dir.join(format!("{id}.wav")), stem)),
+            )
+            .collect();
+        stem_writes
+            .into_par_iter()
+            .try_for_each(|(path, stem)| stemdesk_dsp::io::write_wav_f32(&path, stem))?;
     }
 
     // 3. Read back quantized mix.wav and run full psychoacoustic + masking analysis
@@ -314,34 +328,55 @@ pub fn render_with_reuse(
     if let Err(e) = maintenance {
         warnings.push(format!("Cache maintenance: {e}"));
     }
+
+    let track_items: Vec<(&String, &StereoBuffer)> = track_stems.iter().collect();
+    let track_results: Vec<Result<(String, AudioAnalysis), EngineError>> = track_items
+        .into_par_iter()
+        .map(|(id, stem)| {
+            let analysis = stemdesk_analyze::analyze_audio(
+                stem,
+                Some(&ir.tempo_map),
+                Some(exec.window.bar_range),
+                None,
+                opts.verbose_report,
+            )?;
+            Ok((id.clone(), analysis))
+        })
+        .collect();
     let mut track_reports: BTreeMap<String, AudioAnalysis> = BTreeMap::new();
-    for (id, stem) in &track_stems {
-        let analysis = stemdesk_analyze::analyze_audio(
-            stem,
-            Some(&ir.tempo_map),
-            Some(exec.window.bar_range),
-            None,
-            opts.verbose_report,
-        )?;
+    for res in track_results {
+        let (id, analysis) = res?;
+        track_reports.insert(id, analysis);
+    }
+    for (id, analysis) in &track_reports {
         if analysis.peak_dbfs < -100.0 {
             warnings.push(format!("{id}: silent"));
         }
-        track_reports.insert(id.clone(), analysis);
     }
 
+    let bus_items: Vec<(&String, &StereoBuffer)> = bus_stems.iter().collect();
+    let bus_results: Vec<Result<(String, AudioAnalysis), EngineError>> = bus_items
+        .into_par_iter()
+        .map(|(id, stem)| {
+            let analysis = stemdesk_analyze::analyze_audio(
+                stem,
+                Some(&ir.tempo_map),
+                Some(exec.window.bar_range),
+                None,
+                opts.verbose_report,
+            )?;
+            Ok((id.clone(), analysis))
+        })
+        .collect();
     let mut bus_reports: BTreeMap<String, AudioAnalysis> = BTreeMap::new();
-    for (id, stem) in &bus_stems {
-        let analysis = stemdesk_analyze::analyze_audio(
-            stem,
-            Some(&ir.tempo_map),
-            Some(exec.window.bar_range),
-            None,
-            opts.verbose_report,
-        )?;
+    for res in bus_results {
+        let (id, analysis) = res?;
+        bus_reports.insert(id, analysis);
+    }
+    for (id, analysis) in &bus_reports {
         if analysis.peak_dbfs < -100.0 {
             warnings.push(format!("{id}: silent"));
         }
-        bus_reports.insert(id.clone(), analysis);
     }
 
     let masking_clashes = if opts.preview {

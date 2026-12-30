@@ -1,5 +1,5 @@
 use crate::diagnostic::{EditPath, failure};
-use crate::history::{lock_project, replace_project, save_snapshot};
+use crate::history::{lock_project, replace_project, save_snapshot, unified_diff_docs};
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json, value::RawValue};
 use std::{collections::BTreeMap, fs, path::Path};
@@ -18,24 +18,41 @@ fn missing(path: &str, segment: &str) -> anyhow::Error {
     )
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ArrayKind {
+    Plain,
+    Fx,
+    Branches,
+    Pads,
+}
+
 // Both reads and writes use the same resolver. Synthesized FX names follow the IR's
-// type_index convention. Never infer FX names for unrelated arrays.
-fn index(arr: &[Value], seg: &str, fx: bool, path: &str) -> Result<usize> {
+// type_index convention, parallel branches follow branch_index, and drum pads match by name.
+fn index(arr: &[Value], seg: &str, kind: ArrayKind, path: &str) -> Result<usize> {
     if let Ok(i) = seg.parse::<usize>() {
         return (i < arr.len())
             .then_some(i)
             .ok_or_else(|| missing(path, seg));
     }
-    let mut hits = arr.iter().enumerate().filter(|(i, el)| {
-        if let Some(id) = el.get("id").and_then(Value::as_str) {
-            id == seg
-        } else if fx {
-            el.get("type")
-                .and_then(Value::as_str)
-                .is_some_and(|t| format!("{t}_{i}") == seg)
-        } else {
-            false
+    let mut hits = arr.iter().enumerate().filter(|(i, el)| match kind {
+        ArrayKind::Pads => el.get("name").and_then(Value::as_str) == Some(seg),
+        ArrayKind::Fx => {
+            if let Some(id) = el.get("id").and_then(Value::as_str) {
+                id == seg
+            } else {
+                el.get("type")
+                    .and_then(Value::as_str)
+                    .is_some_and(|t| format!("{t}_{i}") == seg)
+            }
         }
+        ArrayKind::Branches => {
+            if let Some(id) = el.get("id").and_then(Value::as_str) {
+                id == seg
+            } else {
+                format!("branch_{i}") == seg
+            }
+        }
+        ArrayKind::Plain => el.get("id").and_then(Value::as_str) == Some(seg),
     });
     let (idx, _) = hits.next().ok_or_else(|| missing(path, seg))?;
     if hits.next().is_some() {
@@ -58,7 +75,7 @@ enum Segment {
 #[derive(Default)]
 struct Target {
     parts: Vec<Segment>,
-    pin: Option<(usize, String)>,
+    pins: Vec<(usize, String)>,
 }
 
 fn resolve(mut cur: &Value, path: &str, write: bool) -> Result<Target> {
@@ -72,18 +89,23 @@ fn resolve(mut cur: &Value, path: &str, write: bool) -> Result<Target> {
         let last = parts.peek().is_none();
         match cur {
             Value::Array(arr) => {
-                let fx = matches!(target.parts.last(),Some(Segment::Field(s)) if s=="fx");
-                let i = index(arr, seg, fx, path)?;
+                let kind = match target.parts.last() {
+                    Some(Segment::Field(s)) if s == "fx" => ArrayKind::Fx,
+                    Some(Segment::Field(s)) if s == "branches" => ArrayKind::Branches,
+                    Some(Segment::Field(s)) if s == "pads" => ArrayKind::Pads,
+                    _ => ArrayKind::Plain,
+                };
+                let i = index(arr, seg, kind, path)?;
                 cur = &arr[i];
                 target.parts.push(Segment::Index(i));
                 if write
                     && v2
-                    && fx
+                    && matches!(kind, ArrayKind::Fx | ArrayKind::Branches)
                     && !last
                     && seg.parse::<usize>().is_err()
                     && cur["id"].is_null()
                 {
-                    target.pin = Some((target.parts.len(), seg.to_owned()));
+                    target.pins.push((target.parts.len(), seg.to_owned()));
                 }
             }
             Value::Object(map) => {
@@ -113,14 +135,36 @@ impl Target {
                 Segment::Index(index) => &mut cur[*index],
                 Segment::Field(key) => &mut cur[key],
             };
-            if let Some((depth, id)) = &self.pin
-                && *depth == i + 1
+            if let Some((_, id)) = self.pins.iter().find(|(depth, _)| *depth == i + 1)
                 && cur["id"].is_null()
             {
                 cur["id"] = json!(id);
             }
         }
         *cur = value;
+    }
+
+    fn delete(self, mut cur: &mut Value, path: &str) -> Result<()> {
+        let Some((last, prefix)) = self.parts.split_last() else {
+            return Err(missing(path, ""));
+        };
+        for seg in prefix {
+            cur = match seg {
+                Segment::Index(index) => &mut cur[*index],
+                Segment::Field(key) => &mut cur[key],
+            };
+        }
+        match (cur, last) {
+            (Value::Object(map), Segment::Field(key)) => map
+                .remove(key)
+                .ok_or_else(|| missing(path, key))
+                .map(|_| ()),
+            (Value::Array(arr), Segment::Index(index)) if *index < arr.len() => {
+                arr.remove(*index);
+                Ok(())
+            }
+            _ => Err(missing(path, path)),
+        }
     }
 }
 
@@ -277,27 +321,80 @@ pub fn run_set(path: &Path, key: &str, value: &str, expected: Option<&str>) -> R
     .context(EditPath(key.to_owned()))
 }
 
-pub fn run_edit(path: &Path, ops: &str, expected: Option<&str>) -> Result<Value> {
-    let values = serde_json::from_str(ops)?;
+pub fn run_edit(
+    path: &Path,
+    ops: Option<&str>,
+    deletes: &[String],
+    expected: Option<&str>,
+    dry_run: bool,
+) -> Result<Value> {
+    let values: Assignments = match ops {
+        Some(text) => serde_json::from_str(text)?,
+        None => Assignments::new(),
+    };
+    let op_count = values.len() + deletes.len();
+    if dry_run {
+        let old = fs::read_to_string(path)?;
+        let rev = revision(&old);
+        if let Some(want) = expected
+            && want != rev
+        {
+            bail!(failure(
+                "REV_CONFLICT",
+                json!({"expected":want,"actual":rev}),
+                "Project changed; read it again"
+            ))
+        }
+        let next = apply_edits_text(&old, &values, deletes)?;
+        let doc = parse_project(&next)?;
+        compile_project(
+            &doc,
+            path.parent().unwrap_or(Path::new(".")),
+            Some(&DefaultAssetValidator),
+        )?;
+        let changes = unified_diff_docs(&old, "current", &next, "candidate")?;
+        return Ok(json!({
+            "dry_run": true,
+            "valid": true,
+            "operations": op_count,
+            "rev": rev,
+            "next_rev": revision(&next),
+            "changes": changes,
+        }));
+    }
     transact(path, expected, "before_edit", |text| {
-        Ok((
-            edited_text(text, &values)?,
-            json!({"operations":values.len()}),
-        ))
+        let next = apply_edits_text(text, &values, deletes)?;
+        let mut out = json!({"operations": op_count});
+        if !deletes.is_empty() {
+            out["deleted"] = json!(deletes.len());
+        }
+        Ok((next, out))
     })
 }
 
 pub type Assignments = BTreeMap<String, Value>;
 
 pub fn edited_text(text: &str, values: &Assignments) -> Result<String> {
-    if values.is_empty() {
-        bail!("Expected at least one dot-path assignment")
+    apply_edits_text(text, values, &[])
+}
+
+pub fn apply_edits_text(text: &str, values: &Assignments, deletes: &[String]) -> Result<String> {
+    if values.is_empty() && deletes.is_empty() {
+        bail!("Expected at least one dot-path assignment or --delete path")
     }
     let original: Value = serde_json::from_str(text)?;
     let mut root = original.clone();
-    let mut plan = Vec::with_capacity(values.len());
+
+    enum Op<'a> {
+        Set(&'a Value),
+        Delete,
+    }
+    let mut plan: Vec<(Target, &str, Op<'_>)> = Vec::with_capacity(values.len() + deletes.len());
     for (key, value) in values {
-        plan.push((resolve(&root, key, true)?, key, value));
+        plan.push((resolve(&root, key, true)?, key.as_str(), Op::Set(value)));
+    }
+    for key in deletes {
+        plan.push((resolve(&root, key, false)?, key.as_str(), Op::Delete));
     }
     plan.sort_by(|a, b| a.0.parts.cmp(&b.0.parts));
     for pair in plan.windows(2) {
@@ -309,8 +406,17 @@ pub fn edited_text(text: &str, values: &Assignments) -> Result<String> {
             ))
         }
     }
-    for (target, _, value) in plan {
-        target.assign(&mut root, value.clone());
+
+    let mut pending_deletes = Vec::new();
+    for (target, key, op) in plan {
+        match op {
+            Op::Set(value) => target.assign(&mut root, value.clone()),
+            Op::Delete => pending_deletes.push((target, key)),
+        }
+    }
+    // Apply deletions in reverse path order so higher array indices are removed before lower ones.
+    for (target, key) in pending_deletes.into_iter().rev() {
+        target.delete(&mut root, key)?;
     }
     rewrite(text, &original, &root)
 }
