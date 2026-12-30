@@ -1800,3 +1800,508 @@ fn get_bars_scoped_notes_overlap_and_automation_anchors() {
     );
     assert_eq!(clip_err["code"], "UNSUPPORTED_SCOPED_TARGET");
 }
+
+#[test]
+fn ref_diff_out_protects_audio_inputs_aliases_and_existing_files() {
+    let tmp = project();
+    let d = tmp.path();
+    run(d, &["render", "p.json", "--preview", "-o", "mix_take"]);
+    run(d, &["set", "p.json", "tracks.Bass.gain", "-6"]);
+    run(d, &["render", "p.json", "--preview", "-o", "ref_take"]);
+
+    let mix_path = d.join("mix_take/mix.wav");
+    let ref_path = d.join("ref_take/mix.wav");
+    let mix_bytes = fs::read(&mix_path).unwrap();
+    let ref_bytes = fs::read(&ref_path).unwrap();
+
+    // (a) Direct collision with mix input
+    let err_mix = invoke(
+        d,
+        &[
+            "ref-diff",
+            "mix_take/mix.wav",
+            "ref_take/mix.wav",
+            "-o",
+            "mix_take/mix.wav",
+        ],
+        "",
+        1,
+    );
+    assert_eq!(err_mix["code"], "OUTPUT_CONFLICTS_WITH_INPUT");
+
+    // (b) Direct collision with ref input (via relative alias)
+    let err_ref = invoke(
+        d,
+        &[
+            "ref-diff",
+            "mix_take/mix.wav",
+            "ref_take/mix.wav",
+            "-o",
+            "ref_take/../ref_take/mix.wav",
+        ],
+        "",
+        1,
+    );
+    assert_eq!(err_ref["code"], "OUTPUT_CONFLICTS_WITH_INPUT");
+
+    // (c) Symlink and hardlink aliases to inputs
+    #[cfg(unix)]
+    {
+        let sym = d.join("mix_alias.wav");
+        std::os::unix::fs::symlink(&mix_path, &sym).unwrap();
+        let err_sym = invoke(
+            d,
+            &[
+                "ref-diff",
+                "mix_take/mix.wav",
+                "ref_take/mix.wav",
+                "-o",
+                "mix_alias.wav",
+            ],
+            "",
+            1,
+        );
+        assert_eq!(err_sym["code"], "OUTPUT_CONFLICTS_WITH_INPUT");
+
+        let hard = d.join("ref_hard.wav");
+        fs::hard_link(&ref_path, &hard).unwrap();
+        let err_hard = invoke(
+            d,
+            &[
+                "ref-diff",
+                "mix_take/mix.wav",
+                "ref_take/mix.wav",
+                "-o",
+                "ref_hard.wav",
+            ],
+            "",
+            1,
+        );
+        assert_eq!(err_hard["code"], "OUTPUT_CONFLICTS_WITH_INPUT");
+    }
+
+    // (d) Unrelated existing file is protected by exclusive creation
+    let existing = d.join("existing.json");
+    let existing_bytes = b"{\"sentinel\":true}\n";
+    fs::write(&existing, existing_bytes).unwrap();
+    let err_exist = invoke(
+        d,
+        &[
+            "ref-diff",
+            "mix_take/mix.wav",
+            "ref_take/mix.wav",
+            "-o",
+            "existing.json",
+        ],
+        "",
+        1,
+    );
+    assert_eq!(err_exist["code"], "OUTPUT_ALREADY_EXISTS");
+
+    // Both audio inputs and existing file survive byte-for-byte unchanged
+    assert_eq!(fs::read(&mix_path).unwrap(), mix_bytes);
+    assert_eq!(fs::read(&ref_path).unwrap(), ref_bytes);
+    assert_eq!(fs::read(&existing).unwrap(), existing_bytes);
+}
+
+#[test]
+fn get_bars_accounts_for_track_start_and_shifted_overlap() {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path();
+
+    // Exact Codex repro: 3-bar copy of sidechain with Pad.start = 4 and both notes at local beat 0
+    run(d, &["examples", "sidechain", "-o", "sc.json"]);
+    run(
+        d,
+        &[
+            "edit",
+            "sc.json",
+            "--ops",
+            r#"{"bars":3,"tracks.Pad.start":4}"#,
+        ],
+    );
+
+    // Bar 1..2 (beats [0, 4)): Pad starts at project beat 4 -> zero matches
+    let bar1 = run(d, &["get", "sc.json", "--bars", "1..2", "tracks.Pad.notes"]);
+    let b1 = &bar1["values"]["tracks.Pad.notes"];
+    assert_eq!(b1["matched"], 0);
+    assert_eq!(b1["overlapping_count"], 0);
+    assert_eq!(b1["track_start"], 4.0);
+
+    // Bar 2..3 (beats [4, 8)): both local-beat-0 notes start at project beat 4 -> both match!
+    let bar2 = run(d, &["get", "sc.json", "--bars", "2..3", "tracks.Pad.notes"]);
+    let b2 = &bar2["values"]["tracks.Pad.notes"];
+    assert_eq!(b2["matched"], 2);
+    assert_eq!(b2["track_start"], 4.0);
+    assert_eq!(b2["notes"][0]["index"], 0);
+    assert_eq!(b2["notes"][0]["beat"], 0.0);
+    assert_eq!(b2["notes"][0]["project_beat"], 4.0);
+    assert_eq!(b2["notes"][1]["index"], 1);
+    assert_eq!(b2["notes"][1]["beat"], 0.0);
+    assert_eq!(b2["notes"][1]["project_beat"], 4.0);
+
+    // Shifted sustain crossing left boundary: add note at local beat 2, dur 3 (project [6, 9))
+    // Bar 3..4 covers project beats [8, 12) -> crosses bar 3 start (beat 8)!
+    let proj_shifted = json!({
+        "format": 2,
+        "bpm": 120,
+        "bars": 4,
+        "tracks": {
+            "Pad": {
+                "start": 4.0,
+                "stack": {"voices": [[0, 0.25, 0]], "harmonics": [1.0]},
+                "notes": [
+                    [0.0, 2.0, 60, 0.8],
+                    [2.0, 3.0, 64, 0.85]
+                ],
+                "fx": [
+                    {"id": "open", "type": "lp", "hz": [[0.0, 200.0], [8.0, 1000.0]]}
+                ]
+            }
+        }
+    });
+    fs::write(d.join("shift.json"), proj_shifted.to_string()).unwrap();
+
+    // Without --include-overlapping: bar 3..4 ([8, 12)) has 0 onsets, 1 overlapping note;
+    // automation on Pad.fx.open.hz is NOT shifted by Pad.start (at beat 8.0 it's 1000.0).
+    let bar3 = run(
+        d,
+        &[
+            "get",
+            "shift.json",
+            "--bars",
+            "3..4",
+            "tracks.Pad.notes",
+            "tracks.Pad.fx.open.hz",
+        ],
+    );
+    let n3 = &bar3["values"]["tracks.Pad.notes"];
+    assert_eq!(n3["matched"], 0);
+    assert_eq!(n3["overlapping_count"], 1);
+    let a3 = &bar3["values"]["tracks.Pad.fx.open.hz"];
+    assert!((a3["boundary_values"][0].as_f64().unwrap() - 1000.0).abs() < 1e-3);
+
+    // With --include-overlapping: returns the shifted note preserving authored beat=2 and index=1
+    let bar3_ov = run(
+        d,
+        &[
+            "get",
+            "shift.json",
+            "--bars",
+            "3..4",
+            "--include-overlapping",
+            "tracks.Pad.notes",
+        ],
+    );
+    let n3_ov = &bar3_ov["values"]["tracks.Pad.notes"];
+    assert_eq!(n3_ov["matched"], 1);
+    assert_eq!(n3_ov["notes"][0]["index"], 1);
+    assert_eq!(n3_ov["notes"][0]["beat"], 2.0);
+    assert_eq!(n3_ov["notes"][0]["project_beat"], 6.0);
+    assert_eq!(n3_ov["notes"][0]["overlapping"], true);
+}
+
+#[test]
+fn iterate_from_batch_enforces_mandatory_valid_revision() {
+    let tmp = project();
+    let d = tmp.path();
+    let proj_path = d.join("p.json");
+
+    run(
+        d,
+        &[
+            "batch-ab",
+            "p.json",
+            "--variants",
+            r#"[{"tracks.Bass.gain":-4},{"tracks.Bass.fx.trim.db":-6}]"#,
+            "-o",
+            "sweep",
+        ],
+    );
+    let manifest_path = d.join("sweep/batch.json");
+    let orig_manifest: Value = serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
+    let orig_proj_bytes = fs::read(&proj_path).unwrap();
+
+    // 1. Remove BOTH base_rev and summary.rev -> must fail closed (MISSING_REVISION) before rendering/writing
+    let mut no_rev = orig_manifest.clone();
+    no_rev.as_object_mut().unwrap().remove("base_rev");
+    no_rev["summary"].as_object_mut().unwrap().remove("rev");
+    fs::write(&manifest_path, serde_json::to_vec_pretty(&no_rev).unwrap()).unwrap();
+    let err_missing = invoke(
+        d,
+        &[
+            "iterate",
+            "p.json",
+            "--from-batch",
+            "sweep",
+            "--variant",
+            "v1",
+            "-o",
+            "out_missing",
+        ],
+        "",
+        1,
+    );
+    assert_eq!(err_missing["code"], "MISSING_REVISION");
+    assert!(!d.join("out_missing").exists());
+    assert_eq!(fs::read(&proj_path).unwrap(), orig_proj_bytes);
+
+    // 2. Empty / whitespace / malformed base_rev -> must fail closed (INVALID_REVISION)
+    for bad_rev in ["", "   ", "not-a-valid-rev"] {
+        let mut bad = orig_manifest.clone();
+        bad["base_rev"] = json!(bad_rev);
+        fs::write(&manifest_path, serde_json::to_vec_pretty(&bad).unwrap()).unwrap();
+        let err_bad = invoke(
+            d,
+            &[
+                "iterate",
+                "p.json",
+                "--from-batch",
+                "sweep",
+                "--variant",
+                "v1",
+                "-o",
+                "out_bad",
+            ],
+            "",
+            1,
+        );
+        assert_eq!(err_bad["code"], "INVALID_REVISION", "rev={bad_rev:?}");
+        assert!(!d.join("out_bad").exists());
+        assert_eq!(fs::read(&proj_path).unwrap(), orig_proj_bytes);
+    }
+
+    // 3. Legacy summary.rev-only manifest still enforces revision matching:
+    //    succeeds when project matches, then fails REV_CONFLICT after project changes.
+    let mut legacy = orig_manifest;
+    legacy.as_object_mut().unwrap().remove("base_rev");
+    fs::write(&manifest_path, serde_json::to_vec_pretty(&legacy).unwrap()).unwrap();
+
+    let ok_legacy = run(
+        d,
+        &[
+            "iterate",
+            "p.json",
+            "--from-batch",
+            "sweep",
+            "--variant",
+            "v1",
+            "-o",
+            "out_legacy_ok",
+        ],
+    );
+    assert_eq!(ok_legacy["from_batch"]["variant"], "v1");
+
+    // p.json has now changed; re-promoting from the legacy manifest must fail REV_CONFLICT
+    let after_ok_bytes = fs::read(&proj_path).unwrap();
+    let err_stale = invoke(
+        d,
+        &[
+            "iterate",
+            "p.json",
+            "--from-batch",
+            "sweep",
+            "--variant",
+            "v2",
+            "-o",
+            "out_legacy_stale",
+        ],
+        "",
+        1,
+    );
+    assert_eq!(err_stale["code"], "REV_CONFLICT");
+    assert!(!d.join("out_legacy_stale").exists());
+    assert_eq!(fs::read(&proj_path).unwrap(), after_ok_bytes);
+}
+
+#[test]
+fn macro_automation_subpath_edits_warn_and_preserve_sibling_isolation() {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path();
+
+    // Exact Codex repro: macro controls tracks.Pad.fx.pump.depth authored as [[0, 8], [4, 10]]
+    let proj = json!({
+        "format": 2,
+        "bpm": 120,
+        "bars": 2,
+        "macros": {
+            "energy": {
+                "value": 0.5,
+                "bindings": [
+                    {"target": "tracks.Pad.fx.pump.depth", "min": 2.0, "max": 12.0}
+                ]
+            }
+        },
+        "tracks": {
+            "Pulse": {
+                "output": "none",
+                "stack": {"voices": [[0, 0.5, 0]], "harmonics": [1.0]},
+                "notes": [[0.0, 0.25, 36, 1.0], [1.0, 0.25, 36, 1.0], [2.0, 0.25, 36, 1.0], [3.0, 0.25, 36, 1.0]]
+            },
+            "Pad": {
+                "gain": -3,
+                "stack": {"voices": [[0, 0.3, 0]], "harmonics": [1.0, 0.6]},
+                "notes": [[0.0, 8.0, 60, 0.9]],
+                "fx": [
+                    {
+                        "id": "pump",
+                        "type": "duck",
+                        "key": "Pulse",
+                        "depth": [[0.0, 8.0], [4.0, 10.0]],
+                        "release": 80.0,
+                        "threshold": -30.0
+                    }
+                ]
+            }
+        }
+    });
+    fs::write(
+        d.join("sub.json"),
+        serde_json::to_string_pretty(&proj).unwrap(),
+    )
+    .unwrap();
+
+    // get --effective on nested automation sub-path resolves owning macro cleanly
+    let eff = run(
+        d,
+        &[
+            "get",
+            "sub.json",
+            "--effective",
+            "tracks.Pad.fx.pump.depth.0.1",
+        ],
+    );
+    let sub_eff = &eff["values"]["tracks.Pad.fx.pump.depth.0.1"];
+    assert_eq!(sub_eff["source"], "macro");
+    assert_eq!(sub_eff["canonical_path"], "tracks.Pad.fx.pump.depth");
+    assert_eq!(sub_eff["authored"], 8.0);
+    assert_eq!(sub_eff["controlled_by"], "macros.energy");
+
+    // batch-ab --pcm-check: v1 edits depth.0.1, v2 replaces depth, v3 edits non-macro sibling release
+    let b = run(
+        d,
+        &[
+            "batch-ab",
+            "sub.json",
+            "--pcm-check",
+            "--variants",
+            r#"[{"tracks.Pad.fx.pump.depth.0.1":9.0},{"tracks.Pad.fx.pump.depth":11.0},{"tracks.Pad.fx.pump.release":140.0}]"#,
+            "-o",
+            "b_sub",
+        ],
+    );
+    for idx in [0, 1] {
+        assert_eq!(b["pairs"][idx]["delta"]["audio_identical"], true);
+        let warn = &b["pairs"][idx]["warnings"][0];
+        assert_eq!(warn["code"], "OVERRIDDEN_BY_MACRO");
+        assert_eq!(warn["target"], "tracks.Pad.fx.pump.depth");
+        assert_eq!(warn["controlled_by"], "macros.energy");
+    }
+    assert!(b["pairs"][2].get("warnings").is_none());
+
+    // set and iterate on depth.0.1 also emit OVERRIDDEN_BY_MACRO citing owning parameter depth
+    let set_w = run(
+        d,
+        &["set", "sub.json", "tracks.Pad.fx.pump.depth.0.1", "9.5"],
+    );
+    assert_eq!(set_w["warnings"][0]["code"], "OVERRIDDEN_BY_MACRO");
+    assert_eq!(set_w["warnings"][0]["target"], "tracks.Pad.fx.pump.depth");
+
+    let iter_w = run(
+        d,
+        &[
+            "iterate",
+            "sub.json",
+            "--edit",
+            r#"{"tracks.Pad.fx.pump.depth.1.1":12.0}"#,
+            "--compare",
+            "previous",
+            "--pcm-check",
+            "-o",
+            "it_sub",
+        ],
+    );
+    assert_eq!(iter_w["delta"]["audio_identical"], true);
+    let warn = iter_w["warnings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| w["code"] == "OVERRIDDEN_BY_MACRO")
+        .expect("expected OVERRIDDEN_BY_MACRO warning");
+    assert_eq!(warn["target"], "tracks.Pad.fx.pump.depth");
+}
+
+#[test]
+fn report_channel_bars_on_preview_gives_one_step_verbose_rerender_hint() {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path();
+    run(d, &["examples", "sidechain", "-o", "sc.json"]);
+
+    // 1. Preview render on bars 1..2
+    run(
+        d,
+        &[
+            "render",
+            "sc.json",
+            "--preview",
+            "--bars",
+            "1..2",
+            "-o",
+            "prev",
+        ],
+    );
+    for (flag, ch) in [("--track", "Pad"), ("--bus", "Air")] {
+        let err = invoke(d, &["report", "prev", flag, ch, "--bars"], "", 1);
+        assert_eq!(err["code"], "MEASUREMENT_UNAVAILABLE");
+        let hint = err["hint"].as_str().unwrap();
+        assert!(hint.contains("--mix-only"), "missing --mix-only: {hint}");
+        assert!(
+            hint.contains("--verbose-report"),
+            "missing --verbose-report: {hint}"
+        );
+        assert!(hint.contains("--bars 1..2"), "missing --bars 1..2: {hint}");
+    }
+
+    // 2. Execute the exact one-step hinted rerender -> immediately returns per-bar data!
+    run(
+        d,
+        &[
+            "render",
+            "sc.json",
+            "--bars",
+            "1..2",
+            "--mix-only",
+            "--verbose-report",
+            "-o",
+            "one_step",
+        ],
+    );
+    for (flag, ch) in [("--track", "Pad"), ("--bus", "Air")] {
+        let bars = run(d, &["report", "one_step", flag, ch, "--bars"]);
+        assert_eq!(bars["status"], "measured");
+        assert_eq!(bars["per_bar"].as_array().unwrap().len(), 1);
+        assert_eq!(bars["per_bar"][0]["bar"], 1);
+    }
+
+    // 3. Non-preview --mix-only without --verbose-report preserves --bars in its hint too
+    run(
+        d,
+        &[
+            "render",
+            "sc.json",
+            "--bars",
+            "1..2",
+            "--mix-only",
+            "-o",
+            "non_verbose",
+        ],
+    );
+    let nv = run(d, &["report", "non_verbose", "--track", "Pad", "--bars"]);
+    assert_eq!(nv["status"], "skipped_non_verbose");
+    let nv_hint = nv["hint"].as_str().unwrap();
+    assert!(nv_hint.contains("--bars 1..2"), "missing --bars: {nv_hint}");
+    assert!(
+        nv_hint.contains("--verbose-report"),
+        "missing --verbose-report: {nv_hint}"
+    );
+}

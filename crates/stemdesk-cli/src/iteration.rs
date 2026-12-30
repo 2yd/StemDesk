@@ -134,6 +134,41 @@ fn input(inline: Option<String>, path: Option<PathBuf>) -> Result<String> {
     }
 }
 
+fn validate_revision_str(raw: &str, source: &str) -> Result<String> {
+    if raw.len() == 24 && raw.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Ok(raw.to_owned())
+    } else {
+        Err(failure(
+            "INVALID_REVISION",
+            json!({"source": source, "value": raw}),
+            format!("Invalid revision in {source}: expected 24 hex characters, got {raw:?}"),
+        ))
+    }
+}
+
+fn extract_manifest_revision(manifest: &Value) -> Result<Option<String>> {
+    if let Some(val) = manifest.get("base_rev") {
+        let Some(s) = val.as_str() else {
+            return Err(failure(
+                "INVALID_REVISION",
+                json!({"source": "batch.json base_rev"}),
+                "Invalid base_rev in batch.json: expected a 24-character hex string",
+            ));
+        };
+        return Ok(Some(validate_revision_str(s, "batch.json base_rev")?));
+    }
+    if let Some(val) = manifest.pointer("/summary/rev") {
+        let Some(s) = val.as_str() else {
+            return Err(failure(
+                "INVALID_REVISION",
+                json!({"source": "batch.json summary.rev"}),
+                "Invalid summary.rev in batch.json: expected a 24-character hex string",
+            ));
+        };
+        return Ok(Some(validate_revision_str(s, "batch.json summary.rev")?));
+    }
+    Ok(None)
+}
 struct LoadedBatchVariant {
     ops: Assignments,
     variant_name: String,
@@ -197,11 +232,7 @@ fn load_batch_variant(batch_dir: &Path, variant_raw: &str) -> Result<LoadedBatch
         })?;
 
     let ops: Assignments = serde_json::from_value(ops_val)?;
-    let base_rev = manifest
-        .get("base_rev")
-        .and_then(Value::as_str)
-        .or_else(|| manifest.pointer("/summary/rev").and_then(Value::as_str))
-        .map(String::from);
+    let base_rev = extract_manifest_revision(&manifest)?;
     let bars = manifest
         .pointer("/selection/bars")
         .and_then(Value::as_str)
@@ -250,7 +281,11 @@ pub fn iterate(args: Iterate) -> Result<Value> {
     let ops: Assignments = if let Some(batch_dir) = args.from_batch {
         let variant = args.variant.as_deref().context("Expected --variant")?;
         let loaded = load_batch_variant(&batch_dir, variant)?;
-        if let (Some(want), Some(base_rev)) = (take.if_rev.as_deref(), loaded.base_rev.as_deref())
+        let cli_if_rev = match take.if_rev.as_deref() {
+            Some(s) => Some(validate_revision_str(s, "--if-rev")?),
+            None => None,
+        };
+        if let (Some(want), Some(base_rev)) = (cli_if_rev.as_deref(), loaded.base_rev.as_deref())
             && want != base_rev
         {
             bail!(failure(
@@ -259,9 +294,14 @@ pub fn iterate(args: Iterate) -> Result<Value> {
                 "Specified --if-rev does not match batch manifest base_rev"
             ));
         }
-        if take.if_rev.is_none() {
-            take.if_rev = loaded.base_rev;
-        }
+        let required_rev = cli_if_rev.or(loaded.base_rev).ok_or_else(|| {
+            failure(
+                "MISSING_REVISION",
+                json!({"batch_dir": batch_dir.display().to_string()}),
+                "Batch promotion requires a valid base_rev/summary.rev in batch.json or an explicit --if-rev",
+            )
+        })?;
+        take.if_rev = Some(required_rev);
         if take.bars.is_none() && take.section.is_none() {
             take.bars = loaded.bars;
             take.section = loaded.section;

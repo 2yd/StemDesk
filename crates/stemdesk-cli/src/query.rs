@@ -54,35 +54,62 @@ pub fn read_effective(file: &Path, keys: &[String], beat: Option<f64>) -> Result
     let tempo = tempo_map_from_project_v2(p)?;
     let mut values = Map::new();
     for key in keys {
-        let target = map
-            .resolve_effective(&root, key, Some(&tempo), beat)
-            .map_err(|e| {
+        match map.resolve_effective(&root, key, Some(&tempo), beat) {
+            Ok(target) => {
+                let mut entry = json!({
+                    "canonical_path": target.canonical_path,
+                    "source": target.source,
+                    "authored": target.authored.unwrap_or(Value::Null),
+                    "effective": target.effective,
+                });
+                if let Some(mo) = target.macro_ownership {
+                    entry["controlled_by"] = json!(mo.controlled_by);
+                    entry["other_targets"] = json!(mo.other_targets);
+                    if mo.direct_macro != mo.controlled_by {
+                        entry["direct_macro"] = json!(mo.direct_macro);
+                    }
+                }
+                if beat.is_some()
+                    && let Some(v) = target.value_at_beat
+                {
+                    entry["value_at_beat"] = json!(v);
+                }
+                values.insert(key.clone(), entry);
+            }
+            Err(e) => {
+                // If the queried path is an authored automation sub-path (e.g. `...depth.0.1`)
+                // inside a macro-controlled parameter whose post-macro value became a scalar or
+                // different curve shape, surface the owning macro parameter instead of UNKNOWN_PATH.
+                if let Ok(authored_val) = get(&root, key)
+                    && let Some(mo) = map.lookup(key)
+                {
+                    let eff_val = serde_json::to_value(&mo.effective_param)?;
+                    let mut entry = json!({
+                        "canonical_path": mo.target,
+                        "source": "macro",
+                        "authored": authored_val,
+                        "effective": eff_val,
+                        "controlled_by": mo.controlled_by,
+                        "other_targets": mo.other_targets,
+                    });
+                    if mo.direct_macro != mo.controlled_by {
+                        entry["direct_macro"] = json!(mo.direct_macro);
+                    }
+                    if let Some(b) = beat
+                        && let Some(v) = eval_param_at_beat(&mo.effective_param, b, Some(&tempo))
+                    {
+                        entry["value_at_beat"] = json!(v);
+                    }
+                    values.insert(key.clone(), entry);
+                    continue;
+                }
                 let msg = e.to_string();
                 if msg.contains("UNKNOWN_PATH:") {
-                    failure("UNKNOWN_PATH", json!({"path": key}), msg)
-                } else {
-                    e.into()
+                    return Err(failure("UNKNOWN_PATH", json!({"path": key}), msg));
                 }
-            })?;
-        let mut entry = json!({
-            "canonical_path": target.canonical_path,
-            "source": target.source,
-            "authored": target.authored.unwrap_or(Value::Null),
-            "effective": target.effective,
-        });
-        if let Some(mo) = target.macro_ownership {
-            entry["controlled_by"] = json!(mo.controlled_by);
-            entry["other_targets"] = json!(mo.other_targets);
-            if mo.direct_macro != mo.controlled_by {
-                entry["direct_macro"] = json!(mo.direct_macro);
+                return Err(e.into());
             }
         }
-        if beat.is_some()
-            && let Some(v) = target.value_at_beat
-        {
-            entry["value_at_beat"] = json!(v);
-        }
-        values.insert(key.clone(), entry);
     }
     Ok(json!({"rev": rev, "values": values}))
 }
@@ -151,11 +178,29 @@ fn is_notes_array(key: &str, val: &Value) -> bool {
     false
 }
 
+fn track_start_for_notes_path(doc: &ProjectDocument, key: &str) -> Result<f64> {
+    let Some(rest) = key.strip_prefix("tracks.") else {
+        return Ok(0.0);
+    };
+    let Some(track_id) = rest.strip_suffix(".notes") else {
+        return Ok(0.0);
+    };
+    let start = match doc {
+        ProjectDocument::V2(p) => p.tracks.get(track_id).map_or(0.0, |t| t.start),
+        ProjectDocument::V1(p) => p.tracks.get(track_id).map_or(0.0, |t| t.start),
+    };
+    if !start.is_finite() || start < 0.0 {
+        bail!("Track {track_id:?} has invalid start offset {start}");
+    }
+    Ok(start)
+}
+
 fn slice_notes_value(
     val: &Value,
     bars_label: &str,
     start_beat: f64,
     end_beat: f64,
+    track_start: f64,
     include_overlapping: bool,
 ) -> Result<Value> {
     let arr = val
@@ -166,7 +211,7 @@ fn slice_notes_value(
 
     for (idx, item) in arr.iter().enumerate() {
         let parsed: NoteInput = serde_json::from_value(item.clone())?;
-        let (beat, dur, mut note_obj) = match parsed {
+        let (local_beat, dur, mut note_obj) = match parsed {
             NoteInput::Tuple([b, d, midi, vel]) => (
                 b,
                 d,
@@ -184,12 +229,17 @@ fn slice_notes_value(
                 (r.beat, r.dur, Value::Object(map))
             }
         };
-        let in_window = beat >= start_beat && beat < end_beat;
-        let overlaps_start = beat < start_beat && (beat + dur) > start_beat;
+        let project_beat = local_beat + track_start;
+        let project_end = project_beat + dur;
+        let in_window = project_beat >= start_beat && project_beat < end_beat;
+        let overlaps_start = project_beat < start_beat && project_end > start_beat;
         if overlaps_start {
             overlapping_count += 1;
         }
         if in_window || (include_overlapping && overlaps_start) {
+            if track_start > 0.0 {
+                note_obj["project_beat"] = json!(project_beat);
+            }
             if overlaps_start && !in_window {
                 note_obj["overlapping"] = json!(true);
             }
@@ -197,7 +247,7 @@ fn slice_notes_value(
         }
     }
 
-    Ok(json!({
+    let mut out = json!({
         "kind": "notes",
         "bars": bars_label,
         "beat_range": [start_beat, end_beat],
@@ -206,7 +256,11 @@ fn slice_notes_value(
         "overlapping_count": overlapping_count,
         "include_overlapping": include_overlapping,
         "notes": matched,
-    }))
+    });
+    if track_start > 0.0 {
+        out["track_start"] = json!(track_start);
+    }
+    Ok(out)
 }
 
 fn slice_automation_value(
@@ -348,9 +402,17 @@ pub fn read_bars(
         }
         let val = get(&root, key)?;
         if is_notes_array(key, val) {
+            let track_start = track_start_for_notes_path(&doc, key)?;
             fields.insert(
                 key.clone(),
-                slice_notes_value(val, &bars_label, start_beat, end_beat, include_overlapping)?,
+                slice_notes_value(
+                    val,
+                    &bars_label,
+                    start_beat,
+                    end_beat,
+                    track_start,
+                    include_overlapping,
+                )?,
             );
         } else if let Some(auto_val) =
             slice_automation_value(val, &bars_label, start_beat, end_beat, &tempo)?
@@ -520,30 +582,37 @@ fn render_mode_str(report: &RenderReport) -> &'static str {
     }
 }
 
-fn channel_analysis<'a>(report: &'a RenderReport, name: &str) -> Result<&'a AudioAnalysis> {
+fn channel_analysis<'a>(
+    report: &'a RenderReport,
+    name: &str,
+    needs_verbose_bars: bool,
+) -> Result<&'a AudioAnalysis> {
     if name == "master" {
         return Ok(&report.mix);
     }
     if let Some(a) = report.tracks.get(name).or_else(|| report.buses.get(name)) {
         return Ok(a);
     }
+    let preview_reason = if needs_verbose_bars {
+        "Per-channel per-bar analysis was skipped in --preview mode (and requires --verbose-report)"
+    } else {
+        "Per-channel audio analysis was skipped in --preview mode"
+    };
     if let Some(cov) = &report.coverage {
         let inv = &cov.channel_inventory;
         if inv.skipped_tracks.iter().any(|t| t == name)
             || inv.skipped_buses.iter().any(|b| b == name)
         {
-            let hint = rerender_hint(report, false);
+            let hint = rerender_hint(report, needs_verbose_bars);
             return Err(failure(
                 "MEASUREMENT_UNAVAILABLE",
                 json!({
                     "track": name,
                     "render_mode": render_mode_str(report),
-                    "reason": "Per-channel audio analysis was skipped in --preview mode",
+                    "reason": preview_reason,
                     "hint": hint,
                 }),
-                format!(
-                    "Channel {name:?} exists, but per-channel analysis was skipped in --preview mode"
-                ),
+                format!("Channel {name:?} exists, but {preview_reason}"),
             ));
         }
         if inv.muted_tracks.iter().any(|t| t == name) || inv.muted_buses.iter().any(|b| b == name) {
@@ -552,30 +621,33 @@ fn channel_analysis<'a>(report: &'a RenderReport, name: &str) -> Result<&'a Audi
             } else {
                 format!("Channel {name:?} was muted in this render")
             };
+            let hint = if needs_verbose_bars {
+                "Unmute the channel (or remove --solo) and re-render without --preview using --verbose-report"
+            } else {
+                "Unmute the channel (or remove --solo) and re-render without --preview"
+            };
             return Err(failure(
                 "MEASUREMENT_UNAVAILABLE",
                 json!({
                     "track": name,
                     "render_mode": render_mode_str(report),
                     "reason": reason,
-                    "hint": "Unmute the channel (or remove --solo) and re-render without --preview",
+                    "hint": hint,
                 }),
                 format!("Channel {name:?} has no audio analysis in this render"),
             ));
         }
     } else if report.preview && report.fx_telemetry.contains_key(name) {
-        let hint = rerender_hint(report, false);
+        let hint = rerender_hint(report, needs_verbose_bars);
         return Err(failure(
             "MEASUREMENT_UNAVAILABLE",
             json!({
                 "track": name,
                 "render_mode": "preview",
-                "reason": "Per-channel audio analysis was skipped in --preview mode",
+                "reason": preview_reason,
                 "hint": hint,
             }),
-            format!(
-                "Channel {name:?} exists, but per-channel analysis was skipped in --preview mode"
-            ),
+            format!("Channel {name:?} exists, but {preview_reason}"),
         ));
     }
     Err(failure(
@@ -653,7 +725,7 @@ pub fn report(
         }
         ReportView::Peaks => {
             if let Some(name) = owner {
-                let a = channel_analysis(&report, name)?;
+                let a = channel_analysis(&report, name, false)?;
                 return Ok(json!({
                     "channel": name,
                     "peak_dbfs": a.peak_dbfs,
@@ -723,7 +795,7 @@ pub fn report(
                     "per_bar": report.mix.per_bar,
                 }));
             }
-            let a = channel_analysis(&report, name)?;
+            let a = channel_analysis(&report, name, true)?;
             let ch_bars_measured = report
                 .coverage
                 .as_ref()
@@ -805,6 +877,6 @@ pub fn report(
             })?;
         return Ok(json!(data));
     }
-    let analysis = channel_analysis(&report, name)?;
+    let analysis = channel_analysis(&report, name, false)?;
     Ok(json!({"analysis":analysis,"fx_telemetry":report.fx_telemetry.get(name)}))
 }

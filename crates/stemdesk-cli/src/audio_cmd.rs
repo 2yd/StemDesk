@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Result, bail};
@@ -19,6 +20,7 @@ use stemdesk_schema::{
     db_to_amp, parse_bar_range, posix_relative_path,
 };
 
+use crate::diagnostic::failure;
 use crate::history::commit_project;
 
 #[derive(Debug, Serialize)]
@@ -408,6 +410,80 @@ fn resolve_pair_windows(
     }
 }
 
+fn canonical_or_parent_resolved(path: &Path) -> Option<PathBuf> {
+    if let Ok(c) = fs::canonicalize(path) {
+        return Some(c);
+    }
+    let name = path.file_name()?;
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::canonicalize(parent).ok().map(|p| p.join(name))
+}
+
+#[cfg(unix)]
+fn same_inode(a: &Path, b: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    match (fs::metadata(a), fs::metadata(b)) {
+        (Ok(ma), Ok(mb)) => ma.dev() == mb.dev() && ma.ino() == mb.ino(),
+        _ => false,
+    }
+}
+
+#[cfg(not(unix))]
+fn same_inode(_a: &Path, _b: &Path) -> bool {
+    false
+}
+
+fn path_aliases_file(dest: &Path, input: &Path) -> bool {
+    if dest == input || same_inode(dest, input) {
+        return true;
+    }
+    if let (Some(dc), Some(ic)) = (
+        canonical_or_parent_resolved(dest),
+        canonical_or_parent_resolved(input),
+    ) && dc == ic
+    {
+        return true;
+    }
+    false
+}
+
+fn validate_ref_diff_output(dest: &Path, mix_path: &Path, ref_path: &Path) -> Result<()> {
+    if path_aliases_file(dest, mix_path) {
+        return Err(failure(
+            "OUTPUT_CONFLICTS_WITH_INPUT",
+            json!({"out": dest.display().to_string(), "input": "mix"}),
+            format!(
+                "Refusing to overwrite mix audio input with -o {}",
+                dest.display()
+            ),
+        ));
+    }
+    if path_aliases_file(dest, ref_path) {
+        return Err(failure(
+            "OUTPUT_CONFLICTS_WITH_INPUT",
+            json!({"out": dest.display().to_string(), "input": "reference"}),
+            format!(
+                "Refusing to overwrite reference audio input with -o {}",
+                dest.display()
+            ),
+        ));
+    }
+    if dest.try_exists()? || dest.is_symlink() {
+        return Err(failure(
+            "OUTPUT_ALREADY_EXISTS",
+            json!({"out": dest.display().to_string()}),
+            format!(
+                "Ref-diff output already exists: {}; choose a fresh path",
+                dest.display()
+            ),
+        ));
+    }
+    Ok(())
+}
+
 pub fn run_ref_diff(mix_path: &Path, ref_path: &Path, opts: RefDiffOptions<'_>) -> Result<Value> {
     if opts.by_bar && opts.bpm.is_none() {
         bail!("--by-bar requires --bpm");
@@ -417,6 +493,9 @@ pub fn run_ref_diff(mix_path: &Path, ref_path: &Path, opts: RefDiffOptions<'_>) 
     }
     if let Some(0) = opts.top {
         bail!("--top must be >= 1");
+    }
+    if let Some(dest) = opts.out {
+        validate_ref_diff_output(dest, mix_path, ref_path)?;
     }
     let window = resolve_pair_windows(
         opts.mix_start,
@@ -469,6 +548,7 @@ pub fn run_ref_diff(mix_path: &Path, ref_path: &Path, opts: RefDiffOptions<'_>) 
     };
 
     if let Some(dest) = opts.out {
+        validate_ref_diff_output(dest, mix_path, ref_path)?;
         if let Some(parent) = dest.parent()
             && !parent.as_os_str().is_empty()
         {
@@ -476,7 +556,37 @@ pub fn run_ref_diff(mix_path: &Path, ref_path: &Path, opts: RefDiffOptions<'_>) 
         }
         let mut full_json = serde_json::to_string_pretty(&diff)?;
         full_json.push('\n');
-        fs::write(dest, full_json)?;
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(dest)
+            .map_err(|e| {
+                if e.kind() == std::io::ErrorKind::AlreadyExists {
+                    if path_aliases_file(dest, mix_path) || path_aliases_file(dest, ref_path) {
+                        failure(
+                            "OUTPUT_CONFLICTS_WITH_INPUT",
+                            json!({"out": dest.display().to_string()}),
+                            format!(
+                                "Refusing to overwrite audio input with -o {}",
+                                dest.display()
+                            ),
+                        )
+                    } else {
+                        failure(
+                            "OUTPUT_ALREADY_EXISTS",
+                            json!({"out": dest.display().to_string()}),
+                            format!(
+                                "Ref-diff output already exists: {}; choose a fresh path",
+                                dest.display()
+                            ),
+                        )
+                    }
+                } else {
+                    e.into()
+                }
+            })?;
+        file.write_all(full_json.as_bytes())?;
+        file.flush()?;
     }
 
     let mut val = serde_json::to_value(&diff)?;

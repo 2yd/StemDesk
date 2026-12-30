@@ -43,14 +43,19 @@ pub fn macro_override_warnings(doc: &ProjectDocument, edited_paths: &[String]) -
             if !seen.insert(dedup_key) {
                 continue;
             }
+            let target_note = if raw_path == &entry.target {
+                "audio".to_string()
+            } else {
+                format!("owning parameter '{}'", entry.target)
+            };
             let hint = if entry.other_targets == 0 {
                 format!(
-                    "Authored value saved, but audio uses macro '{}'. Edit '{}.value' or unbind it.",
+                    "Authored value saved, but {target_note} uses macro '{}'. Edit '{}.value' or unbind it.",
                     entry.controlled_by, entry.controlled_by
                 )
             } else {
                 format!(
-                    "Authored value saved, but audio uses macro '{}' (shared with {} other target{}). Edit '{}.value' or unbind it.",
+                    "Authored value saved, but {target_note} uses macro '{}' (shared with {} other target{}). Edit '{}.value' or unbind it.",
                     entry.controlled_by,
                     entry.other_targets,
                     if entry.other_targets == 1 { "" } else { "s" },

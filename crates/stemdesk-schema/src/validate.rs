@@ -6491,6 +6491,19 @@ fn read_authored_json_value(root: &serde_json::Value, raw_path: &str) -> Option<
     Some(cur.clone())
 }
 
+fn dot_ancestors(path: &str) -> impl Iterator<Item = &str> {
+    let mut current = Some(path);
+    std::iter::from_fn(move || {
+        let out = current?;
+        current = out.rfind('.').map(|idx| &out[..idx]);
+        Some(out)
+    })
+}
+
+fn is_param_child_segment(seg: &str) -> bool {
+    seg == "points" || seg == "lfo" || seg.parse::<usize>().is_ok()
+}
+
 impl MacroOwnershipMap {
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
@@ -6561,8 +6574,8 @@ impl MacroOwnershipMap {
         vec![raw_path.to_owned()]
     }
 
-    /// Looks up macro ownership for an authored or canonical target path.
-    pub fn lookup(&self, raw_path: &str) -> Option<&MacroOwnershipEntry> {
+    /// Looks up exact canonical macro ownership (no ancestor fallback).
+    pub fn lookup_exact(&self, raw_path: &str) -> Option<&MacroOwnershipEntry> {
         for canon in self.canonicalize_path(raw_path) {
             if let Some(entry) = self.entries.get(&canon) {
                 return Some(entry);
@@ -6571,16 +6584,49 @@ impl MacroOwnershipMap {
         None
     }
 
-    /// Looks up ALL macro ownership entries hit by `raw_path` (supports multi-target `fx_chain`
-    /// parameter aliases that fan out to multiple FX slots).
+    /// Looks up macro ownership for an authored or canonical target path, including any
+    /// nested sub-path inside a macro-controlled automation curve or LFO (walking `.`-segment
+    /// boundaries so sibling prefixes like `depth_extra` or `sends.Verb.tap` never false-match).
+    pub fn lookup(&self, raw_path: &str) -> Option<&MacroOwnershipEntry> {
+        self.lookup_all(raw_path).into_iter().next()
+    }
+
+    /// Looks up ALL macro ownership entries hit by `raw_path` or a `.`-segment-boundary owning
+    /// parameter ancestor (supports automation sub-paths like `tracks.Pad.fx.pump.depth.0.1`,
+    /// numeric indices like `tracks.Pad.fx.0.depth.0.1`, rich curve/LFO sub-paths, and
+    /// multi-target `fx_chain` param aliases). Each returned `MacroOwnershipEntry::target` is
+    /// the owning canonical parameter path.
     pub fn lookup_all(&self, raw_path: &str) -> Vec<&MacroOwnershipEntry> {
         let mut out = Vec::new();
         let mut seen = BTreeSet::new();
-        for canon in self.canonicalize_path(raw_path) {
-            if seen.insert(canon.clone())
-                && let Some(entry) = self.entries.get(&canon)
-            {
-                out.push(entry);
+        for prefix in dot_ancestors(raw_path) {
+            if prefix.len() < raw_path.len() {
+                let next_seg = raw_path[prefix.len() + 1..].split('.').next().unwrap_or("");
+                if !is_param_child_segment(next_seg) {
+                    continue;
+                }
+            }
+            for canon in self.canonicalize_path(prefix) {
+                for canon_ancestor in dot_ancestors(&canon) {
+                    if canon_ancestor.len() < canon.len() {
+                        let next_seg = canon[canon_ancestor.len() + 1..]
+                            .split('.')
+                            .next()
+                            .unwrap_or("");
+                        if !is_param_child_segment(next_seg) {
+                            continue;
+                        }
+                    }
+                    if let Some(entry) = self.entries.get(canon_ancestor) {
+                        if seen.insert(entry.target.clone()) {
+                            out.push(entry);
+                        }
+                        break;
+                    }
+                }
+            }
+            if !out.is_empty() {
+                break;
             }
         }
         out
@@ -8771,6 +8817,119 @@ mod tests {
             )
             .unwrap_err();
         assert!(err.to_string().contains("UNKNOWN_PATH"), "got {err}");
+    }
+
+    #[test]
+    fn test_issue3_macro_ownership_automation_subpaths_and_sibling_isolation() {
+        let json = r#"{
+            "format": 2,
+            "bpm": 120,
+            "bars": 4,
+            "fx_chains": {
+                "warmth": {
+                    "params": {"drive": "sat.drive"},
+                    "fx": [{"id": "sat", "type": "saturate", "drive": 3.0}]
+                }
+            },
+            "tracks": {
+                "Kick": {
+                    "stack": {"voices": [[0, 1, 0]], "harmonics": [1.0]},
+                    "notes": [[0, 0.25, 36, 1.0]]
+                },
+                "Pad": {
+                    "stack": {"voices": [[0, 0.5, 0]], "harmonics": [1.0]},
+                    "notes": [[0, 8, 60, 0.8]],
+                    "sends": {
+                        "Verb": {"gain": [[0, -14], [4, -8]], "tap": "post_fader"}
+                    },
+                    "fx": [
+                        {"id": "pump", "type": "duck", "key": "Kick", "depth": [[0, 8], [4, 10]]},
+                        {"id": "w", "type": "fx_chain", "name": "warmth", "params": {"drive": [[0, 2], [4, 6]]}}
+                    ],
+                    "macros": {
+                        "pump_amt": {
+                            "value": 0.5,
+                            "bindings": [
+                                {"target": "fx.pump.depth", "min": 2.0, "max": 12.0},
+                                {"target": "fx.w__sat.drive", "min": 1.0, "max": 9.0},
+                                {"target": "sends.Verb.gain", "min": -20.0, "max": 0.0}
+                            ]
+                        }
+                    }
+                }
+            },
+            "buses": {
+                "Verb": {"output": "master"}
+            }
+        }"#;
+        let ProjectDocument::V2(project) = parse_project(json).unwrap() else {
+            panic!("expected V2");
+        };
+        let map = resolve_macro_ownership(&project).unwrap();
+
+        // Exact match still works for both lookup and lookup_exact
+        let exact = map
+            .lookup_exact("tracks.Pad.fx.pump.depth")
+            .expect("exact match");
+        assert_eq!(exact.target, "tracks.Pad.fx.pump.depth");
+        assert_eq!(exact.controlled_by, "tracks.Pad.macros.pump_amt");
+        assert_eq!(exact.other_targets, 2);
+
+        // Nested legacy automation sub-paths (repro: depth.0.1, depth.0)
+        for sub in [
+            "tracks.Pad.fx.pump.depth.0.1",
+            "tracks.Pad.fx.pump.depth.0",
+            "tracks.Pad.fx.0.depth.0.1",
+            "tracks.Pad.fx.0.depth.0",
+            "tracks.Pad.fx.pump.depth.points.0.value",
+            "tracks.Pad.fx.0.depth.points.0.value",
+            "tracks.Pad.fx.pump.depth.lfo.depth",
+            "tracks.Pad.fx.0.depth.lfo.rate.beats",
+        ] {
+            let entry = map
+                .lookup(sub)
+                .unwrap_or_else(|| panic!("expected hit on {sub}"));
+            assert_eq!(
+                entry.target, "tracks.Pad.fx.pump.depth",
+                "wrong target for {sub}"
+            );
+            assert_eq!(entry.controlled_by, "tracks.Pad.macros.pump_amt");
+            assert_eq!(map.lookup_all(sub).len(), 1);
+            assert!(
+                map.lookup_exact(sub).is_none(),
+                "lookup_exact should not match sub-path {sub}"
+            );
+        }
+
+        // Nested automation sub-path on fx_chain param alias & send gain
+        let chain_sub = map
+            .lookup("tracks.Pad.fx.w.params.drive.0.1")
+            .expect("fx_chain param automation sub-path hits expanded macro target");
+        assert_eq!(chain_sub.target, "tracks.Pad.fx.w__sat.drive");
+        let send_sub = map
+            .lookup("tracks.Pad.sends.Verb.gain.0.1")
+            .expect("send gain automation sub-path hits send macro target");
+        assert_eq!(send_sub.target, "tracks.Pad.sends.Verb.gain");
+        let send_short_sub = map
+            .lookup("tracks.Pad.sends.Verb.0.1")
+            .expect("shorthand send automation sub-path hits send macro target");
+        assert_eq!(send_short_sub.target, "tracks.Pad.sends.Verb.gain");
+
+        // Sibling prefixes and non-param fields MUST NOT false-match
+        for non_match in [
+            "tracks.Pad.fx.pump.depth_extra",
+            "tracks.Pad.fx.pump.depth2",
+            "tracks.Pad.fx.pump.depth2.0.1",
+            "tracks.Pad.fx.0.depth_extra",
+            "tracks.Pad.fx.pump.threshold",
+            "tracks.Pad.sends.Verb.tap",
+        ] {
+            assert!(
+                map.lookup(non_match).is_none(),
+                "sibling/non-param path {non_match} must not false-match"
+            );
+            assert!(map.lookup_all(non_match).is_empty());
+        }
     }
 
     #[test]
