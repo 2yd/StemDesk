@@ -128,11 +128,31 @@ function renderMiniAutoSvg(auto) {
   );
 }
 
+// Stack uses unsuffixed keys, modular nodes use *_ms. Match the timeline
+// at beat zero (including LFO phase) and keep the full automation below it.
+function renderAdsrPreview(chId, spec, prefix = "src") {
+  const stack = prefix === "src";
+  const labels = ["attack_ms", "decay_ms", "sustain", "release_ms"];
+  const keys = stack ? ["attack", "decay", "sustain", "release"] : labels;
+  const defaults = stack ? [5, 120, 0.82, 65] : [5, 120, 0.8, 80];
+  const autos = channels.get(chId)?._autos || [];
+  const lanes = keys.map((key) => autos.find((a) => a.id === prefix + "." + key));
+  const values = keys.map((key, i) => lanes[i]?.evalAt(0, 0) ?? paramPreviewNum(spec[key], defaults[i]));
+  return (
+    (lanes.some(Boolean) ? '<div class="sub-title">包络起始值</div>' : "") +
+    renderAdsrSvg(...values) +
+    '<div class="knob-grid" style="margin-top:6px">' +
+    labels.map((key, i) => renderKnob(key, values[i])).join("") +
+    "</div>" +
+    lanes.filter(Boolean).map((a) => renderInlineAuto(chId, a.id)).join("")
+  );
+}
+
 function renderAdsrSvg(aMs, dMs, sus, rMs) {
-  const a = Math.max(0.5, Number(aMs) || 1);
-  const d = Math.max(1, Number(dMs) || 10);
-  const s = Math.max(0, Math.min(1, Number(sus) ?? 0.5));
-  const r = Math.max(1, Number(rMs) || 10);
+  const a = Math.max(0.5, paramPreviewNum(aMs, 1));
+  const d = Math.max(1, paramPreviewNum(dMs, 10));
+  const s = Math.max(0, Math.min(1, paramPreviewNum(sus, 0.5)));
+  const r = Math.max(1, paramPreviewNum(rMs, 10));
   const logW = (ms) => Math.log10(1 + ms * 0.25);
   const wa = logW(a),
     wd = logW(d),
@@ -675,13 +695,8 @@ function renderSingleModularNodeCard(chId, nid, displayId, nd, allNodes, nodePre
       '<div class="vis-card"><div class="vis-head"><strong>' +
       escapeText(displayId) +
       '</strong><span class="vis-tag accent">ADSR</span></div>' +
-      renderAdsrSvg(nd.attack_ms, nd.decay_ms, nd.sustain, nd.release_ms) +
-      '<div class="knob-grid" style="margin-top:6px">' +
-      renderKnob("attack_ms", nd.attack_ms) +
-      renderKnob("decay_ms", nd.decay_ms) +
-      renderKnob("sustain", nd.sustain) +
-      renderKnob("release_ms", nd.release_ms) +
-      "</div></div>"
+      renderAdsrPreview(chId, nd, prefix) +
+      "</div>"
     );
   }
   if (type === "env_curve") {
@@ -850,13 +865,8 @@ function renderStackCards(chId, spec) {
     renderHarmonicsSvg(spec.harmonics) +
     "</div>" +
     '<div class="vis-card"><div class="vis-head"><strong>Envelope</strong><span class="vis-tag">ADSR</span></div>' +
-    renderAdsrSvg(spec.attack, spec.decay, spec.sustain, spec.release) +
-    '<div class="knob-grid" style="margin-top:6px">' +
-    renderKnob("attack_ms", spec.attack) +
-    renderKnob("decay_ms", spec.decay) +
-    renderKnob("sustain", spec.sustain) +
-    renderKnob("release_ms", spec.release) +
-    "</div></div>" +
+    renderAdsrPreview(chId, spec) +
+    "</div>" +
     filterCard +
     '<div class="vis-card"><div class="vis-head"><strong>Voices</strong><span class="vis-tag">' +
     (spec.voices?.length || 0) +

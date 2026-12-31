@@ -359,7 +359,7 @@ function createSandbox(dataJsonStr, extraAudioDurationMap = null) {
   // Expose internal bindings for assertions
   const wrapped =
     appSource +
-    "\n;window.__test = { p, D, channels, audio, groups, names, allNames, info, details, refresh, draw, paint, paintAutoCanvas, play, stop, seek, audition, setLoopRegion, clearLoopRegion, tick, hashStep, evalLfoUnit, evalBreakpointsBinary, renderClapCard, renderFxCard, renderModularCards, renderEqResponseSvg, renderMacroPanel, decoded, getState: () => ({ chosen, tab, mode, audioName, loop, running, pos, loopStart, loopEnd, lastLoopCycle }), setTab: (t) => { tab = t; }, setLoop: (v) => { loop = v; }, setAudioName: (v) => { audioName = v; }, setPos: (v) => { pos = v; }, setMode: (m) => { mode = m; } };";
+    "\n;window.__test = { p, D, channels, audio, groups, names, allNames, info, details, refresh, draw, paint, paintAutoCanvas, play, stop, seek, audition, setLoopRegion, clearLoopRegion, tick, hashStep, evalLfoUnit, evalBreakpointsBinary, renderClapCard, renderFxCard, renderModularCards, renderStackCards, extractChannelAutomations, renderEqResponseSvg, renderMacroPanel, decoded, getState: () => ({ chosen, tab, mode, audioName, loop, running, pos, loopStart, loopEnd, lastLoopCycle }), setTab: (t) => { tab = t; }, setLoop: (v) => { loop = v; }, setAudioName: (v) => { audioName = v; }, setPos: (v) => { pos = v; }, setMode: (m) => { mode = m; } };";
   vm.runInContext(wrapped, ctxObj, { filename: path.basename(htmlPath) + "#runtime.js" });
 
   return {
@@ -542,6 +542,54 @@ const lfoModularHtml = T.renderModularCards("master", {
 });
 assert.ok(lfoModularHtml.includes('<svg class="plot"') && lfoModularHtml.includes("triangle"), "Flat modular LFO node must render SVG plot");
 assert.ok(lfoModularHtml.includes("sg-group") && lfoModularHtml.includes("SUBGRAPH") && lfoModularHtml.includes("sg1"), "Subgraph sg__node cards must be grouped");
+
+// An ADSR preview uses values at beat zero. The corresponding timeline lanes
+// must remain accessible for both top-level and nested instruments.
+{
+  const id = "__adsr_test__";
+  const stack = {
+    voices: [[0, 1, 0]], harmonics: [1],
+    attack: [[0, 4.25], [2, 8.75]],
+    decay: { points: [{ beat: 0, value: 91 }, { beat: 2, value: 149 }] },
+    sustain: [[0, 0], [1, 0.8]],
+    release: { lfo: { center: 80, depth: 10, phase: 0.25, shape: "sine", rate: { beats: 1 } } },
+  };
+  const env = { type: "adsr", attack_ms: stack.attack, decay_ms: stack.decay, sustain: stack.sustain, release_ms: stack.release };
+  const modular = { nodes: { env }, output: "env" };
+  const previous = T.channels.get(id);
+  for (const source of [
+    { kind: "stack", spec: stack },
+    { kind: "modular", spec: modular },
+    { kind: "drum_rack", spec: { pads: [{ name: "Hit", modular }] } },
+  ]) {
+    const ch = { source };
+    ch._autos = T.extractChannelAutomations(id, ch);
+    T.channels.set(id, ch);
+    const prefix = source.kind === "drum_rack" ? "src.pads.0.modular.nodes." : "src.node.";
+    const card = source.kind === "stack" ? T.renderStackCards(id, stack) : T.renderModularCards(id, modular, prefix);
+    assert.ok(!/NaN|Infinity|\[object Object\]|0,4\.25,2,8\.75/.test(card), source.kind + " must render finite ADSR coordinates and numeric knobs");
+    const shape = card.match(/<polyline points="([^"]+)"/)?.[1];
+    assert.ok(shape, source.kind + " missing ADSR plot");
+    const vertices = shape.split(" ").map((xy) => xy.split(",").map(Number));
+    assert.equal(vertices.length, 5, "ADSR plot must include all four stages");
+    const baseline = vertices[0][1];
+    assert.ok(vertices[1][1] < baseline && vertices.slice(2).every(([, y]) => y === baseline), "Zero sustain must return to the baseline");
+    assert.ok(vertices.every(([x], i) => !i || x > vertices[i - 1][0]), "All ADSR stages need a visible span");
+    assert.equal((card.match(/class="mini-plot"/g) || []).length, 4, "Show one curve per automated ADSR parameter");
+    for (const value of ["4.25 ms", "91 ms", "0", "90 ms"]) {
+      assert.ok(card.includes(">" + value + "</b>"), source.kind + " missing ADSR start value " + value);
+    }
+    assert.equal(ch._autos.length, 4);
+    for (const lane of ch._autos) {
+      assert.equal(lane.unit, lane.id.endsWith(".sustain") ? "" : "ms");
+      assert.ok(card.includes('data-autopin="' + lane.rid + '"'), "Missing ADSR pin for " + lane.id);
+    }
+  }
+  T.channels.delete(id);
+  const flat = T.renderStackCards(id, { ...stack, attack: 5, decay: [[0, 120], [4, 120]], sustain: 0, release: 65 });
+  assert.ok(flat.includes(">120 ms</b>") && flat.includes(">0</b>") && !flat.includes("inline-auto"), "Flat envelopes need only scalar knobs");
+  if (previous) T.channels.set(id, previous);
+}
 
 // Regression check: Diffuser units & EQ frequency response SVG
 const diffuserHtml = T.renderFxCard("master", {
