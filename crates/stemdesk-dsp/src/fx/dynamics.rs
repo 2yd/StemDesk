@@ -1,8 +1,8 @@
 use std::collections::VecDeque;
 
 use stemdesk_schema::{
-    AudioProcessor, DetectorMode, Param, ProcessContext, ProcessorTelemetry, StereoBlockMut,
-    SvfMode, amp_to_db, db_to_amp,
+    AudioProcessor, DetectorMode, OttBands, Param, ProcessContext, ProcessorTelemetry,
+    StereoBlockMut, SvfMode, amp_to_db, db_to_amp,
 };
 
 use crate::dsp_core::{Lr4Crossover3, StereoIntDelay, StreamingTruePeak, TptSvf, flush_denormal};
@@ -296,6 +296,16 @@ impl AudioProcessor for DynamicsFx {
     }
 }
 
+struct BandDynamics {
+    up_db: f64,
+    down_db: f64,
+    up_slope: f64,
+    down_slope: f64,
+    max_up_db: f64,
+    attack_ms: f64,
+    release_ms: f64,
+}
+
 /// OTT-style 3-Band Multiband Upward + Downward Compressor (zero-latency LR4 crossover).
 /// Delivers dense, glossy, balanced high-energy electronic texture with a smooth noise-floor
 /// gate so silence cuts remain dead silent.
@@ -308,9 +318,7 @@ pub struct OttFx {
     in_gain_db: Param,
     out_gain_db: Param,
     band_gains_db: [f64; 3],
-    upward_ratio: f64,
-    downward_ratio: f64,
-    max_up_db: f64,
+    bands: [BandDynamics; 3],
     sr: f64,
     xover_l: Lr4Crossover3,
     xover_r: Lr4Crossover3,
@@ -336,6 +344,7 @@ impl OttFx {
         upward_ratio: f64,
         downward_ratio: f64,
         max_up_db: f64,
+        overrides: Option<&OttBands>,
         sr: u32,
         max_block_size: usize,
     ) -> Self {
@@ -348,9 +357,20 @@ impl OttFx {
             in_gain_db,
             out_gain_db,
             band_gains_db,
-            upward_ratio: upward_ratio.clamp(1.0, 20.0),
-            downward_ratio: downward_ratio.clamp(1.0, 50.0),
-            max_up_db: max_up_db.clamp(0.0, 30.0),
+            bands: std::array::from_fn(|i| {
+                let defaults = OttBands::default();
+                let band = overrides.unwrap_or(&defaults).as_array()[i];
+                BandDynamics {
+                    up_db: band.up_threshold_db.unwrap_or(OttBands::UP_DB[i]),
+                    down_db: band.down_threshold_db.unwrap_or(OttBands::DOWN_DB[i]),
+                    up_slope: 1. - 1. / band.upward_ratio.unwrap_or(upward_ratio).clamp(1., 20.),
+                    down_slope: 1.
+                        - 1. / band.downward_ratio.unwrap_or(downward_ratio).clamp(1., 50.),
+                    max_up_db: band.max_up_db.unwrap_or(max_up_db).clamp(0., 30.),
+                    attack_ms: band.attack_ms.unwrap_or([18., 11., 7.][i]),
+                    release_ms: band.release_ms.unwrap_or([120., 95., 70.][i]),
+                }
+            }),
             sr: sr as f64,
             xover_l: Lr4Crossover3::new(low_hz, high_hz, sr as f64),
             xover_r: Lr4Crossover3::new(low_hz, high_hz, sr as f64),
@@ -393,24 +413,19 @@ impl AudioProcessor for OttFx {
             .ev_out_gain
             .eval_block(&self.out_gain_db, ctx, (-24.0, 24.0));
 
-        // Classic Xfer OTT band thresholds (downward ceiling, upward floor) and time constants
-        const DOWN_TH: [f64; 3] = [-20.0, -21.0, -24.0];
-        const UP_TH: [f64; 3] = [-36.0, -34.0, -36.0];
-        const ATT_MS: [f64; 3] = [18.0, 11.0, 7.0];
-        const REL_MS: [f64; 3] = [120.0, 95.0, 70.0];
         const BASE_MAKEUP: [f64; 3] = [4.0, 4.5, 5.5];
 
         let mut a_att = [0.0; 3];
         let mut a_rel = [0.0; 3];
         let mut band_amp = [1.0; 3];
         for b in 0..3 {
-            a_att[b] = (-1.0 / (self.sr * (ATT_MS[b] * self.time * 0.001).max(1e-4))).exp();
-            a_rel[b] = (-1.0 / (self.sr * (REL_MS[b] * self.time * 0.001).max(1e-4))).exp();
+            a_att[b] =
+                (-1.0 / (self.sr * (self.bands[b].attack_ms * self.time * 0.001).max(1e-4))).exp();
+            a_rel[b] =
+                (-1.0 / (self.sr * (self.bands[b].release_ms * self.time * 0.001).max(1e-4))).exp();
             band_amp[b] = db_to_amp(BASE_MAKEUP[b] + self.band_gains_db[b]);
         }
         let g_smooth_a = (-1.0 / (self.sr * 0.002)).exp();
-        let down_slope = 1.0 - 1.0 / self.downward_ratio.max(1.0);
-        let up_slope = 1.0 - 1.0 / self.upward_ratio.max(1.0);
 
         for i in 0..n {
             let dry_l = io.left[i];
@@ -444,12 +459,13 @@ impl AudioProcessor for OttFx {
 
                 let lvl_db = 20.0 * (self.env[b] + 1e-10).log10();
                 let mut g_db = 0.0;
-                if lvl_db > DOWN_TH[b] {
-                    g_db = -(lvl_db - DOWN_TH[b]) * down_slope;
-                } else if lvl_db < UP_TH[b] {
+                let band = &self.bands[b];
+                if lvl_db > band.down_db {
+                    g_db = -(lvl_db - band.down_db) * band.down_slope;
+                } else if lvl_db < band.up_db {
                     // Smooth gate below -60 dBFS so silence stays silent!
                     let gate = ((lvl_db + 64.0) / 10.0).clamp(0.0, 1.0);
-                    let raw_up = ((UP_TH[b] - lvl_db) * up_slope).min(self.max_up_db);
+                    let raw_up = ((band.up_db - lvl_db) * band.up_slope).min(band.max_up_db);
                     g_db = raw_up * gate;
                 }
                 let target_g = db_to_amp(g_db) * band_amp[b];

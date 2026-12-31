@@ -1423,6 +1423,49 @@ pub struct ModularSpec {
     pub output: String,
 }
 
+/// Optional controls for super_saw and super_pulse.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct UnisonSpec {
+    /// Exponent of absolute voice position. Values above 1 cluster voices near the root.
+    #[serde(default = "default_one")]
+    pub detune_curve: f64,
+    /// Center voice gain relative to the others, with total power normalized.
+    #[serde(default)]
+    pub center_db: f64,
+    /// Continue each pooled oscillator at its last pitch between notes.
+    #[serde(default)]
+    pub free_run: bool,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct OttBandSpec {
+    pub up_threshold_db: Option<f64>,
+    pub down_threshold_db: Option<f64>,
+    pub attack_ms: Option<f64>,
+    pub release_ms: Option<f64>,
+    pub upward_ratio: Option<f64>,
+    pub downward_ratio: Option<f64>,
+    pub max_up_db: Option<f64>,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct OttBands {
+    pub low: OttBandSpec,
+    pub mid: OttBandSpec,
+    pub high: OttBandSpec,
+}
+
+impl OttBands {
+    pub const UP_DB: [f64; 3] = [-36., -34., -36.];
+    pub const DOWN_DB: [f64; 3] = [-20., -21., -24.];
+    pub fn as_array(&self) -> [&OttBandSpec; 3] {
+        [&self.low, &self.mid, &self.high]
+    }
+}
+
 /// Complete 16-node declarative audio-rate synth graph subsuming `src/neuro.py` (#10).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
@@ -1451,6 +1494,8 @@ pub enum ModularNodeSpec {
         retrigger: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         sync_in: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        unison: Option<UnisonSpec>,
         #[serde(default = "d_detune_12")]
         detune_cents: f64,
         #[serde(default = "d_voices_5")]
@@ -1968,6 +2013,8 @@ pub enum FxSpec {
         downward_ratio: f64,
         #[serde(default = "default_ott_max_up")]
         max_up_db: f64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bands: Option<Box<crate::spec::OttBands>>,
         #[serde(default)]
         wet: Option<Param>,
         #[serde(default)]

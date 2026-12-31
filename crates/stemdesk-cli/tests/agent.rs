@@ -3711,3 +3711,31 @@ fn detach_keeps_coincident_mono_voices_and_unrelated_random_streams_in_order() {
     assert_eq!(err["code"], "NON_PRESERVING_DETACH");
     assert_eq!(fs::read_to_string(file).unwrap(), original);
 }
+
+#[test]
+fn unison_and_ott_controls_validate_and_describe() {
+    let dir = project();
+    let d = dir.path();
+    let base = json!({"format":2,"bpm":120,"bars":1,"tracks":{"Lead":{
+        "modular":{"nodes":{"o":{"type":"osc","freq":220,"wave":"super_saw","voices":7,
+            "unison":{"detune_curve":1.6,"center_db":2.0,"free_run":true}}},"output":"o"},
+        "notes":[[0,1,60,1]],"fx":[{"type":"ott","bands":{"mid":{"attack_ms":5,"up_threshold_db":-29}}}]
+    }}});
+    fs::write(d.join("p.json"), base.to_string()).unwrap();
+    run(d, &["check", "p.json"]);
+    for (name, field) in [("node.osc", "unison"), ("ott", "bands")] {
+        assert_eq!(run(d, &["describe", name, field])["field"], field);
+    }
+    for (path, bad) in [
+        ("/modular/nodes/o/voices", json!(6)),
+        ("/modular/nodes/o/unison/detune_curve", json!(0)),
+        ("/modular/nodes/o/wave", json!("saw")),
+        ("/fx/0/bands/mid/up_threshold_db", json!(-12)),
+        ("/fx/0/bands/mid/attack_ms", json!(-1)),
+    ] {
+        let mut doc = base.clone();
+        *doc["tracks"]["Lead"].pointer_mut(path).unwrap() = bad;
+        fs::write(d.join("p.json"), doc.to_string()).unwrap();
+        invoke(d, &["check", "p.json"], "", 1);
+    }
+}

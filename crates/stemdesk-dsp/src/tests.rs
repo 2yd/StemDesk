@@ -1017,6 +1017,7 @@ fn stack_sampler_choke_clips_and_modular_neuro_synth() {
     n2.insert(
         "saw".into(),
         ModularNodeSpec::Osc {
+            unison: None,
             wave: OscWave::SuperSaw,
             freq: SignalOrParam::scalar(110.0),
             phase: 0.0,
@@ -1032,6 +1033,7 @@ fn stack_sampler_choke_clips_and_modular_neuro_synth() {
     n2.insert(
         "noise".into(),
         ModularNodeSpec::Osc {
+            unison: None,
             wave: OscWave::PinkNoise,
             freq: SignalOrParam::scalar(100.0),
             phase: 0.0,
@@ -1149,6 +1151,7 @@ fn super_pulse_ott_and_transient_shaper_work() {
     nodes.insert(
         "sp".into(),
         ModularNodeSpec::Osc {
+            unison: None,
             wave: OscWave::SuperPulse,
             freq: SignalOrParam::scalar(440.0),
             phase: 0.0,
@@ -1201,6 +1204,7 @@ fn super_pulse_ott_and_transient_shaper_work() {
             wet: Param::Scalar(1.0),
             sidechain: None,
             kind: CanonicalFxKind::Ott {
+                bands: None,
                 low_hz: 140.0,
                 high_hz: 2500.0,
                 depth: Param::Scalar(0.6),
@@ -1269,6 +1273,7 @@ fn chorus_phaser_clipper_and_modal_bank_work() {
     nodes.insert(
         "nz".into(),
         ModularNodeSpec::Osc {
+            unison: None,
             wave: OscWave::WhiteNoise,
             freq: SignalOrParam::scalar(1000.0),
             phase: 0.0,
@@ -1747,6 +1752,7 @@ fn velocity_keytrack_slide_only_and_hard_sync_work() {
         sn.insert(
             "master".into(),
             ModularNodeSpec::Osc {
+                unison: None,
                 wave: OscWave::Saw,
                 freq: SignalOrParam::scalar(110.0),
                 phase: 0.0,
@@ -1762,6 +1768,7 @@ fn velocity_keytrack_slide_only_and_hard_sync_work() {
         sn.insert(
             "slave".into(),
             ModularNodeSpec::Osc {
+                unison: None,
                 wave: OscWave::Saw,
                 freq: SignalOrParam::scalar(370.0),
                 phase: 0.0,
@@ -1834,6 +1841,7 @@ fn drum_rack_multi_pad_choke_and_pdc_work() {
     kick_nodes.insert(
         "o".into(),
         ModularNodeSpec::Osc {
+            unison: None,
             wave: OscWave::Sine,
             freq: SignalOrParam::scalar(65.0),
             phase: 0.0,
@@ -1884,6 +1892,7 @@ fn drum_rack_multi_pad_choke_and_pdc_work() {
     oh_nodes.insert(
         "n".into(),
         ModularNodeSpec::Osc {
+            unison: None,
             wave: OscWave::WhiteNoise,
             freq: SignalOrParam::scalar(1000.0),
             phase: 0.0,
@@ -1924,6 +1933,7 @@ fn drum_rack_multi_pad_choke_and_pdc_work() {
     ch_nodes.insert(
         "n".into(),
         ModularNodeSpec::Osc {
+            unison: None,
             wave: OscWave::WhiteNoise,
             freq: SignalOrParam::scalar(1000.0),
             phase: 0.0,
@@ -2162,6 +2172,7 @@ fn per_note_bend_parity_modular_stack_and_sampler() {
     legacy_nodes.insert(
         "osc".into(),
         ModularNodeSpec::Osc {
+            unison: None,
             wave: OscWave::Saw,
             freq: SignalOrParam::NodeRef("p".into()),
             pulse_width: SignalOrParam::scalar(0.5),
@@ -2767,6 +2778,7 @@ fn crossover_phase_coherence_image_ott_and_diffuser() {
             wet: Param::Scalar(1.0),
             sidechain: None,
             kind: CanonicalFxKind::Ott {
+                bands: None,
                 low_hz: 140.0,
                 high_hz: 2500.0,
                 depth: Param::Scalar(0.5),
@@ -3056,6 +3068,7 @@ fn modular_legato_bend_age_param_pdc_poly_pool_and_split_drive_safety() {
     pdc_nodes.insert(
         "dc".into(),
         ModularNodeSpec::Osc {
+            unison: None,
             wave: OscWave::Sine,
             freq: SignalOrParam::scalar(100.0),
             phase: 0.25,
@@ -3197,6 +3210,7 @@ fn modular_legato_bend_age_param_pdc_poly_pool_and_split_drive_safety() {
     poly_nodes.insert(
         "o".into(),
         ModularNodeSpec::Osc {
+            unison: None,
             wave: OscWave::Saw,
             freq: SignalOrParam::NodeRef("p".into()),
             phase: 0.0,
@@ -3298,6 +3312,7 @@ fn p1_dsp_wins_tri_blamp_pingpong_chorus_sampler_choke_modal_tail_and_stack_mipm
     tri_nodes.insert(
         "t".into(),
         ModularNodeSpec::Osc {
+            unison: None,
             wave: OscWave::Tri,
             freq: SignalOrParam::scalar(32.703),
             phase: 0.0,
@@ -3489,6 +3504,7 @@ fn p1_dsp_wins_tri_blamp_pingpong_chorus_sampler_choke_modal_tail_and_stack_mipm
     mb_nodes.insert(
         "nz".into(),
         ModularNodeSpec::Osc {
+            unison: None,
             wave: OscWave::WhiteNoise,
             freq: SignalOrParam::scalar(1000.0),
             phase: 0.0,
@@ -4632,4 +4648,145 @@ fn local_linear_ramp_same_beat_step_pairs_evaluate_cleanly_in_dsp() {
     // Bar 3 [192000..288000) == -6 dB exactly
     assert!((out.left[b3_start as usize] - amp_m6).abs() < 1e-12);
     assert!((out.left[total_frames - 1] - amp_m6).abs() < 1e-12);
+}
+
+#[test]
+fn unison_free_run_uses_the_idle_gap_and_remains_block_independent() {
+    use stemdesk_schema::UnisonSpec;
+    let render = |bs: usize, free_run: bool, second: bool, curve: f64, center_db: f64| {
+        let source = CanonicalSource::Modular {
+            spec: ModularSpec {
+                polyphony: PolyphonyMode::Poly,
+                max_voices: 1,
+                glide_ms: 0.,
+                slide_only: false,
+                nodes: BTreeMap::from([(
+                    "o".into(),
+                    ModularNodeSpec::Osc {
+                        wave: OscWave::SuperSaw,
+                        freq: SignalOrParam::scalar(443.),
+                        phase: 0.12,
+                        pulse_width: SignalOrParam::scalar(0.5),
+                        retrigger: false,
+                        sync_in: None,
+                        unison: Some(UnisonSpec {
+                            free_run,
+                            detune_curve: curve,
+                            center_db,
+                        }),
+                        detune_cents: 17.,
+                        voices: 7,
+                        spread: 0.9,
+                        seed: 55,
+                    },
+                )]),
+                output: "o".into(),
+            },
+            notes: vec![],
+        };
+        let mut src = build_source(&source, 48000, bs, &AssetBank::default()).unwrap();
+        let tm = const_tm(120.);
+        let mut buf = StereoBuffer::zeros(18000, 48000);
+        for pos in (0..buf.len()).step_by(bs) {
+            let end = (pos + bs).min(buf.len());
+            let mut events = vec![];
+            for at in [0, 512, 16384] {
+                if (pos..end).contains(&at) && (second || at == 0) {
+                    events.push(BlockNoteEvent {
+                        sample_offset: (at - pos) as u32,
+                        kind: if at == 512 {
+                            NoteEventKind::NoteOff {
+                                key: 60,
+                                channel: 0,
+                            }
+                        } else {
+                            NoteEventKind::NoteOn {
+                                key: 60,
+                                channel: 0,
+                                velocity: 1.,
+                                duration_frames: 24000,
+                                pitch_offset_cents: 0.,
+                                pan: 0.,
+                                slide: false,
+                                bend: None,
+                            }
+                        },
+                    });
+                }
+            }
+            src.render_block(
+                &mut buf.slice_mut(pos, end),
+                &events,
+                &ProcessContext {
+                    sample_rate: 48000,
+                    musical_start_frame: pos as i64,
+                    block_len: end - pos,
+                    tempo_map: &tm,
+                    sidechain: None,
+                },
+            );
+        }
+        buf.left
+    };
+    let held = render(128, true, false, 1.7, 3.);
+    let idle = render(128, true, true, 1.7, 3.);
+    let other = render(256, true, true, 1.7, 3.);
+    assert_eq!(idle[15000], 0.);
+    for i in 16384..18000 {
+        assert!((held[i] - idle[i]).abs() < 1e-8);
+        assert!((other[i] - idle[i]).abs() < 1e-8);
+    }
+    let reset = render(128, false, true, 1.7, 3.);
+    assert_eq!(reset[..256], reset[16384..16640]);
+    assert_ne!(idle[..256], idle[16384..16640]);
+    assert_ne!(held, render(128, true, false, 1., 3.));
+    assert_ne!(held, render(128, true, false, 1.7, 0.));
+}
+
+#[test]
+fn ott_only_lifts_and_limits_the_selected_band() {
+    use stemdesk_schema::{OttBandSpec, OttBands};
+    let gain = |freq, amp| {
+        let bands = OttBands {
+            mid: OttBandSpec {
+                up_threshold_db: Some(-28.),
+                down_threshold_db: Some(-18.),
+                upward_ratio: Some(3.),
+                downward_ratio: Some(4.),
+                max_up_db: Some(5.),
+                attack_ms: Some(2.),
+                release_ms: Some(28.),
+            },
+            ..Default::default()
+        };
+        let spec = CanonicalFx {
+            id: "d".into(),
+            fx_type: "ott".into(),
+            bypass: false,
+            wet: Param::Scalar(1.),
+            sidechain: None,
+            kind: CanonicalFxKind::Ott {
+                bands: Some(Box::new(bands)),
+                low_hz: 160.,
+                high_hz: 4200.,
+                depth: Param::Scalar(1.),
+                time: 1.,
+                in_gain_db: Param::Scalar(0.),
+                out_gain_db: Param::Scalar(0.),
+                band_gains_db: [-4., -4.5, -5.5],
+                upward_ratio: 1.,
+                downward_ratio: 1.,
+                max_up_db: 0.,
+            },
+        };
+        let mut proc = build_processor(&spec, 48000, 128, &AssetBank::default()).unwrap();
+        let x = sine_buf(freq, amp, 24000, 48000);
+        let y = run_fx(proc.as_mut(), &x, None, &const_tm(120.), 128);
+        let power = |v: &[f64]| v[12000..].iter().map(|x| x * x).sum::<f64>();
+        10. * (power(&y.left) / power(&x.left)).log10()
+    };
+    assert!((4.8..5.1).contains(&gain(1000., 0.01)));
+    assert!(gain(1000., 0.6) < -6.);
+    assert!(gain(40., 0.6).abs() < 0.1);
+    assert!(gain(16000., 0.01).abs() < 0.1);
 }

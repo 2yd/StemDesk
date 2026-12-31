@@ -30,6 +30,8 @@ pub fn bounds(kind: &str, name: &str, k: &str) -> &'static str {
         ("fx", "compress" | "duck", "knee") => "0..24 dB",
         ("fx", "bitcrush", "bits") => "1..24",
         ("fx", "bitcrush", "rate_hz") => "200..96000 Hz",
+        ("fx", "ott", "bands") => "low/mid/high overrides, see OttBandSpec",
+        ("node", "osc", "unison") => "super_saw/super_pulse only, see UnisonSpec",
         ("fx", "ott", "low_hz") => "30..4000 Hz",
         ("fx", "ott", "high_hz") => "low_hz+50..16000 Hz",
         ("fx", "ott", "depth") => "0..1",
@@ -196,7 +198,7 @@ pub fn tip(kind: &str, name: &str) -> &'static str {
             "Quantizes bit depth and holds samples at rate_hz for lo-fi/aliasing texture."
         }
         (_, "ott") => {
-            "3-band upward + downward compressor. Blend with depth and shape tone with band_gains_db."
+            "Three-band upward and downward compression. Override thresholds, ratios and timing in bands.low, bands.mid or bands.high."
         }
         (_, "transient") => "Shapes attack punch and sustain tail independently in dB.",
         (_, "clipper") => {
@@ -249,7 +251,7 @@ pub fn tip(kind: &str, name: &str) -> &'static str {
             "Short modulated delays create metallic notches. Keep feedback small while sweeping."
         }
         (_, "osc") => {
-            "Connect freq to a pitch node. Supports pulse_width, retrigger, sync_in hard sync, super_saw, and super_pulse."
+            "Connect freq to pitch. For super_saw and super_pulse, set unison.detune_curve, center_db and free_run. Use odd voices for center_db."
         }
         (_, "modal_bank") => {
             "Parallel damped resonant modes excited by input (noise/impulse) for metallic or acoustic bodies."
@@ -282,7 +284,9 @@ pub fn example(kind: &str, name: &str) -> Option<Value> {
         ("instrument", "drum_rack") => {
             json!({"pads":[{"name":"kick","key":"C1","modular":{"nodes":{"o":{"type":"osc","wave":"sine","freq":55}},"output":"o"}}]})
         }
-        ("node", "osc") => json!({"type":"osc","freq":220,"wave":"sine"}),
+        ("node", "osc") => {
+            json!({"type":"osc","freq":220,"wave":"super_saw","voices":7,"unison":{"detune_curve":1.5,"center_db":2,"free_run":true}})
+        }
         ("node", "fm_osc") => json!({"type":"fm_osc","freq":110,"index":[[0,0.4],[2,2.5]]}),
         ("node", "velocity") => json!({"type":"velocity","curve":1.2,"min":0.2,"max":1.0}),
         ("node", "key_track") => {
@@ -300,7 +304,9 @@ pub fn example(kind: &str, name: &str) -> Option<Value> {
         ("fx", "duck") => json!({"type":name,"key":"Kick","depth":6}),
         ("fx", "room") => json!({"type":name,"seconds":0.6,"wet":1}),
         ("fx", "bitcrush") => json!({"type":name,"bits":8,"rate_hz":12000}),
-        ("fx", "ott") => json!({"type":name,"depth":0.5}),
+        ("fx", "ott") => {
+            json!({"type":name,"depth":0.5,"bands":{"mid":{"up_threshold_db":-30,"attack_ms":12,"max_up_db":4}}})
+        }
         ("fx", "transient") => json!({"type":name,"attack_db":3,"sustain_db":-2}),
         ("fx", "clipper") => json!({"type":name,"ceiling_db":-1,"drive_db":3}),
         ("fx", "chorus") => json!({"type":name,"rate_hz":0.8,"depth_ms":2.4,"wet":0.4}),

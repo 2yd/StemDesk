@@ -401,7 +401,9 @@ pub enum ModularNodeRuntime {
         init_phases: Vec<f64>,
         phases: Vec<f64>,
         detune_factors: Vec<f64>,
-        pans: Vec<f64>,
+        stereo_gains: Vec<(f64, f64)>,
+        // Last rendered frame boundary and frequency for pooled free-running voices.
+        phase_clock: Option<(i64, f64)>,
         seed: u64,
         rng: ChaCha8Rng,
         pink_b: [f64; 7],
@@ -608,6 +610,7 @@ impl ModularNodeRuntime {
                 retrigger,
                 sync_in,
                 detune_cents,
+                unison,
                 voices,
                 spread,
                 seed,
@@ -620,7 +623,10 @@ impl ModularNodeRuntime {
                 let mut rng = ChaCha8Rng::seed_from_u64(*seed);
                 let mut phases = Vec::with_capacity(n_v);
                 let mut detune_factors = Vec::with_capacity(n_v);
-                let mut pans = Vec::with_capacity(n_v);
+                let mut stereo_gains = Vec::with_capacity(n_v);
+                let curve = unison.as_ref().map_or(1., |u| u.detune_curve);
+                let center = unison.as_ref().map_or(1., |u| db_to_amp(u.center_db));
+                let balance = (n_v as f64 / (n_v as f64 - 1. + center * center)).sqrt();
                 for v in 0..n_v {
                     let frac = if n_v == 1 {
                         0.0
@@ -630,8 +636,19 @@ impl ModularNodeRuntime {
                     phases.push(
                         (*phase + if v == 0 { 0.0 } else { rng.random::<f64>() }).rem_euclid(1.0),
                     );
-                    detune_factors.push(2.0_f64.powf((frac * detune_cents) / 1200.0));
-                    pans.push((frac * spread).clamp(-1.0, 1.0));
+                    let offset = if curve == 1. {
+                        frac
+                    } else {
+                        frac.abs().powf(curve).copysign(frac)
+                    };
+                    detune_factors.push(2.0_f64.powf((offset * detune_cents) / 1200.0));
+                    let pan = (frac * spread).clamp(-1., 1.);
+                    let gain = if frac == 0. {
+                        center * balance
+                    } else {
+                        balance
+                    };
+                    stereo_gains.push(((1. - pan).sqrt() * gain, (1. + pan).sqrt() * gain));
                 }
                 let init_phases = phases.clone();
                 Self::Osc {
@@ -644,7 +661,8 @@ impl ModularNodeRuntime {
                     init_phases,
                     phases,
                     detune_factors,
-                    pans,
+                    stereo_gains,
+                    phase_clock: unison.as_ref().filter(|u| u.free_run).map(|_| (0, 0.)),
                     seed: *seed,
                     rng,
                     pink_b: [0.0; 7],
@@ -1049,6 +1067,7 @@ impl ModularNodeRuntime {
                 sync_prev,
                 init_phases,
                 phases,
+                phase_clock,
                 seed,
                 rng,
                 pink_b,
@@ -1060,7 +1079,9 @@ impl ModularNodeRuntime {
                     d.reset();
                 }
                 *sync_prev = 0.0;
-                phases.copy_from_slice(init_phases);
+                if phase_clock.is_none() {
+                    phases.copy_from_slice(init_phases);
+                }
                 *rng = ChaCha8Rng::seed_from_u64(*seed);
                 pink_b.fill(0.0);
             }
@@ -1455,12 +1476,33 @@ impl ModularNodeRuntime {
                 init_phases,
                 phases,
                 detune_factors,
-                pans,
+                stereo_gains,
+                phase_clock,
                 rng,
                 pink_b,
                 ..
             } => {
                 freq.eval_mono(bufs, ctx, scratch_a);
+                if let Some((end, last_hz)) = phase_clock
+                    && n > 0
+                {
+                    // Advance through idle time in O(voices), not O(silent frames).
+                    // A fresh slot runs from transport zero at its first pitch.
+                    let gap = ctx.musical_start_frame.saturating_sub(*end).max(0);
+                    if gap > 0 {
+                        let hz = if *last_hz > 0. {
+                            *last_hz
+                        } else {
+                            scratch_a[0]
+                        };
+                        for (phase, factor) in phases.iter_mut().zip(detune_factors.iter()) {
+                            let step = (hz * factor / sr).clamp(0., 0.49);
+                            *phase = (*phase + gap as f64 * step).rem_euclid(1.);
+                        }
+                    }
+                    *end = ctx.musical_start_frame + n as i64;
+                    *last_hz = scratch_a[n - 1];
+                }
                 let has_sync = if let Some((s_idx, s_delay)) = sync_in {
                     let src = &bufs[*s_idx];
                     for (i, dst) in scratch_c[..n].iter_mut().enumerate() {
@@ -1501,9 +1543,8 @@ impl ModularNodeRuntime {
                                 let ph = phases[v];
                                 let saw = (2.0 * ph - 1.0) - poly_blep(ph, dt);
                                 phases[v] = (ph + dt).rem_euclid(1.0);
-                                let p = pans[v];
-                                sl += saw * (1.0 - p).max(0.0).sqrt();
-                                sr_s += saw * (1.0 + p).max(0.0).sqrt();
+                                sl += saw * stereo_gains[v].0;
+                                sr_s += saw * stereo_gains[v].1;
                             }
                             out.left[i] = sl * norm;
                             out.right[i] = sr_s * norm;
@@ -1539,9 +1580,8 @@ impl ModularNodeRuntime {
                                 let b2 = poly_blep((ph + 1.0 - pw).rem_euclid(1.0), dt);
                                 let sq = raw + b1 - b2 - dc;
                                 phases[v] = (ph + dt).rem_euclid(1.0);
-                                let p = pans[v];
-                                sl += sq * (1.0 - p).max(0.0).sqrt();
-                                sr_s += sq * (1.0 + p).max(0.0).sqrt();
+                                sl += sq * stereo_gains[v].0;
+                                sr_s += sq * stereo_gains[v].1;
                             }
                             out.left[i] = sl * norm;
                             out.right[i] = sr_s * norm;

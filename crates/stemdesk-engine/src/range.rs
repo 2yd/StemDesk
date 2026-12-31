@@ -521,7 +521,16 @@ fn estimate_single_fx_preroll_samples(
             lookahead_ms,
             ..
         } => (((release_ms * 3.0 + lookahead_ms) / 1000.0) * sr).round() as u64,
-        CanonicalFxKind::Ott { time, .. } => ((0.5 * time).clamp(0.2, 4.0) * sr).round() as u64,
+        CanonicalFxKind::Ott { time, bands, .. } => {
+            let longest = bands
+                .iter()
+                .flat_map(|b| b.as_array())
+                .flat_map(|band| [band.attack_ms, band.release_ms])
+                .flatten()
+                .fold(0., f64::max);
+            let seconds = (0.5 * time).clamp(0.2, 4.).max(0.005 * longest * time);
+            (seconds * sr).round() as u64
+        }
         CanonicalFxKind::Transient { speed, .. } => {
             ((0.3 / speed.max(0.2)).clamp(0.1, 1.5) * sr).round() as u64
         }

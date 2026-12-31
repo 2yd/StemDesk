@@ -41,12 +41,12 @@ pub use spec::{
     FxChainSpec, FxSpec, FxV1, HumanizeSpec, ImagePhase, MacroBindingSpec, MacroCurve, MacroSpec,
     MasterSpec, MasterV1, MathOp, MidSideChannelSpec, MidiClipSpec, MixInput, ModalModeSpec,
     ModularNodeSpec, ModularSpec, MultibandSplitBand, NoteBendDetailedSpec, NoteBendInput,
-    NoteBendPoint, NoteBendTimeUnit, NoteInput, NoteKey, OscWave, ParamTargets, PatternSpec,
-    PolyphonyMode, PresetRef, ProjectDocument, ProjectV1, ProjectV2, RichNoteSpec, RoomMode,
-    SamplerSpec, SamplerZoneSpec, SaturateMode, SectionSpec, SendSpec, SendTap, SidechainSpec,
-    SidechainTap, StackFilterSpec, StackSpec, StepGridSpec, StretchMode, SubgraphSpec, SvfMode,
-    TrackClipSpec, TrackMacroEntry, TrackSpec, TrackV1, ZoneAdsrSpec, ZoneFilterSpec, ZoneMode,
-    ZonePitchEnvSpec,
+    NoteBendPoint, NoteBendTimeUnit, NoteInput, NoteKey, OscWave, OttBandSpec, OttBands,
+    ParamTargets, PatternSpec, PolyphonyMode, PresetRef, ProjectDocument, ProjectV1, ProjectV2,
+    RichNoteSpec, RoomMode, SamplerSpec, SamplerZoneSpec, SaturateMode, SectionSpec, SendSpec,
+    SendTap, SidechainSpec, SidechainTap, StackFilterSpec, StackSpec, StepGridSpec, StretchMode,
+    SubgraphSpec, SvfMode, TrackClipSpec, TrackMacroEntry, TrackSpec, TrackV1, UnisonSpec,
+    ZoneAdsrSpec, ZoneFilterSpec, ZoneMode, ZonePitchEnvSpec,
 };
 pub use tempo::{
     BarBeat, TempoCurve, TempoMap, TempoPoint, TempoSegment, TimeSig, parse_bar_range,

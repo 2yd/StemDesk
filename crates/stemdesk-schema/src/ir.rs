@@ -416,6 +416,8 @@ pub enum CanonicalFxKind {
         upward_ratio: f64,
         downward_ratio: f64,
         max_up_db: f64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bands: Option<Box<crate::spec::OttBands>>,
     },
     Transient {
         attack_db: Param,

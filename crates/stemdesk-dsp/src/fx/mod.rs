@@ -286,6 +286,7 @@ pub fn build_processor(
             upward_ratio,
             downward_ratio,
             max_up_db,
+            bands,
         } => Box::new(OttFx::new(
             id,
             *low_hz,
@@ -298,6 +299,7 @@ pub fn build_processor(
             *upward_ratio,
             *downward_ratio,
             *max_up_db,
+            bands.as_deref(),
             sr,
             mbs,
         )),

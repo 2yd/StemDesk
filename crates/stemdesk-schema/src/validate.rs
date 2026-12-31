@@ -3525,6 +3525,9 @@ fn validate_modular(track_name: &str, m: &ModularSpec) -> Result<(), SchemaError
                 pulse_width,
                 sync_in,
                 detune_cents,
+                unison,
+                wave,
+                retrigger,
                 voices,
                 spread,
                 ..
@@ -3536,6 +3539,26 @@ fn validate_modular(track_name: &str, m: &ModularSpec) -> Result<(), SchemaError
                     push_ref(&mut refs, si, "osc.sync_in")?;
                 }
                 validate_finite_range(*detune_cents, 0.0, 200.0, "osc.detune_cents")?;
+                if let Some(u) = unison {
+                    use crate::spec::OscWave;
+                    if !matches!(wave, OscWave::SuperSaw | OscWave::SuperPulse) {
+                        return Err(SchemaError::validation(
+                            "osc.unison requires super_saw or super_pulse",
+                        ));
+                    }
+                    validate_finite_range(u.detune_curve, 0.25, 4.0, "osc.unison.detune_curve")?;
+                    validate_finite_range(u.center_db, -36.0, 18.0, "osc.unison.center_db")?;
+                    if u.center_db != 0.0 && (*voices < 3 || voices.is_multiple_of(2)) {
+                        return Err(SchemaError::validation(
+                            "osc.unison.center_db requires an odd voice count of at least 3",
+                        ));
+                    }
+                    if u.free_run && *retrigger {
+                        return Err(SchemaError::validation(
+                            "osc.unison.free_run conflicts with retrigger",
+                        ));
+                    }
+                }
                 if !(1..=16).contains(voices) {
                     return Err(SchemaError::validation("osc.voices must be 1..=16"));
                 }
@@ -4581,6 +4604,7 @@ fn lower_v2_fx_list_inner(
                 upward_ratio,
                 downward_ratio,
                 max_up_db,
+                bands,
                 wet,
                 bypass,
             } => {
@@ -4596,6 +4620,37 @@ fn lower_v2_fx_list_inner(
                 validate_finite_range(*upward_ratio, 1.0, 20.0, "ott.upward_ratio")?;
                 validate_finite_range(*downward_ratio, 1.0, 50.0, "ott.downward_ratio")?;
                 validate_finite_range(*max_up_db, 0.0, 30.0, "ott.max_up_db")?;
+                if let Some(bands) = bands {
+                    use crate::spec::OttBands;
+                    for (i, band) in bands.as_array().into_iter().enumerate() {
+                        let name = ["low", "mid", "high"][i];
+                        let up = band.up_threshold_db.unwrap_or(OttBands::UP_DB[i]);
+                        let down = band.down_threshold_db.unwrap_or(OttBands::DOWN_DB[i]);
+                        for (key, value, min, max) in [
+                            ("up_threshold_db", Some(up), -60., 0.),
+                            ("down_threshold_db", Some(down), -60., 0.),
+                            ("attack_ms", band.attack_ms, 0.1, 500.),
+                            ("release_ms", band.release_ms, 1., 2000.),
+                            ("upward_ratio", band.upward_ratio, 1., 20.),
+                            ("downward_ratio", band.downward_ratio, 1., 50.),
+                            ("max_up_db", band.max_up_db, 0., 30.),
+                        ] {
+                            if let Some(value) = value {
+                                validate_finite_range(
+                                    value,
+                                    min,
+                                    max,
+                                    &format!("ott.bands.{name}.{key}"),
+                                )?;
+                            }
+                        }
+                        if up > down {
+                            return Err(SchemaError::validation(format!(
+                                "ott.bands.{name}: up_threshold_db must not exceed down_threshold_db"
+                            )));
+                        }
+                    }
+                }
                 (
                     "ott",
                     id,
@@ -4614,6 +4669,7 @@ fn lower_v2_fx_list_inner(
                         upward_ratio: *upward_ratio,
                         downward_ratio: *downward_ratio,
                         max_up_db: *max_up_db,
+                        bands: bands.clone(),
                     },
                 )
             }
