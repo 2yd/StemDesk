@@ -153,7 +153,7 @@ pub fn bounds(kind: &str, name: &str, k: &str) -> &'static str {
 pub fn tip(kind: &str, name: &str) -> &'static str {
     match (kind, name) {
         (_, "stack") => {
-            "voices [cents,linear gain,pan] per layer. harmonics starts at fundamental. Notes support per-note bend curves."
+            "voices [cents,linear gain,pan] per layer. harmonics starts at fundamental. Notes support per-note bend curves. ADS latch at note-on and release at note-off."
         }
         (_, "modular") => {
             "Connect nodes by ID. Supports slide_only per-note glide, per-note MPE bend curves (note.bend), and reusable project subgraphs. See examples neuro-bass."
@@ -250,8 +250,11 @@ pub fn tip(kind: &str, name: &str) -> &'static str {
         (_, "comb") => {
             "Short modulated delays create metallic notches. Keep feedback small while sweeping."
         }
+        (_, "adsr") => {
+            "Attack, decay and sustain latch at trigger. Release latches at note-off. Times are in ms."
+        }
         (_, "osc") => {
-            "Connect freq to pitch. For super_saw and super_pulse, set unison.detune_curve, center_db and free_run. Use odd voices for center_db."
+            "Connect freq to pitch. Automate detune_cents and spread on super_saw and super_pulse. Use odd voices for unison.center_db. See UnisonSpec."
         }
         (_, "modal_bank") => {
             "Parallel damped resonant modes excited by input (noise/impulse) for metallic or acoustic bodies."

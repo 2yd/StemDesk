@@ -69,7 +69,7 @@ pub fn build_source(
             Ok(Box::new(AudioClipSource::new(clips, bufs, sample_rate)))
         }
         CanonicalSource::Stack { spec, .. } => Ok(Box::new(StackSource::new(
-            spec.clone(),
+            spec.as_ref().clone(),
             sample_rate,
             max_block_size,
         ))),

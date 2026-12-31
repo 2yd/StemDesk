@@ -259,17 +259,20 @@ fn default_mb_gain() -> [Param; 3] {
 fn default_dc_hz() -> f64 {
     20.0
 }
-fn default_stack_attack() -> f64 {
-    5.0
+fn default_stack_attack() -> Param {
+    Param::Scalar(5.0)
+}
+fn stack_decay_param() -> Param {
+    Param::Scalar(default_stack_decay())
 }
 fn default_stack_decay() -> f64 {
     120.0
 }
-fn default_stack_sustain() -> f64 {
-    0.82
+fn default_stack_sustain() -> Param {
+    Param::Scalar(0.82)
 }
-fn default_stack_release() -> f64 {
-    65.0
+fn default_stack_release() -> Param {
+    Param::Scalar(65.0)
 }
 fn default_stack_drift() -> f64 {
     2.0
@@ -315,26 +318,35 @@ fn sop_16000() -> SignalOrParam {
 fn sop_ones_3() -> [SignalOrParam; 3] {
     [sop_one(), sop_one(), sop_one()]
 }
-fn d_detune_12() -> f64 {
-    12.0
+fn d_detune_12() -> Param {
+    Param::Scalar(12.0)
 }
 fn d_voices_5() -> u8 {
     5
 }
-fn d_spread_08() -> f64 {
-    0.8
+fn d_spread_08() -> Param {
+    Param::Scalar(0.8)
 }
 fn d_drive_225() -> f64 {
     2.25
 }
+fn d_adsr_attack_param() -> Param {
+    Param::Scalar(d_adsr_attack())
+}
 fn d_adsr_attack() -> f64 {
     5.0
+}
+fn d_adsr_decay_param() -> Param {
+    Param::Scalar(d_adsr_decay())
 }
 fn d_adsr_decay() -> f64 {
     120.0
 }
-fn d_adsr_sustain() -> f64 {
-    0.8
+fn d_adsr_sustain() -> Param {
+    Param::Scalar(0.8)
+}
+fn d_adsr_release_param() -> Param {
+    Param::Scalar(d_adsr_release())
 }
 fn d_adsr_release() -> f64 {
     80.0
@@ -1162,13 +1174,13 @@ pub struct StackSpec {
     #[serde(default)]
     pub seed: u64,
     #[serde(default = "default_stack_attack")]
-    pub attack: f64,
-    #[serde(default = "default_stack_decay")]
-    pub decay: f64,
+    pub attack: Param,
+    #[serde(default = "stack_decay_param")]
+    pub decay: Param,
     #[serde(default = "default_stack_sustain")]
-    pub sustain: f64,
+    pub sustain: Param,
     #[serde(default = "default_stack_release")]
-    pub release: f64,
+    pub release: Param,
     #[serde(default)]
     pub glide: f64,
     #[serde(default)]
@@ -1497,11 +1509,11 @@ pub enum ModularNodeSpec {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         unison: Option<UnisonSpec>,
         #[serde(default = "d_detune_12")]
-        detune_cents: f64,
+        detune_cents: Param,
         #[serde(default = "d_voices_5")]
         voices: u8,
         #[serde(default = "d_spread_08")]
-        spread: f64,
+        spread: Param,
         #[serde(default)]
         seed: u64,
     },
@@ -1521,14 +1533,14 @@ pub enum ModularNodeSpec {
         oversample: u8,
     },
     Adsr {
-        #[serde(default = "d_adsr_attack")]
-        attack_ms: f64,
-        #[serde(default = "d_adsr_decay")]
-        decay_ms: f64,
+        #[serde(default = "d_adsr_attack_param")]
+        attack_ms: Param,
+        #[serde(default = "d_adsr_decay_param")]
+        decay_ms: Param,
         #[serde(default = "d_adsr_sustain")]
-        sustain: f64,
-        #[serde(default = "d_adsr_release")]
-        release_ms: f64,
+        sustain: Param,
+        #[serde(default = "d_adsr_release_param")]
+        release_ms: Param,
         #[serde(default = "default_one")]
         curve: f64,
     },

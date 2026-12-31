@@ -26,6 +26,10 @@ struct StackVoice {
     dur_samples: u64,
     released: bool,
     release_start: u64,
+    attack_s: f64,
+    decay_s: f64,
+    sustain: f64,
+    release_s: Option<f64>,
     glide_cents_init: f64,
     pitch_offset_cents: f64,
     note_start_beat: f64,
@@ -190,10 +194,6 @@ impl AudioSource for StackSource {
             .ev_spread
             .eval_block(&self.spec.spread, ctx, (0.0, 3.0));
 
-        let att_s = (self.spec.attack * 0.001).max(1e-5);
-        let dec_s = (self.spec.decay * 0.001).max(1e-5);
-        let sus = self.spec.sustain.clamp(0.0, 1.0);
-        let rel_s = (self.spec.release * 0.001).max(1e-5);
         let glide_s = (self.spec.glide * 0.001).max(0.0);
         let bend = self.spec.bend;
         let drift = self.spec.drift;
@@ -279,6 +279,7 @@ impl AudioSource for StackSource {
                                 .map_or(0, |(idx, _)| idx);
                             self.voices.swap_remove(steal_idx);
                         }
+                        let note_seconds = global_frame.max(0) as f64 / self.sr;
                         self.voices.push(StackVoice {
                             key,
                             channel,
@@ -288,6 +289,22 @@ impl AudioSource for StackSource {
                             dur_samples: eff_dur,
                             released: false,
                             release_start: eff_dur,
+                            attack_s: self.spec.attack.eval_at(
+                                note_start_beat,
+                                note_seconds,
+                                (0.1, 5000.0),
+                            ) * 0.001,
+                            decay_s: self.spec.decay.eval_at(
+                                note_start_beat,
+                                note_seconds,
+                                (1., 10000.),
+                            ) * 0.001,
+                            sustain: self.spec.sustain.eval_at(
+                                note_start_beat,
+                                note_seconds,
+                                (0., 1.),
+                            ),
+                            release_s: None,
                             glide_cents_init: glide_cents,
                             pitch_offset_cents,
                             note_start_beat,
@@ -326,6 +343,20 @@ impl AudioSource for StackSource {
                     (self.voices[vi].release_start as f64) / self.sr
                 };
 
+                let voice = &mut self.voices[vi];
+                let (att_s, dec_s, sus) = (voice.attack_s, voice.decay_s, voice.sustain);
+                // Latch on both scheduled ends and explicit note-offs.
+                let rel_s = if voice.age_samples >= voice.release_start {
+                    *voice.release_s.get_or_insert_with(|| {
+                        self.spec.release.eval_at(
+                            ctx.tempo_map.seconds_to_beat(u_sec),
+                            u_sec,
+                            (0.1, 10000.),
+                        ) * 0.001
+                    })
+                } else {
+                    f64::INFINITY
+                };
                 if t >= rel_t + rel_s {
                     self.voices.swap_remove(vi);
                     continue;

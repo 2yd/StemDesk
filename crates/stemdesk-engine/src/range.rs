@@ -5,8 +5,8 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use stemdesk_dsp::inst::AssetBank;
 use stemdesk_schema::{
     BarRange, CanonicalFx, CanonicalFxKind, CanonicalProject, CanonicalSource, ModularNodeSpec,
-    ModularSpec, NodeId, PolyphonyMode, RenderOptions, RenderRangeReport, RoomMode, SaturateMode,
-    SignalOrParam, ZoneMode,
+    ModularSpec, NodeId, Param, PolyphonyMode, RenderOptions, RenderRangeReport, RoomMode,
+    SaturateMode, SignalOrParam, ZoneMode,
 };
 
 use crate::EngineError;
@@ -270,12 +270,23 @@ fn nodes_with_stateful_fx_downstream(ir: &CanonicalProject, dag: &AudioDag) -> B
     dirty
 }
 
+// Envelope times are bounded by schema validation. Include late, long releases
+// in range pre-roll even when the first point is short.
+fn envelope_max_ms(p: &Param) -> f64 {
+    match p {
+        Param::Scalar(v) => *v,
+        Param::LegacyPoints(points) => points.iter().map(|pt| pt[1]).fold(0., f64::max),
+        Param::Curve(c) if c.lfo.is_none() => c.points.iter().map(|pt| pt.value).fold(0., f64::max),
+        _ => 10_000.,
+    }
+}
+
 fn modular_tail_secs(spec: &ModularSpec) -> f64 {
     let mut max_secs = 0.5_f64;
     for node in spec.nodes.values() {
         match node {
             ModularNodeSpec::Adsr { release_ms, .. } => {
-                max_secs = max_secs.max(*release_ms / 1000.0);
+                max_secs = max_secs.max(envelope_max_ms(release_ms) / 1000.0);
             }
             ModularNodeSpec::ModalBank { modes, .. } => {
                 for m in modes {
@@ -312,7 +323,7 @@ fn modular_drone_warmup_secs(spec: &ModularSpec) -> f64 {
             ..
         } = node
         {
-            warmup = warmup.max((*attack_ms + *decay_ms) / 1000.0);
+            warmup = warmup.max((envelope_max_ms(attack_ms) + envelope_max_ms(decay_ms)) / 1000.0);
         }
     }
     warmup.min(8.0)
@@ -397,7 +408,7 @@ fn estimate_note_and_clip_preroll(
                 }
                 let release_pad_frames = match other {
                     CanonicalSource::Stack { spec, .. } => {
-                        ((spec.release / 1000.0) * sr_f).round() as u64
+                        ((envelope_max_ms(&spec.release) / 1000.0) * sr_f).round() as u64
                     }
                     CanonicalSource::Sampler { spec, .. } => {
                         (sampler_tail_secs(spec, assets) * sr_f).round() as u64

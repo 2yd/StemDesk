@@ -246,3 +246,9 @@ desk edit mix.json --ops '{"tracks.Bass.fx.rack.branches.dirt.gain":-9,"fx_chain
 ```
 
 Inspect definitions with `desk describe dynamic_eq`, `desk describe DynamicEqBandSpec`, `desk describe parallel`, `desk describe multiband_split`, `desk describe mid_side`, `desk describe fx_chain`, and `desk describe MacroSpec`.
+
+### Unison and envelope automation
+
+On a multi-voice `super_saw` or `super_pulse`, animate `detune_cents` (0–200) and `spread` (0–1) continuously. For example, use `"detune_cents":[[0,7],[3.5,16],[4,8]]` and `"spread":[[0,0.55],[4,0.95]]`. Phase stays continuous. Free-running voices hold the last tuning through idle gaps and use onset tuning before the first trigger.
+
+A modular `adsr` reads `attack_ms`, `decay_ms` and `sustain` at each trigger and `release_ms` at note-off. The corresponding stack fields are `attack`, `decay`, `sustain` and `release`. Both accept scalar values, points, curves and LFOs. Times are milliseconds and sustain is a 0–1 level. For movement within a held note, automate gain or filter cutoff.

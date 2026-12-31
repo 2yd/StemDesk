@@ -633,20 +633,20 @@ fn stack_sampler_choke_clips_and_modular_neuro_synth() {
     let sr = 48_000;
 
     let stack_src = CanonicalSource::Stack {
-        spec: CanonicalStack {
+        spec: Box::new(CanonicalStack {
             voices: vec![[0.0, 0.13, 0.0], [21.0, 0.07, 0.7]],
             harmonics: vec![1.0, 0.25, 0.33],
             seed: 42,
-            attack: 5.0,
-            decay: 120.0,
-            sustain: 0.82,
-            release: 65.0,
+            attack: Param::Scalar(5.0),
+            decay: Param::Scalar(120.0),
+            sustain: Param::Scalar(0.82),
+            release: Param::Scalar(65.0),
             glide: 19.0,
             bend: 0.0,
             drift: 2.0,
             spread: Param::LegacyPoints(vec![[0.0, 0.4], [2.0, 1.5]]),
             filter: None,
-        },
+        }),
         notes: vec![],
     };
     let assets = AssetBank::new();
@@ -867,10 +867,10 @@ fn stack_sampler_choke_clips_and_modular_neuro_synth() {
     nodes.insert(
         "env".into(),
         ModularNodeSpec::Adsr {
-            attack_ms: 5.0,
-            decay_ms: 120.0,
-            sustain: 0.85,
-            release_ms: 80.0,
+            attack_ms: Param::Scalar(5.0),
+            decay_ms: Param::Scalar(120.0),
+            sustain: Param::Scalar(0.85),
+            release_ms: Param::Scalar(80.0),
             curve: 1.0,
         },
     );
@@ -1024,9 +1024,9 @@ fn stack_sampler_choke_clips_and_modular_neuro_synth() {
             pulse_width: SignalOrParam::scalar(0.5),
             retrigger: false,
             sync_in: None,
-            detune_cents: 15.0,
+            detune_cents: Param::Scalar(15.0),
             voices: 5,
-            spread: 0.8,
+            spread: Param::Scalar(0.8),
             seed: 1,
         },
     );
@@ -1040,9 +1040,9 @@ fn stack_sampler_choke_clips_and_modular_neuro_synth() {
             pulse_width: SignalOrParam::scalar(0.5),
             retrigger: false,
             sync_in: None,
-            detune_cents: 0.0,
+            detune_cents: Param::Scalar(0.0),
             voices: 1,
-            spread: 0.0,
+            spread: Param::Scalar(0.0),
             seed: 2,
         },
     );
@@ -1158,9 +1158,9 @@ fn super_pulse_ott_and_transient_shaper_work() {
             pulse_width: SignalOrParam::scalar(0.25),
             retrigger: false,
             sync_in: None,
-            detune_cents: 18.0,
+            detune_cents: Param::Scalar(18.0),
             voices: 5,
-            spread: 0.85,
+            spread: Param::Scalar(0.85),
             seed: 42,
         },
     );
@@ -1280,9 +1280,9 @@ fn chorus_phaser_clipper_and_modal_bank_work() {
             pulse_width: SignalOrParam::scalar(0.5),
             retrigger: false,
             sync_in: None,
-            detune_cents: 0.0,
+            detune_cents: Param::Scalar(0.0),
             voices: 1,
-            spread: 0.0,
+            spread: Param::Scalar(0.0),
             seed: 7,
         },
     );
@@ -1759,9 +1759,9 @@ fn velocity_keytrack_slide_only_and_hard_sync_work() {
                 pulse_width: SignalOrParam::scalar(0.5),
                 retrigger: true,
                 sync_in: None,
-                detune_cents: 0.0,
+                detune_cents: Param::Scalar(0.0),
                 voices: 1,
-                spread: 0.0,
+                spread: Param::Scalar(0.0),
                 seed: 1,
             },
         );
@@ -1775,9 +1775,9 @@ fn velocity_keytrack_slide_only_and_hard_sync_work() {
                 pulse_width: SignalOrParam::scalar(0.5),
                 retrigger: true,
                 sync_in: use_sync.then(|| "master".into()),
-                detune_cents: 0.0,
+                detune_cents: Param::Scalar(0.0),
                 voices: 1,
-                spread: 0.0,
+                spread: Param::Scalar(0.0),
                 seed: 2,
             },
         );
@@ -1848,19 +1848,19 @@ fn drum_rack_multi_pad_choke_and_pdc_work() {
             pulse_width: SignalOrParam::scalar(0.5),
             retrigger: true,
             sync_in: None,
-            detune_cents: 0.0,
+            detune_cents: Param::Scalar(0.0),
             voices: 1,
-            spread: 0.0,
+            spread: Param::Scalar(0.0),
             seed: 1,
         },
     );
     kick_nodes.insert(
         "e".into(),
         ModularNodeSpec::Adsr {
-            attack_ms: 1.0,
-            decay_ms: 80.0,
-            sustain: 0.0,
-            release_ms: 20.0,
+            attack_ms: Param::Scalar(1.0),
+            decay_ms: Param::Scalar(80.0),
+            sustain: Param::Scalar(0.0),
+            release_ms: Param::Scalar(20.0),
             curve: 1.0,
         },
     );
@@ -1899,19 +1899,19 @@ fn drum_rack_multi_pad_choke_and_pdc_work() {
             pulse_width: SignalOrParam::scalar(0.5),
             retrigger: false,
             sync_in: None,
-            detune_cents: 0.0,
+            detune_cents: Param::Scalar(0.0),
             voices: 1,
-            spread: 0.0,
+            spread: Param::Scalar(0.0),
             seed: 11,
         },
     );
     oh_nodes.insert(
         "e".into(),
         ModularNodeSpec::Adsr {
-            attack_ms: 1.0,
-            decay_ms: 800.0,
-            sustain: 0.8,
-            release_ms: 400.0,
+            attack_ms: Param::Scalar(1.0),
+            decay_ms: Param::Scalar(800.0),
+            sustain: Param::Scalar(0.8),
+            release_ms: Param::Scalar(400.0),
             curve: 1.0,
         },
     );
@@ -1940,19 +1940,19 @@ fn drum_rack_multi_pad_choke_and_pdc_work() {
             pulse_width: SignalOrParam::scalar(0.5),
             retrigger: false,
             sync_in: None,
-            detune_cents: 0.0,
+            detune_cents: Param::Scalar(0.0),
             voices: 1,
-            spread: 0.0,
+            spread: Param::Scalar(0.0),
             seed: 22,
         },
     );
     ch_nodes.insert(
         "e".into(),
         ModularNodeSpec::Adsr {
-            attack_ms: 0.5,
-            decay_ms: 6.0,
-            sustain: 0.0,
-            release_ms: 4.0,
+            attack_ms: Param::Scalar(0.5),
+            decay_ms: Param::Scalar(6.0),
+            sustain: Param::Scalar(0.0),
+            release_ms: Param::Scalar(4.0),
             curve: 1.0,
         },
     );
@@ -2177,8 +2177,8 @@ fn per_note_bend_parity_modular_stack_and_sampler() {
             freq: SignalOrParam::NodeRef("p".into()),
             pulse_width: SignalOrParam::scalar(0.5),
             voices: 1,
-            detune_cents: 0.0,
-            spread: 0.0,
+            detune_cents: Param::Scalar(0.0),
+            spread: Param::Scalar(0.0),
             phase: 0.0,
             retrigger: true,
             sync_in: None,
@@ -2376,20 +2376,20 @@ fn per_note_bend_parity_modular_stack_and_sampler() {
 
     // 3) Stack per-note bend shifts waveform frequency vs unbent note
     let stack_src = CanonicalSource::Stack {
-        spec: CanonicalStack {
+        spec: Box::new(CanonicalStack {
             voices: vec![[0.0, 1.0, 0.0]],
             harmonics: vec![1.0],
             seed: 7,
-            attack: 1.0,
-            decay: 50.0,
-            sustain: 1.0,
-            release: 20.0,
+            attack: Param::Scalar(1.0),
+            decay: Param::Scalar(50.0),
+            sustain: Param::Scalar(1.0),
+            release: Param::Scalar(20.0),
             glide: 0.0,
             bend: 0.0,
             drift: 0.0,
             spread: Param::scalar(0.0),
             filter: None,
-        },
+        }),
         notes: vec![],
     };
     let mut st_flat = build_source(&stack_src, sr, 128, &bank).unwrap();
@@ -3075,9 +3075,9 @@ fn modular_legato_bend_age_param_pdc_poly_pool_and_split_drive_safety() {
             pulse_width: SignalOrParam::scalar(0.5),
             retrigger: true,
             sync_in: None,
-            detune_cents: 0.0,
+            detune_cents: Param::Scalar(0.0),
             voices: 1,
-            spread: 0.0,
+            spread: Param::Scalar(0.0),
             seed: 1,
         },
     );
@@ -3217,19 +3217,19 @@ fn modular_legato_bend_age_param_pdc_poly_pool_and_split_drive_safety() {
             pulse_width: SignalOrParam::scalar(0.5),
             retrigger: true,
             sync_in: None,
-            detune_cents: 0.0,
+            detune_cents: Param::Scalar(0.0),
             voices: 1,
-            spread: 0.0,
+            spread: Param::Scalar(0.0),
             seed: 9,
         },
     );
     poly_nodes.insert(
         "e".into(),
         ModularNodeSpec::Adsr {
-            attack_ms: 2.0,
-            decay_ms: 40.0,
-            sustain: 0.5,
-            release_ms: 40.0,
+            attack_ms: Param::Scalar(2.0),
+            decay_ms: Param::Scalar(40.0),
+            sustain: Param::Scalar(0.5),
+            release_ms: Param::Scalar(40.0),
             curve: 1.0,
         },
     );
@@ -3319,9 +3319,9 @@ fn p1_dsp_wins_tri_blamp_pingpong_chorus_sampler_choke_modal_tail_and_stack_mipm
             pulse_width: SignalOrParam::scalar(0.5),
             retrigger: true,
             sync_in: None,
-            detune_cents: 0.0,
+            detune_cents: Param::Scalar(0.0),
             voices: 1,
-            spread: 0.0,
+            spread: Param::Scalar(0.0),
             seed: 1,
         },
     );
@@ -3511,19 +3511,19 @@ fn p1_dsp_wins_tri_blamp_pingpong_chorus_sampler_choke_modal_tail_and_stack_mipm
             pulse_width: SignalOrParam::scalar(0.5),
             retrigger: false,
             sync_in: None,
-            detune_cents: 0.0,
+            detune_cents: Param::Scalar(0.0),
             voices: 1,
-            spread: 0.0,
+            spread: Param::Scalar(0.0),
             seed: 5,
         },
     );
     mb_nodes.insert(
         "e".into(),
         ModularNodeSpec::Adsr {
-            attack_ms: 0.5,
-            decay_ms: 5.0,
-            sustain: 0.0,
-            release_ms: 5.0,
+            attack_ms: Param::Scalar(0.5),
+            decay_ms: Param::Scalar(5.0),
+            sustain: Param::Scalar(0.0),
+            release_ms: Param::Scalar(5.0),
             curve: 1.0,
         },
     );
@@ -3615,20 +3615,20 @@ fn p1_dsp_wins_tri_blamp_pingpong_chorus_sampler_choke_modal_tail_and_stack_mipm
     // 6) StackSource mipmapped pitch bend: smooth sweep across 3 octaves without table-switch clicks
     let harmonics: Vec<f64> = (1..=32).map(|h| 1.0 / (h as f64)).collect();
     let st_spec = CanonicalSource::Stack {
-        spec: CanonicalStack {
+        spec: Box::new(CanonicalStack {
             voices: vec![[0.0, 0.5, 0.0]],
             harmonics,
             seed: 1,
-            attack: 2.0,
-            decay: 50.0,
-            sustain: 1.0,
-            release: 20.0,
+            attack: Param::Scalar(2.0),
+            decay: Param::Scalar(50.0),
+            sustain: Param::Scalar(1.0),
+            release: Param::Scalar(20.0),
             glide: 0.0,
             bend: 0.0,
             drift: 0.0,
             spread: Param::scalar(0.0),
             filter: None,
-        },
+        }),
         notes: vec![],
     };
     let sweep_bend = Arc::new(CanonicalNoteBend {
@@ -4674,9 +4674,9 @@ fn unison_free_run_uses_the_idle_gap_and_remains_block_independent() {
                             detune_curve: curve,
                             center_db,
                         }),
-                        detune_cents: 17.,
+                        detune_cents: Param::Scalar(17.),
                         voices: 7,
-                        spread: 0.9,
+                        spread: Param::Scalar(0.9),
                         seed: 55,
                     },
                 )]),
@@ -4789,4 +4789,156 @@ fn ott_only_lifts_and_limits_the_selected_band() {
     assert!(gain(1000., 0.6) < -6.);
     assert!(gain(40., 0.6).abs() < 0.1);
     assert!(gain(16000., 0.01).abs() < 0.1);
+}
+
+fn synth_automation_render(source: CanonicalSource, bs: usize) -> StereoBuffer {
+    let tm = const_tm(120.);
+    let mut src = build_source(&source, 48000, bs, &AssetBank::default()).unwrap();
+    let mut out = StereoBuffer::zeros(12000, 48000);
+    for start in (0..out.len()).step_by(bs) {
+        let end = (start + bs).min(out.len());
+        let mut events = Vec::new();
+        for frame in [0, 3600, 6000, 9600] {
+            if (start..end).contains(&frame) {
+                events.push(BlockNoteEvent {
+                    sample_offset: (frame - start) as u32,
+                    kind: if frame % 6000 == 0 {
+                        NoteEventKind::NoteOn {
+                            key: 60,
+                            channel: 0,
+                            velocity: 1.,
+                            duration_frames: 3600,
+                            pitch_offset_cents: 0.,
+                            pan: 0.,
+                            slide: false,
+                            bend: None,
+                        }
+                    } else {
+                        NoteEventKind::NoteOff {
+                            key: 60,
+                            channel: 0,
+                        }
+                    },
+                });
+            }
+        }
+        src.render_block(
+            &mut out.slice_mut(start, end),
+            &events,
+            &ProcessContext {
+                sample_rate: 48000,
+                musical_start_frame: start as i64,
+                block_len: end - start,
+                tempo_map: &tm,
+                sidechain: None,
+            },
+        );
+    }
+    out
+}
+
+fn automated_node(node: ModularNodeSpec) -> CanonicalSource {
+    CanonicalSource::Modular {
+        spec: ModularSpec {
+            polyphony: PolyphonyMode::Poly,
+            max_voices: 2,
+            glide_ms: 0.,
+            slide_only: false,
+            nodes: BTreeMap::from([("voice".into(), node)]),
+            output: "voice".into(),
+        },
+        notes: vec![],
+    }
+}
+
+#[test]
+fn automated_unison_moves_inside_notes_without_block_boundaries() {
+    for wave in [OscWave::SuperSaw, OscWave::SuperPulse] {
+        let render = |bs, detune_cents| {
+            synth_automation_render(
+                automated_node(ModularNodeSpec::Osc {
+                    wave,
+                    freq: SignalOrParam::scalar(440.),
+                    pulse_width: SignalOrParam::scalar(0.4),
+                    phase: 0.,
+                    seed: 82,
+                    retrigger: false,
+                    unison: Some(stemdesk_schema::UnisonSpec {
+                        free_run: true,
+                        detune_curve: 1.2,
+                        center_db: 1.,
+                    }),
+                    sync_in: None,
+                    voices: 5,
+                    detune_cents,
+                    spread: Param::LegacyPoints(vec![[0., 0.], [0.05, 0.], [0.1, 1.]]),
+                }),
+                bs,
+            )
+        };
+        let motion = Param::LegacyPoints(vec![[0., 0.], [0.05, 0.], [0.11, 23.]]);
+        let a = render(37, motion.clone());
+        let b = render(512, motion);
+        let fixed = render(37, Param::Scalar(0.));
+        assert_eq!(a.left, b.left);
+        assert_eq!(a.right, b.right);
+        assert_eq!(a.left[..1200], a.right[..1200]);
+        assert_eq!(a.left[..1200], fixed.left[..1200]);
+        assert_ne!(a.left[2400..3400], a.right[2400..3400]);
+        assert_ne!(a.left[2400..3400], fixed.left[2400..3400]);
+    }
+}
+
+#[test]
+fn envelopes_latch_each_note_and_release_independently() {
+    let attack = Param::LegacyPoints(vec![[0., 10.], [0.005, 30.]]);
+    let decay = Param::LegacyPoints(vec![[0., 10.], [0.25, 20.]]);
+    let sustain = Param::LegacyPoints(vec![[0., 0.5], [0.25, 0.8]]);
+    let release = Param::LegacyPoints(vec![[0., 40.], [0.15, 10.], [0.151, 40.]]);
+    for stack in [false, true] {
+        let source = if stack {
+            CanonicalSource::Stack {
+                spec: Box::new(CanonicalStack {
+                    attack: attack.clone(),
+                    decay: decay.clone(),
+                    sustain: sustain.clone(),
+                    release: release.clone(),
+                    voices: vec![[0., 1., 0.]],
+                    harmonics: vec![1.],
+                    seed: 1,
+                    drift: 0.,
+                    glide: 0.,
+                    bend: 0.,
+                    spread: Param::Scalar(1.),
+                    filter: None,
+                }),
+                notes: vec![],
+            }
+        } else {
+            automated_node(ModularNodeSpec::Adsr {
+                attack_ms: attack.clone(),
+                decay_ms: decay.clone(),
+                sustain: sustain.clone(),
+                release_ms: release.clone(),
+                curve: 1.,
+            })
+        };
+        let a = synth_automation_render(source.clone(), 71).left;
+        let b = synth_automation_render(source, 512).left;
+        assert_eq!(a, b);
+        assert!(a[4100..5900].iter().all(|x| x.abs() < 1e-10));
+        assert!(a[10400..10800].iter().any(|x| x.abs() > 0.01));
+        if !stack {
+            for (i, want) in [
+                (239, 0.5),
+                (959, 0.5),
+                (6719, 0.5),
+                (9000, 0.8),
+                (3839, 0.25),
+                (10559, 0.4),
+            ] {
+                assert!((a[i] - want).abs() < 1e-8, "{i}: {}", a[i]);
+            }
+        }
+    }
 }

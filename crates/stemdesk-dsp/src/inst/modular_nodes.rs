@@ -384,6 +384,44 @@ pub struct VoiceStateInfo<'a> {
     pub velocity: f64,
 }
 
+// Geometry is independent of the automation. Keep scalar unison on the
+// original precomputed path and only refresh coefficients when a value moves.
+pub struct UnisonMotion {
+    detune: Param,
+    spread: Param,
+    latency: usize,
+    geometry: Vec<(f64, f64, f64)>,
+    last: (f64, f64),
+}
+
+impl UnisonMotion {
+    fn update(
+        &mut self,
+        ctx: &ProcessContext<'_>,
+        i: usize,
+        factors: &mut [f64],
+        gains: &mut [(f64, f64)],
+    ) {
+        let frame = (ctx.musical_start_frame + i as i64 - self.latency as i64).max(0) as u64;
+        let sec = ctx.tempo_map.frame_to_seconds(frame, ctx.sample_rate);
+        let beat = ctx.tempo_map.seconds_to_beat(sec);
+        let detune = self.detune.eval_at(beat, sec, (0., 200.));
+        let spread = self.spread.eval_at(beat, sec, (0., 1.));
+        if detune != self.last.0 {
+            for (factor, &(offset, _, _)) in factors.iter_mut().zip(&self.geometry) {
+                *factor = 2.0_f64.powf(offset * detune / 1200.);
+            }
+        }
+        if spread != self.last.1 {
+            for (gains, &(_, frac, gain)) in gains.iter_mut().zip(&self.geometry) {
+                let pan = (frac * spread).clamp(-1., 1.);
+                *gains = ((1. - pan).sqrt() * gain, (1. + pan).sqrt() * gain);
+            }
+        }
+        self.last = (detune, spread);
+    }
+}
+
 #[allow(clippy::large_enum_variant)]
 pub enum ModularNodeRuntime {
     Pitch {
@@ -402,6 +440,7 @@ pub enum ModularNodeRuntime {
         phases: Vec<f64>,
         detune_factors: Vec<f64>,
         stereo_gains: Vec<(f64, f64)>,
+        motion: Option<Box<UnisonMotion>>,
         // Last rendered frame boundary and frequency for pooled free-running voices.
         phase_clock: Option<(i64, f64)>,
         seed: u64,
@@ -422,11 +461,12 @@ pub enum ModularNodeRuntime {
         os: Oversampler,
     },
     Adsr {
-        attack_ms: f64,
-        decay_ms: f64,
-        sustain: f64,
-        release_ms: f64,
+        attack_ms: Param,
+        decay_ms: Param,
+        sustain: Param,
+        release_ms: Param,
         curve: f64,
+        held: [f64; 4],
         stage: u8,
         level: f64,
         att_start_level: f64,
@@ -621,6 +661,19 @@ impl ModularNodeRuntime {
                     1
                 };
                 let mut rng = ChaCha8Rng::seed_from_u64(*seed);
+                let cents = detune_cents.eval_at(0., 0., (0., 200.));
+                let width = spread.eval_at(0., 0., (0., 1.));
+                let mut motion = (n_v > 1
+                    && (detune_cents.as_constant().is_none() || spread.as_constant().is_none()))
+                .then(|| {
+                    Box::new(UnisonMotion {
+                        detune: detune_cents.clone(),
+                        spread: spread.clone(),
+                        latency: in_lat,
+                        geometry: Vec::with_capacity(n_v),
+                        last: (cents, width),
+                    })
+                });
                 let mut phases = Vec::with_capacity(n_v);
                 let mut detune_factors = Vec::with_capacity(n_v);
                 let mut stereo_gains = Vec::with_capacity(n_v);
@@ -641,13 +694,16 @@ impl ModularNodeRuntime {
                     } else {
                         frac.abs().powf(curve).copysign(frac)
                     };
-                    detune_factors.push(2.0_f64.powf((offset * detune_cents) / 1200.0));
-                    let pan = (frac * spread).clamp(-1., 1.);
+                    detune_factors.push(2.0_f64.powf((offset * cents) / 1200.0));
+                    let pan = (frac * width).clamp(-1., 1.);
                     let gain = if frac == 0. {
                         center * balance
                     } else {
                         balance
                     };
+                    if let Some(m) = &mut motion {
+                        m.geometry.push((offset, frac, gain));
+                    }
                     stereo_gains.push(((1. - pan).sqrt() * gain, (1. + pan).sqrt() * gain));
                 }
                 let init_phases = phases.clone();
@@ -662,6 +718,7 @@ impl ModularNodeRuntime {
                     phases,
                     detune_factors,
                     stereo_gains,
+                    motion,
                     phase_clock: unison.as_ref().filter(|u| u.free_run).map(|_| (0, 0.)),
                     seed: *seed,
                     rng,
@@ -704,11 +761,12 @@ impl ModularNodeRuntime {
                 release_ms,
                 curve,
             } => Self::Adsr {
-                attack_ms: *attack_ms,
-                decay_ms: *decay_ms,
-                sustain: *sustain,
-                release_ms: *release_ms,
+                attack_ms: attack_ms.clone(),
+                decay_ms: decay_ms.clone(),
+                sustain: sustain.clone(),
+                release_ms: release_ms.clone(),
                 curve: *curve,
+                held: [0.; 4],
                 stage: 0,
                 level: 0.0,
                 att_start_level: 0.0,
@@ -1477,6 +1535,7 @@ impl ModularNodeRuntime {
                 phases,
                 detune_factors,
                 stereo_gains,
+                motion,
                 phase_clock,
                 rng,
                 pink_b,
@@ -1490,6 +1549,13 @@ impl ModularNodeRuntime {
                     // A fresh slot runs from transport zero at its first pitch.
                     let gap = ctx.musical_start_frame.saturating_sub(*end).max(0);
                     if gap > 0 {
+                        // Hold the last active tuning across an idle gap. On the
+                        // first trigger there is no history, so use onset tuning.
+                        if *last_hz == 0.
+                            && let Some(m) = motion
+                        {
+                            m.update(ctx, 0, detune_factors, stereo_gains);
+                        }
                         let hz = if *last_hz > 0. {
                             *last_hz
                         } else {
@@ -1524,6 +1590,9 @@ impl ModularNodeRuntime {
                         let nv = phases.len();
                         let norm = 1.0 / (nv as f64).sqrt();
                         for (i, &f0) in scratch_a[..n].iter().enumerate() {
+                            if let Some(m) = motion {
+                                m.update(ctx, i, detune_factors, stereo_gains);
+                            }
                             let sync_frac = if has_sync {
                                 let cur = scratch_c[i];
                                 let trig = (*sync_prev <= 0.0 && cur > 0.0)
@@ -1556,6 +1625,9 @@ impl ModularNodeRuntime {
                         let nv = phases.len();
                         let norm = 1.0 / (nv as f64).sqrt();
                         for (i, &f0) in scratch_a[..n].iter().enumerate() {
+                            if let Some(m) = motion {
+                                m.update(ctx, i, detune_factors, stereo_gains);
+                            }
                             let sync_frac = if has_sync {
                                 let cur = scratch_c[i];
                                 let trig = (*sync_prev <= 0.0 && cur > 0.0)
@@ -1745,6 +1817,7 @@ impl ModularNodeRuntime {
                 sustain,
                 release_ms,
                 curve,
+                held,
                 stage,
                 level,
                 att_start_level,
@@ -1752,9 +1825,25 @@ impl ModularNodeRuntime {
                 stage_pos,
             } => {
                 out.is_stereo = false;
-                let att_n = (*attack_ms * 0.001 * sr).max(1.0);
-                let dec_n = (*decay_ms * 0.001 * sr).max(1.0);
-                let rel_n = (*release_ms * 0.001 * sr).max(1.0);
+                // Gate events split blocks. Latch ADS on (re)trigger and R on
+                // release so later edits cannot jump an envelope already in flight.
+                if n > 0 && *stage_pos == 0. && matches!(*stage, 1 | 4) {
+                    let secs = ctx
+                        .tempo_map
+                        .frame_to_seconds(ctx.musical_start_frame.max(0) as u64, ctx.sample_rate);
+                    let beat = ctx.tempo_map.seconds_to_beat(secs);
+                    let frames = |p: &Param, min: f64| {
+                        (p.eval_at(beat, secs, (min, 10_000.)) * 0.001 * sr).max(1.)
+                    };
+                    if *stage == 1 {
+                        held[0] = frames(attack_ms, 0.);
+                        held[1] = frames(decay_ms, 0.1);
+                        held[2] = sustain.eval_at(beat, secs, (0., 1.));
+                    } else {
+                        held[3] = frames(release_ms, 0.1);
+                    }
+                }
+                let [att_n, dec_n, sus, rel_n] = *held;
                 let crv = curve.clamp(0.2, 5.0);
                 for slot in out.left.iter_mut().take(n) {
                     match *stage {
@@ -1771,14 +1860,14 @@ impl ModularNodeRuntime {
                         2 => {
                             *stage_pos += 1.0;
                             let u = (*stage_pos / dec_n).clamp(0.0, 1.0);
-                            *level = *sustain + (1.0 - *sustain) * (1.0 - u).powf(crv);
+                            *level = sus + (1.0 - sus) * (1.0 - u).powf(crv);
                             if *stage_pos >= dec_n {
-                                *level = *sustain;
+                                *level = sus;
                                 *stage = 3;
                             }
                         }
                         3 => {
-                            *level = *sustain;
+                            *level = sus;
                         }
                         4 => {
                             *stage_pos += 1.0;

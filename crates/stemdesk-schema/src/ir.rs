@@ -149,10 +149,10 @@ pub struct CanonicalStack {
     pub voices: Vec<[f64; 3]>,
     pub harmonics: Vec<f64>,
     pub seed: u64,
-    pub attack: f64,
-    pub decay: f64,
-    pub sustain: f64,
-    pub release: f64,
+    pub attack: Param,
+    pub decay: Param,
+    pub sustain: Param,
+    pub release: Param,
     pub glide: f64,
     pub bend: f64,
     pub drift: f64,
@@ -235,7 +235,7 @@ pub enum CanonicalSource {
         clips: Vec<CanonicalAudioClip>,
     },
     Stack {
-        spec: CanonicalStack,
+        spec: Box<CanonicalStack>,
         notes: Vec<CanonicalNoteEvent>,
     },
     Sampler {

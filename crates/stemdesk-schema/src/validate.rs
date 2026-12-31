@@ -952,7 +952,7 @@ fn lower_v1_source(
         }
         let cstack = validate_and_lower_stack(stack, false)?;
         Ok(CanonicalSource::Stack {
-            spec: cstack,
+            spec: Box::new(cstack),
             notes,
         })
     } else if let Some(patch_str) = &t.patch {
@@ -1689,7 +1689,7 @@ fn lower_v2_source(
     if let Some(stack) = &t.stack {
         let cstack = validate_and_lower_stack(stack, true)?;
         Ok(CanonicalSource::Stack {
-            spec: cstack,
+            spec: Box::new(cstack),
             notes,
         })
     } else if let Some(cs) = canonical_sampler {
@@ -2829,10 +2829,10 @@ fn validate_and_lower_stack(
             "stack.filter is only supported in format 2",
         ));
     }
-    validate_finite_range(s.attack, 0.1, 5000.0, "stack.attack")?;
-    validate_finite_range(s.decay, 1.0, 10_000.0, "stack.decay")?;
-    validate_finite_range(s.release, 0.1, 10_000.0, "stack.release")?;
-    validate_finite_range(s.sustain, 0.0, 1.0, "stack.sustain")?;
+    s.attack.validate(0.1, 5000.0, "stack.attack")?;
+    s.decay.validate(1.0, 10_000.0, "stack.decay")?;
+    s.release.validate(0.1, 10_000.0, "stack.release")?;
+    s.sustain.validate(0.0, 1.0, "stack.sustain")?;
     validate_finite_range(s.glide, 0.0, 500.0, "stack.glide")?;
     validate_finite_range(s.bend, -1200.0, 1200.0, "stack.bend")?;
     validate_finite_range(s.drift, 0.0, 100.0, "stack.drift")?;
@@ -2858,10 +2858,10 @@ fn validate_and_lower_stack(
         voices: s.voices.clone(),
         harmonics: s.harmonics.clone(),
         seed: s.seed,
-        attack: s.attack,
-        decay: s.decay,
-        sustain: s.sustain,
-        release: s.release,
+        attack: s.attack.clone(),
+        decay: s.decay.clone(),
+        sustain: s.sustain.clone(),
+        release: s.release.clone(),
         glide: s.glide,
         bend: s.bend,
         drift: s.drift,
@@ -3538,7 +3538,7 @@ fn validate_modular(track_name: &str, m: &ModularSpec) -> Result<(), SchemaError
                 if let Some(si) = sync_in {
                     push_ref(&mut refs, si, "osc.sync_in")?;
                 }
-                validate_finite_range(*detune_cents, 0.0, 200.0, "osc.detune_cents")?;
+                detune_cents.validate(0.0, 200.0, "osc.detune_cents")?;
                 if let Some(u) = unison {
                     use crate::spec::OscWave;
                     if !matches!(wave, OscWave::SuperSaw | OscWave::SuperPulse) {
@@ -3562,7 +3562,7 @@ fn validate_modular(track_name: &str, m: &ModularSpec) -> Result<(), SchemaError
                 if !(1..=16).contains(voices) {
                     return Err(SchemaError::validation("osc.voices must be 1..=16"));
                 }
-                validate_finite_range(*spread, 0.0, 1.0, "osc.spread")?;
+                spread.validate(0.0, 1.0, "osc.spread")?;
             }
             ModularNodeSpec::FmOsc {
                 freq,
@@ -3592,10 +3592,10 @@ fn validate_modular(track_name: &str, m: &ModularSpec) -> Result<(), SchemaError
                 release_ms,
                 curve,
             } => {
-                validate_finite_range(*attack_ms, 0.0, 10_000.0, "adsr.attack_ms")?;
-                validate_finite_range(*decay_ms, 0.1, 10_000.0, "adsr.decay_ms")?;
-                validate_finite_range(*sustain, 0.0, 1.0, "adsr.sustain")?;
-                validate_finite_range(*release_ms, 0.1, 10_000.0, "adsr.release_ms")?;
+                attack_ms.validate(0.0, 10_000.0, "adsr.attack_ms")?;
+                decay_ms.validate(0.1, 10_000.0, "adsr.decay_ms")?;
+                sustain.validate(0.0, 1.0, "adsr.sustain")?;
+                release_ms.validate(0.1, 10_000.0, "adsr.release_ms")?;
                 validate_finite_range(*curve, 0.1, 10.0, "adsr.curve")?;
             }
             ModularNodeSpec::EnvCurve { points, .. } => {
